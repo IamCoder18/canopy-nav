@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1596 unit tests across 86 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1644 unit tests across 89 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,7 +199,7 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1596 passing**, 86 files |
+| Unit tests | `npm test` | **1644 passing**, 89 files |
 | End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **86 files, 1596 tests**. The previous
+retyped by hand. The table is the complete set: **89 files, 1644 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -289,8 +289,8 @@ it reports 47; count its own `it(` calls and there are 13. `13 + 34 = 47`.
 
 This was established by subtraction rather than assumed, and the table carries the number
 the audit compares against — the **run's** count, not the file's own. The consequence is
-that **the 1464 total double-counts contrast's 34 tests**: 1430 distinct test cases are
-declared across 76 files. Both figures are recorded rather than reconciled by lowering the
+that **the 1644 total double-counts contrast's 34 tests**: 1610 distinct test cases are
+declared across 89 files. Both figures are recorded rather than reconciled by lowering the
 total, because `tools/status-audit.mjs` checks the sum a run reports and a "corrected"
 total would fail it for the right reason on the wrong number.
 
@@ -321,7 +321,7 @@ reading it.
 
 | File | Tests | Covers |
 |---|---|---|
-| `geo.spec.ts` | 87 | polyline codec and every refusal case, haversine, bearing, formatting boundaries, `simplify`, `snapToPolyline`, and the camera geometry: windowed `headingAlong`, `lookAheadMetres` |
+| `geo.spec.ts` | 89 | polyline codec and every refusal case, haversine, bearing, formatting boundaries, `simplify`, `snapToPolyline`, and the camera geometry: windowed `headingAlong`, `lookAheadMetres`, `lookAheadAlongRoute` (many-vertex solve and clamp-at-the-end) |
 | `regions.spec.ts` | 66 | `RegionLibrary`, bbox helpers, `catalogFor`, `searchAll` ranking (house-number parity with single-region search, and the two-term distance bias), `bestFor`, cross-region routing |
 | `providers.spec.ts` | 54 | provider chain, fallback, `requiresKey`, 4xx handling, `localToRoute` bbox reduction, and the two offline sources as separate providers: the pack engine's own row, the skip when no pack is installed, the walk to the map engine, and the combined failure headline (§17.7) |
 | `valhalla.spec.ts` | 46 | request body, headers, response parsing, multi-leg, unit normalisation, a response missing what it needs |
@@ -343,7 +343,7 @@ reading it.
 | `search-perf.spec.ts` | 3 | search performance measured, not claimed (§18.2): index built once per 60k-name gazetteer, queries in milliseconds, the everything-matches worst case |
 | `progress.spec.ts` | 29 | the three ETA properties as properties: monotone, never zero before arrival, last-good-kept |
 | `settings.spec.ts` | 29 | every setting round-trips, a malformed endpoint is not "Ready", quota failures reported |
-| `audit-regressions.spec.ts` | 33 | source-level guards for the §10/§11 defects, each verified to fail when reintroduced, and the multi-zoom basemap shape |
+| `audit-regressions.spec.ts` | 35 | source-level guards for the §10/§11 defects, each verified to fail when reintroduced, the multi-zoom basemap shape, and the map-boot ordering and deadline pins |
 | `xmlentities.spec.ts` | 24 | entity expansion structurally impossible; hostile documents terminate |
 | `reroute.spec.ts` | 23 | off-route confirmation window, storm guards, backoff growth, tracker reset semantics, banner content |
 | `persist.spec.ts` | 22 | typed-array round-trip, quota errors, corrupt records, rehydration |
@@ -367,6 +367,8 @@ reading it.
 | `voice.spec.ts` | 19 | the policy of a voice that talks to a driver, against an engine that throws, errors late and lies: the key released on failure so an instruction is retried rather than swallowed, the one-deep queue that keeps a distance refresh from cutting a sentence in half, the first prompt of a trip held while the engine comes up, and an engine death that takes the claim away as well as the speech |
 | `serve.spec.ts` | 16 | test-server path containment and no side effects on import |
 | `renderzoom.spec.ts` | 14 | zoom LOD re-application and reduced motion |
+| `follow-glide.spec.ts` | 12 | the follow camera's glide loop as timing — a stub camera and a hand-cranked rAF, no DOM: convergence asked in screen pixels, a re-target mid-glide continuing rather than stalling (the per-fix freeze regression), the zoom hold that leaves the driver's pinch and the zoom buttons' ease alone, the eased zoom and its place in convergence, the turn rate cap, the settle callback's per-generation guard, and destroy |
+| `follow-zoom.spec.ts` | 17 | the follow camera's zoom policy as arithmetic over a hand-cranked clock: one rule — the aim point sits seconds of driving ahead — framing a city block and a motorway differently from the fix's speed alone, with no road class in the code at all; the solve inverting a pixel measurement into the zoom where the span fills the band, and answering the same however zoomed-in it was measured (the manual bias must not feed back); asymmetric smoothing so a red light does not pump the zoom; the driver's pinch kept as a capped, decaying bias; and source pins on the MapView wiring |
 | `reroute-backoff.spec.ts` | 14 | backoff growth to its cap |
 | `reroute-gate.spec.ts` | 7 | backoff and request sequencing together: an abandoned retry leaves no trace, a real failure leaves one |
 | `textscale-layout.spec.ts` | 13 | the type scale's leading is a multiplier, the bars are measured not assumed, and the alert precedes the instruction |
@@ -393,6 +395,7 @@ reading it.
 | `reroute-strict.spec.ts` | 9 | strict mode bounds the plan rather than aborting it |
 | `styletiles.spec.ts` | 9 | tile-style order-comparison guard: the actual shield filter, idempotency |
 | `mapoverlays.spec.ts` | 9 | the overlay writer's change detection: unchanged data is never re-sent to the render worker, a fix touches only the puck, a reroute only the route, a style swap re-fills |
+| `mapboot.spec.ts` | 15 | the map's style boot: a style is ready when the map announces it **or already is** — the identical-style `setStyle` that fires no event at all and left the map permanently without route, destination and puck — handlers armed before `setStyle`, disposal of an abandoned boot, and a tile-style fetch that gives up on hung headers or a hung body so a dead network draws the offline map rather than nothing |
 | `basemap.spec.ts` | 6 | a basemap substitution is reported rather than silent |
 | `astar-admissible.spec.ts` | 6 | A\*'s heuristic is admissible: the returned route is the cheapest by **time**, checked against Dijkstra on the real fixture |
 | `strict-plan.spec.ts` | 6 | `strict` constrains the plan, not the walk — and the two docstrings now agree |
@@ -1806,7 +1809,7 @@ checked. Treat this table as a snapshot with a date, not a fact.
 
 ```
 src/
-  App.tsx 5755  screens, navigation state, focus + announcements,
+  App.tsx 5763  screens, navigation state, focus + announcements,
                                 keyboard shortcuts, request gates, Home/Work places
   textscale.ts            252  detects the platform's font scale, whichever way it is applied (§12.7, §14.8)
   shellcheck.ts            77  is this document the app? (the service worker's guard)
@@ -1816,9 +1819,10 @@ src/
                                 + the pack-server list model with legacy migration (§19)
   theme.ts 423  AAOS design tokens (colour, type, layout, shape)
   icons.tsx               430  29 maneuver kinds + system icons, hand-drawn SVG
-  geo.ts                  629  polyline codec, haversine, formatting, snapping,
+  geo.ts                  688  polyline codec, haversine, formatting, snapping,
                                 + snapAlong (metres along a line) and vertexAt,
-                                + headingAlong and lookAheadMetres (camera geometry)
+                                + headingAlong and lookAheadMetres (camera geometry),
+                                + lookAheadAlongRoute over a cached cumulative table
   styles.css 3657  layout, insets, responsive rules
 
   osm/
@@ -1919,9 +1923,14 @@ src/
                                 injected (`setSpeechEngine`) (§16, §20)
 
   map/
-    MapView.tsx 653  MapLibre view, follow/fit/flat camera, tile/offline style switch
+    MapView.tsx 779  MapLibre view, follow/fit/flat camera, tile/offline style switch
+    followGlide.ts 220  the follow camera's rAF glide loop: one writer, retarget-not-restart, zoom hold, centre/bearing/pitch/zoom eased to the target
+    followZoom.ts 197  the follow camera's zoom policy: seconds of driving ahead solved from the fix's speed against the live projection, and the driver's own zoom as a decaying bias — no road class anywhere
     overlays.ts 301  overlay sources: change-detecting setData, basemap LRU
-    style.ts 672  Google palette, tile remap, offline LOD style
+    style.ts 713  Google palette, tile remap, offline LOD style,
+                                + STYLE_TIMEOUT_MS: the tile-style fetch gives up (§14.27)
+    adoptStyle.ts        105  adopt a style and know when it is live — armed before
+                                setStyle, ready on the zero-event identical-style diff (§14.27)
     pmtiles.ts           44  PMTiles source + whole-tile cache over stored artifacts (§19)
 
   regions/
@@ -1946,7 +1955,7 @@ src/
                               and retrieve-by-id installs (§19)
     PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1596 unit tests, 86 files
+test/            1644 unit tests, 89 files
 test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
@@ -2488,7 +2497,7 @@ three cold-start console warnings (§3.15).
 npm install
 npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1596 unit tests
+npm test             # 1644 unit tests
 npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle
@@ -5530,6 +5539,78 @@ viewports; the run dies with a closed-page error on the third (head-unit) viewpo
 **reproduced on the parent commit with `git stash`**, so it is this machine's browser
 dying after ~22 live map screens and not a finding. Whatever fixes that harness deserves
 a pass of its own.
+
+### 14.27 The map that sometimes just did not render
+
+The symptom arrived as one sentence — *"the map sometimes just doesn't render"* —
+and it was two permanent-when-they-hit defects in the same place: the style boot.
+Both make the map fail **silently**, which is why neither had been caught. The map
+area keeps its dark background and nothing says anything is wrong.
+
+**1. Readiness was announced by events the map sometimes never fires.**
+
+The boot adopts a style with `setStyle` and then waits — listeners on `styledata`
+and `idle`, registered *after* the call — for the map to say it is live. Until it
+does, `ready` is false and the overlay effect refuses to write: no route line, no
+destination pin, no origin marker, no position puck. Measured in headless Chromium
+against the vendored MapLibre 5.24 (probe `probe-shots/style-race-probe.html`, four
+probes, output below):
+
+```
+probe1-identical-style-events: (none)     <- setStyle with a style deep-equal to
+probe1-loaded: true                          the one already adopted
+probe2-synchronous-style-events: styledata,style.load,idle   <- setStyle right
+probe3-different-style-events: styledata,style.load,idle        after construction
+probe4-events: A:styledata | A:style.load | A:idle   <- the app's boot race: boot
+probe4-loaded: true                                            B hears NOTHING
+```
+
+`setStyle` with an identical style diffs to **zero operations and fires no
+`style.load`, no `styledata`, no `idle` — ever** — while `isStyleLoaded()` stays
+true. And the identical re-boot is *ordinary use*, not an exotic: the boot is keyed
+on `[useTiles, dataset.basemap]`, so an imported map finishing its load while the
+tile style's fetch is in flight — or a region switch while online — re-boots the
+same tile style. The second boot heard nothing, `ready` stayed false, and nothing
+retries: the boot effect's dependencies have not changed again. The basemap drew;
+the map "didn't render". A pan or a pinch woke the map (a render pass ends in
+`idle`), which is why it sometimes came back on its own — a self-heal that hid the
+defect rather than fixed it.
+
+Fixed in `src/map/adoptStyle.ts`: the handlers are armed *before* `setStyle` (the
+diff path fires `style.load` synchronously, from inside the call — probe 2 shows it
+arriving with `styledata` ahead of it), and `isStyleLoaded()` is read after it for
+the zero-event case. Every announcement re-runs the overlay pass — `styledata` can
+precede the sources, `idle` sees them all — and the state change is idempotent
+rather than first-event-wins, which would trade one stuck map for another. The
+disposer takes abandoned boots' handlers with them.
+
+Two side findings from the same probes, recorded because they are now explained
+rather than mysterious: `setStyle` immediately after construction takes MapLibre's
+*"Unable to perform style diff: Style is not done loading. Rebuilding the style
+from scratch."* path (the initial style's own load is deferred a frame) — it
+self-heals and is one of the cold-start console lines; and MapLibre's context-loss
+restore re-adopts the style through the same `setStyle`, so it lands on the same
+fixed path.
+
+**2. The tile style's fetch had no deadline.**
+
+Until `buildStyle()`'s request settled, the map held the empty placeholder style it
+was constructed with — background colour, no layers, no map — and nothing fell
+back, because nothing had failed yet. A request that *hangs* (a captive portal, a
+black-holed route, WiFi with no internet behind it — everyday in a car) held the map
+there forever: a hang is not a failure, and the offline substitute was only reached
+on failure. `buildStyle` now aborts at `STYLE_TIMEOUT_MS` (8 s — the same order as
+geocoding's 12 s and routing's 20 s, and this is one small document with a free
+local substitute), covering the body read as well as the headers, and the caller's
+existing catch then draws the offline map.
+
+**Verification.** `test/mapboot.spec.ts`: **15/15**, stub-driven (an event-faithful
+fake map, abort-aware fake fetches — no DOM, no MapLibre, no network), and the two
+readiness assertions were each shown red against the old behaviour before the fix
+was restored. `test/audit-regressions.spec.ts` pins the wiring: adoption goes
+through `adoptStyle`, handlers before `setStyle`, the fetch carries its abort.
+`npx vitest run` 1644 passing across 89 files, `npx tsc --noEmit` clean, lint 0
+errors, `tools/status-audit.mjs` green.
 
 ## 15. The roadmap
 

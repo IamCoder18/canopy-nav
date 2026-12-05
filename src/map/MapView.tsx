@@ -12,7 +12,9 @@
 import { useEffect, useRef, useState } from 'react';
 import maplibregl, { type Map as MLMap, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { dampAngle, dampPoint, destinationPoint, lookAheadAlongRoute, lookAheadMetres, pointAtDistance, type LatLng } from '../geo';
+import { createFollowGlide, type FollowGlide, type GlideTarget } from './followGlide';
+import { createAutoZoom, type AutoZoom } from './followZoom';
+import { destinationPoint, lookAheadAlongRoute, lookAheadMetres, pointAtDistance, type LatLng } from '../geo';
 // The map's opening position is the app's no-fix position, not a hard-coded
 // London. They used to disagree by 7,000 km, which meant that with no GPS the
 // map showed one place, the position model used another, and routing asked for a
@@ -20,6 +22,7 @@ import { dampAngle, dampPoint, destinationPoint, lookAheadAlongRoute, lookAheadM
 import { NO_FIX_POSITION } from '../nav/location';
 import { buildStyle, navOverlays, offlineStyleSpec, NIGHT } from './style';
 import { applyOverlays, type TrafficOverlay } from './overlays';
+import { adoptStyle } from './adoptStyle';
 import type { OsmDataset } from '../osm/engine.worker';
 import { attachStoredMap } from './pmtiles';
 
@@ -55,14 +58,23 @@ export interface MapViewProps {
    * driver pinches. (`centerOffset`, Mapbox's marker-offset option, no longer
    * exists on MapLibre 5's `easeTo`.)
    *
-   * Zoom is deliberately not part of it: pinch and the zoom buttons keep
-   * working while following, the way they do in Google Maps. The follow
-   * target carries only what the road dictates.
+   * Zoom is part of it, but not as a level anyone picked: `speed` is the
+   * fix's measured ground speed and `followZoom.ts` turns it into "the aim
+   * point sits a few seconds of driving ahead", solved against the live
+   * projection — so the one rule zooms to a city block at block speeds and
+   * pulls back over a motorway one without either road being named anywhere.
+   * `speed` is metres per second, straight off the fix; smoothing it is the
+   * policy's job, not the caller's.
+   *
+   * The driver's own zoom still belongs to the driver: a pinch or a zoom
+   * button is kept as a decaying bias on the auto zoom (see `followZoom.ts`)
+   * rather than being fought or ignored, and it is not a takeover — see
+   * `onUserCamera`.
    *
    * `null` means the driver has the camera. Nothing here moves it without
    * being asked again — see `onUserCamera`.
    */
-  follow?: { center: LatLng; bearing: number; pitch: number; route?: LatLng[] | null; along?: number } | null;
+  follow?: { center: LatLng; bearing: number; pitch: number; speed: number; route?: LatLng[] | null; along?: number } | null;
   /**
    * The driver took the camera: a drag, a two-finger twist, a tilt.
    *
@@ -70,7 +82,9 @@ export interface MapViewProps {
    * about the trip, not about the map — `App` owns that state. Pinch-zoom is
    * deliberately *not* a takeover: zooming in on the road you are following is
    * what a driver does, and losing the camera for it would be the old bug
-   * wearing a new hat.
+   * wearing a new hat. With auto zoom live the pinch is honoured a different
+   * way — kept as a decaying bias on the auto zoom, so it lasts for minutes
+   * rather than for the next fix (see `followZoom.ts` and `noteManual` below).
    *
    * Programmatic moves (follow ticks, recentre, overview, the compass) carry
    * no `originalEvent`, so they never call this.
@@ -133,15 +147,33 @@ export function MapView(props: MapViewProps) {
   /** Bumped when the map becomes usable or the zoom changes, to re-aim follow. */
   const [zoomTick, setZoomTick] = useState(0);
   const [readyTick, setReadyTick] = useState(0);
-  /** Token identifying the newest follow move; settles from older moves are ignored. */
-  const followToken = useRef(0);
-  /** Smooth follow target, animated every frame so turns don't snap on re-target. */
-  const followDesired = useRef<{ center: LatLng; bearing: number; pitch: number } | null>(null);
-  const followRaf = useRef(0);
-  const followLastTs = useRef(0);
+  /**
+   * The follow glide: one rAF loop that owns the drive camera. See
+   * `followGlide.ts` — the loop lives there (and is tested there) rather than
+   * in this component because its failures were timing failures.
+   */
+  const glide = useRef<FollowGlide | null>(null);
+  /**
+   * The auto-zoom policy: the fix's speed solved into "how far ahead the
+   * camera looks", plus the driver's own zoom kept as a decaying bias. Its
+   * own module (`followZoom.ts`) for the same reason as the glide: it is
+   * stateful timing logic, and stateful timing logic is testable only when it
+   * is not inside a component effect.
+   */
+  const autoZoom = useRef<AutoZoom | null>(null);
+  /**
+   * True only while the follow camera's own `jumpTo` is on the stack. Those
+   * writes are the app moving the camera to where it already wants it, and
+   * every listener that treats a camera change as the driver's must see the
+   * difference: the throttled centre report, the zoom hold, and the
+   * manual-zoom bias below.
+   */
+  const glideFrame = useRef(false);
+  /** When the camera centre was last reported to the caller. */
+  const centreReportTs = useRef(0);
   // ponytail: centred follow was a per-fix 900ms easeTo that restarted every
-  // second, so a 90° turn arrived in one chunk. The rAF damp below is one
-  // continuous approach, so the turn completes over ~1.5-2s instead of snapping.
+  // second, so a 90° turn arrived in one chunk. The rAF damp is one continuous
+  // approach, so the turn completes over ~1.5-2s instead of snapping.
 
   /**
    * The basemap callback, held in a ref for the same reason as the tap handlers
@@ -224,6 +256,35 @@ export function MapView(props: MapViewProps) {
     // Harmless in production: a single reference to the map the user sees.
     (window as unknown as { __canopyMap?: MLMap }).__canopyMap = m;
 
+    /**
+     * The follow camera's two policies, both built over this map and both
+     * destroyed with it: the glide (the one writer of the drive camera) and
+     * the auto zoom (what it should be looking at). Follow sessions just
+     * re-target them.
+     *
+     * `jumpTo` is wrapped to mark follow-camera frames: `jumpTo` fires
+     * `moveend` *and* `zoomstart`/`zoomend` synchronously every frame, and
+     * the listeners below need to know which of those are the camera's own so
+     * they can throttle reports and keep the driver's zoom separate from the
+     * auto zoom's.
+     */
+    autoZoom.current = createAutoZoom();
+    glide.current = createFollowGlide({
+      getCenter: () => {
+        const p = m.getCenter();
+        return [p.lng, p.lat];
+      },
+      getBearing: () => m.getBearing(),
+      getPitch: () => m.getPitch(),
+      getZoom: () => m.getZoom(),
+      project: (p) => m.project(p),
+      jumpTo: (v) => {
+        glideFrame.current = true;
+        m.jumpTo(v);
+        glideFrame.current = false;
+      },
+    });
+
     m.on('click', (e) => clickRef.current?.([e.lngLat.lng, e.lngLat.lat]));
     let pressTimer: ReturnType<typeof setTimeout> | null = null;
     m.on('mousedown', (e) => {
@@ -256,7 +317,22 @@ export function MapView(props: MapViewProps) {
     m.on('rotate', onRotate);
     // Camera reporting belongs to this adapter; native SDKs expose the same
     // centre callback. No projection or renderer object escapes into search.
-    m.on('moveend', () => { const p = m.getCenter(); centerRef.current?.([p.lng,p.lat]); });
+    //
+    // `jumpTo` fires `moveend` synchronously on every call and the follow
+    // glide calls it once a frame, so an unthrottled report re-rendered App
+    // at frame rate through `setMapCenter`. Glide frames report at most every
+    // 250 ms — the caller's centre is then at worst a quarter second of glide
+    // behind, which bounds to about a pixel by the time the glide converges —
+    // while gestures and eases always report, since those are the moves where
+    // the exact landing point is the driver's business.
+    const onMoveEnd = () => {
+      const now = performance.now();
+      if (glideFrame.current && now - centreReportTs.current < 250) return;
+      centreReportTs.current = now;
+      const p = m.getCenter();
+      centerRef.current?.([p.lng, p.lat]);
+    };
+    m.on('moveend', onMoveEnd);
 
     // The offline basemap's detail level is a function of zoom (`roadsToGeoJSON`
     // is called with the zoom to decide which roads are worth sending), but
@@ -268,8 +344,41 @@ export function MapView(props: MapViewProps) {
     //
     // `zoomend` rather than `move` so a pinch does not re-serialise the
     // province once per frame; the overlay effect below already covers every
-    // prop change, and this covers the one that is not a prop.
+    // prop change, and this covers the one that is not a prop. The auto
+    // zoom's own writes are excluded below — re-serialising the province at
+    // frame rate would be the same bug with a new author.
+    //
+    // A zoom *in flight* is the one camera change the follow camera must
+    // stand down for: its per-frame `jumpTo` calls MapLibre's `stop()`, which
+    // aborts the zoom buttons' animated step one frame in and resets a live
+    // pinch's handlers under the driver's fingers. Hold the glide for the
+    // zoom's duration — it keeps ticking but writes nothing — and release it
+    // here, where the re-aim (`zoomTick`) hands it the post-zoom transform to
+    // solve against.
+    //
+    // `glideFrame.current` separates a zoom the *driver* made from the follow
+    // camera's own. It mattered for one handler when only the centre was
+    // driven; now the glide writes zoom every frame and `jumpTo` fires
+    // `zoomstart`/`zoomend` synchronously around every write. Those frames
+    // are not a zoom in flight to stand down for (the glide *is* the one
+    // writing), not the driver's zoom to remember, and — through
+    // `setZoomTick` — not something to re-render the map for 60 times a
+    // second.
+    const onZoomStart = () => {
+      if (glideFrame.current) return;
+      glide.current?.setHeld(true);
+    };
+    m.on('zoomstart', onZoomStart);
     const onZoomEnd = () => {
+      if (glideFrame.current) return;
+      glide.current?.setHeld(false);
+      // The driver's zoom, remembered rather than snapped back: a pinch or a
+      // zoom button becomes a decaying bias on the auto zoom (see
+      // `followZoom.ts`) instead of being undone by the next fix. Only while
+      // following — a zoom on the trip preview or after Exit has no auto zoom
+      // to be a bias *on*, and `focus`/`fitNonce` moves would otherwise be
+      // recorded as if the driver had made them.
+      if (overlayProps.current.follow) autoZoom.current?.noteManual(m.getZoom());
       if (!ready.current) return;
       applyOverlays(m, overlayProps.current);
       // A pinch changes the look-ahead the lower-third solve needs. Re-aim
@@ -284,10 +393,15 @@ export function MapView(props: MapViewProps) {
       // is already gone.
       if (pressTimer) clearTimeout(pressTimer);
       m.off('rotate', onRotate);
+      m.off('moveend', onMoveEnd);
+      m.off('zoomstart', onZoomStart);
       m.off('zoomend', onZoomEnd);
       m.off('dragstart', takeover);
       m.off('rotatestart', gestureOnly);
       m.off('pitchstart', gestureOnly);
+      glide.current?.destroy();
+      glide.current = null;
+      autoZoom.current = null;
       m.remove();
       map.current = null;
       mapRef.current = null;
@@ -341,28 +455,33 @@ export function MapView(props: MapViewProps) {
       styleMode.current = mode;
       styleArchive.current = props.dataset?.basemap;
       ready.current = false;
-      current.setStyle(style);
+      /**
+       * Ready means "the style is live and the overlays can be written into
+       * it". `adoptStyle` says so as many times as the map announces itself —
+       * `styledata` can arrive before the sources exist (the overlay pass
+       * no-ops then) and `idle` comes later with everything in place — so the
+       * state change is idempotent and the overlay pass re-runs on each.
+       */
       const onReady = () => {
-        ready.current = true;
         applyOverlays(current, overlayProps.current);
+        if (ready.current) return;
+        ready.current = true;
         // A follow move issued before the style loaded was dropped. Re-run
         // it now, on the latest follow target, so entry doesn't need a fix.
         setReadyTick((t) => t + 1);
       };
-      current.once('styledata', onReady);
-      current.once('idle', onReady);
-      listeners.push(
-        () => {
-          current.off('styledata', onReady);
-          current.off('idle', onReady);
-        },
-      );
+      // `adoptStyle` owns the "when is it live" question — including the case
+      // where the adopted style is identical to the one already loaded and
+      // MapLibre announces *nothing* at all, which left the map permanently
+      // without a route or a puck. See its header.
+      listeners.push(adoptStyle(current, style, onReady));
     };
     void boot();
 
     return () => {
-      // Without this, `cancelled` could never become true and the two `once`
-      // handlers above outlived a removed map.
+      // Without this, `cancelled` could never become true and the ready
+      // handlers adopted above outlived a removed map — leaving an abandoned
+      // boot free to declare readiness for a style the map never took.
       cancelled = true;
       for (const off of listeners.splice(0)) off();
     };
@@ -405,17 +524,21 @@ export function MapView(props: MapViewProps) {
   }, [props.focus?.center?.[0], props.focus?.center?.[1], props.focus?.zoom, props.focus?.bearing, props.focus?.pitch]);
 
   /**
-   * The follow camera: one animated move per new target, corrected once.
+   * The follow camera: where the drive camera points, and the glide that
+   * takes it there.
    *
    * Keyed on the target's fields, not its identity, so App can rebuild the
    * object every tick without re-running the move on unrelated renders — and
    * so the move runs exactly when the road, not the render, says so.
    *
-   * `easing: (t) => t` is deliberate. This is a tracking shot that runs every
-   * second; ease-in/out on each leg would make the map breathe — accelerate,
-   * decelerate, pause, repeat — and the pause between legs is precisely the
-   * stutter being fixed. Linear hands the motion on at constant velocity, so
-   * consecutive legs read as one continuous glide.
+   * This effect owns the *target*; `followGlide.ts` owns the motion toward
+   * it. Each GPS fix computes a fresh target and hands it to the glide, which
+   * chases it frame by frame from wherever the camera is — re-targeting
+   * mid-glide is a swap of numbers, not a restart, so fixes arrive into a
+   * moving camera without the pause-between-legs stutter that a per-fix
+   * easeTo (or a per-fix loop restart) leaves behind. Turn rate is capped
+   * there too, so a 90° right turn sweeps over ~2s instead of snapping in one
+   * chunk.
    *
    * The camera aims *ahead* of the car (`lookAheadMetres`) so the car sits in
    * the lower third with the road filling the view — 16% of the viewport
@@ -425,28 +548,43 @@ export function MapView(props: MapViewProps) {
    * pinching changes how much road is visible without shoving the car off the
    * bottom of the screen.
    *
+   * Zoom rides the same solve backwards: the aim point should sit
+   * `followZoom.ts`'s span of *driving* ahead of the car — seconds of the
+   * measured speed, so a city block is framed at block scale and a motorway
+   * at motorway scale with neither road named — and the zoom is the one at
+   * which that span fills the band above the car. The driver's own zoom is
+   * kept as a decaying bias on the answer, so a pinch is obeyed for minutes,
+   * not fought at the next fix.
+   *
    * The settle pass exists because the aim is solved against the transform
    * *before* the move, and the move's own tilt changes the mapping — the
-   * first tick of a trip is the wide-awake one. It re-checks where the car
-   * actually landed and corrects once if it is more than 6px off. A drag
-   * disengages following before its `moveend` arrives, so `cancelled` is
-   * already set and the pass never fights the driver.
+   * first tick of a trip is the wide-awake one. When the glide reports it has
+   * landed, this re-checks where the car actually landed and re-targets once
+   * if it is more than 6px off, up to two corrections. It hangs off the
+   * glide's convergence callback, and each re-run of this effect installs its
+   * own (the cleanup uninstalls it), so only the newest fix may correct — and
+   * a drag disengages follow before any of this runs, so the pass never
+   * fights the driver.
+   *
+   * Reduced motion takes the target as a jump and no glide at all.
    */
-  // Continuous follow glide: each fix only updates the target; a rAF loop
-  // damps camera centre + bearing toward it. Kills the old easeTo-restart
-  // (pause between legs) and caps the turn rate, so a 90° right turn sweeps
-  // over ~2s instead of snapping in one chunk. Reduced motion stays a jump.
   useEffect(() => {
     const m = map.current;
+    const g = glide.current;
     const f = props.follow;
-    // Clear target when follow is off (driver took the camera / exit /
-    // overview). The loop below checks this and stops.
-    if (!f) { followDesired.current = null; return; }
-    if (!m) return;
-    const token = ++followToken.current;
+    // Clear the target when follow is off (driver took the camera / exit /
+    // overview). The loop stops at its next frame without writing — and the
+    // zoom policy forgets the driver's bias and its speed history, so the
+    // next follow session starts from the measured speed alone.
+    if (!f) { g?.clear(); autoZoom.current?.reset(); return; }
+    if (!m || !g) return;
     const offY = (m.getContainer().clientHeight || 412) * 0.16;
     const centreNow = (): LatLng => [m.getCenter().lng, m.getCenter().lat];
-    const computeDesired = (): { center: LatLng; bearing: number; pitch: number } => {
+    // This fix's speed goes to the policy before anything is solved: the span
+    // it answers with is what the aim distance and the zoom are both measured
+    // against.
+    autoZoom.current?.update(f.speed);
+    const computeDesired = (): GlideTarget => {
       const centre = centreNow();
       const project = (p: LatLng) => m.project(p);
       const useRoute = !!(f.route && f.route.length >= 2 && f.along !== undefined);
@@ -456,64 +594,52 @@ export function MapView(props: MapViewProps) {
       const target: LatLng = useRoute
         ? pointAtDistance(f.route!, (f.along ?? 0) + ahead)
         : destinationPoint(f.center, f.bearing, ahead);
-      return { center: target, bearing: f.bearing, pitch: f.pitch };
+      // The auto zoom, solved rather than looked up: the aim point should sit
+      // `spanMetres()` of driving ahead of the car, and `offY` — the same
+      // lower-third band the aim solves for — is the pixel budget that span
+      // gets. Measuring the span on the live projection (two `project` calls)
+      // is what makes the answer right for this latitude, this pitch and this
+      // viewport without any of them being parameters; `targetZoom` inverts
+      // the measurement to the zoom at which the span would fill the band.
+      //
+      // Arriving does something useful for free: `pointAtDistance` clamps at
+      // the route's end, so on the final stretch the span measures short and
+      // the camera zooms in on the destination.
+      const span = autoZoom.current?.spanMetres() ?? 0;
+      const spanPoint = useRoute
+        ? pointAtDistance(f.route!, (f.along ?? 0) + span)
+        : destinationPoint(f.center, f.bearing, span);
+      const at = project(f.center);
+      const to = project(spanPoint);
+      const zoom =
+        autoZoom.current?.targetZoom(m.getZoom(), offY, Math.hypot(at.x - to.x, at.y - to.y)) ?? m.getZoom();
+      return { center: target, bearing: f.bearing, pitch: f.pitch, zoom };
     };
-    followDesired.current = computeDesired();
+    const target = computeDesired();
     if (reducedMotion()) {
-      m.jumpTo(followDesired.current);
+      // Marked as the camera's own write: `zoomstart`/`zoomend` fire around
+      // this jump too, and a jump to the follow target must not record a
+      // driver bias or bump `zoomTick`.
+      glideFrame.current = true;
+      m.jumpTo(target);
+      glideFrame.current = false;
       return;
     }
-    // Settle pass: if the lower-third is >6px off once the glide
-    // converges, recompute that one target and glide again. Token-guarded
-    // so only the newest fix may correct; stop after two corrections.
+    // Settle pass: if the lower-third is >6px off once the glide lands,
+    // recompute that one target and glide again. Stop after two corrections.
     let corrections = 0;
     const settle = () => {
-      if (token !== followToken.current || corrections >= 2) return;
+      if (corrections >= 2) return;
       const err = m.project(f.center).y - (m.project(centreNow()).y + offY);
       if (Math.abs(err) <= 6) return;
       corrections += 1;
-      followDesired.current = computeDesired();
-      ensureLoop();
+      g.retarget(computeDesired());
     };
-    const ensureLoop = () => {
-      if (followRaf.current) return;
-      followLastTs.current = performance.now();
-      const step = (ts: number) => {
-        if (token !== followToken.current || !followDesired.current) { followRaf.current = 0; return; }
-        const dt = Math.min(50, Math.max(1, ts - followLastTs.current));
-        followLastTs.current = ts;
-        const desired = followDesired.current;
-        const centre = centreNow();
-        const bearing = m.getBearing();
-        const pitch = m.getPitch();
-        const nextCentre = dampPoint(centre, desired.center, dt, 350);
-        const nextBearing = dampAngle(bearing, desired.bearing, dt, 500, 50);
-        const nextPitch = pitch + (desired.pitch - pitch) * (1 - Math.exp(-dt / 350));
-        m.jumpTo({ center: nextCentre, bearing: nextBearing, pitch: nextPitch });
-        const centreDelta = Math.abs(nextCentre[0] - desired.center[0]) + Math.abs(nextCentre[1] - desired.center[1]);
-        const bearingDelta = Math.abs(desired.bearing - nextBearing) % 360;
-        const done = centreDelta < 1e-6 && Math.min(bearingDelta, 360 - bearingDelta) < 0.1 && Math.abs(nextPitch - desired.pitch) < 0.1;
-        if (done) {
-          followRaf.current = 0;
-          settle();
-          return;
-        }
-        followRaf.current = requestAnimationFrame(step);
-      };
-      followRaf.current = requestAnimationFrame(step);
-    };
-    ensureLoop();
+    g.setOnSettle(settle);
+    g.retarget(target);
+    return () => { g.setOnSettle(null); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.follow?.center?.[0], props.follow?.center?.[1], props.follow?.bearing, props.follow?.pitch, props.follow?.along, props.follow?.route, readyTick, zoomTick]);
-
-  // Stop the glide when follow ends or the map unmounts.
-  useEffect(() => {
-    return () => {
-      if (followRaf.current) cancelAnimationFrame(followRaf.current);
-      followRaf.current = 0;
-      followDesired.current = null;
-    };
-  }, []);
+  }, [props.follow?.center?.[0], props.follow?.center?.[1], props.follow?.bearing, props.follow?.pitch, props.follow?.speed, props.follow?.along, props.follow?.route, readyTick, zoomTick]);
 
   /**
    * One-shot camera commands from the navigation controls.

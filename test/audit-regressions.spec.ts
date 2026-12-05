@@ -173,6 +173,34 @@ describe('map: overlays must not depend on a boot-time closure', () => {
     expect(MAP).toMatch(/m\.off\('zoomend', onZoomEnd\)/);
   });
 
+  it('adopts styles through the module that knows when one is live', () => {
+    // The map "sometimes just doesn't render": readiness was read off
+    // `styledata`/`idle` listeners registered *after* `setStyle`, and MapLibre
+    // fires **nothing at all** — no `style.load`, no `styledata`, no `idle`,
+    // ever — when the adopted style is identical to the one already loaded
+    // (measured; `probe-shots/style-race-probe.html`). That is the common
+    // boot, not an exotic one: the boot is keyed on `[useTiles,
+    // dataset.basemap]`, so the imported map finishing its load re-boots the
+    // same tile style and the map went permanently without route, destination
+    // and puck. `adoptStyle` arms before setting and reads `isStyleLoaded()`
+    // for the zero-event case; behaviour is pinned in `test/mapboot.spec.ts`.
+    expect(MAP).toMatch(/adoptStyle\(current, style, onReady\)/);
+    expect(code('map/adoptStyle.ts')).toMatch(/m\.isStyleLoaded\(\)/);
+    // Handlers armed first: the diff path fires `style.load` synchronously,
+    // from inside `setStyle`.
+    const adopt = code('map/adoptStyle.ts');
+    expect(adopt.indexOf('m.once(type, onReady)')).toBeLessThan(adopt.indexOf('m.setStyle(style)'));
+  });
+
+  it('gives the tile-style fetch a deadline', () => {
+    // Until that request settled, the map held its empty placeholder style —
+    // background only, no map — and a request that hung (captive portal, WiFi
+    // with no internet behind it) held it there forever: a hang is not a
+    // failure, so the offline substitute was never reached.
+    expect(code('map/style.ts')).toMatch(/STYLE_TIMEOUT_MS/);
+    expect(code('map/style.ts')).toMatch(/controller\.abort\(/);
+  });
+
   it('honours prefers-reduced-motion for every camera move', () => {
     // `styles.css` has the media query and pointed here for the camera work,
     // which was never implemented: every recentre and fit animated regardless.

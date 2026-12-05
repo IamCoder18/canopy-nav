@@ -207,10 +207,51 @@ function guardOrderComparisons(node: unknown): unknown {
   return node.map(guardOrderComparisons);
 }
 
-export async function buildStyle(): Promise<StyleSpecification> {
-  const res = await fetch(TILES);
-  if (!res.ok) throw new Error(`Tile style unavailable (HTTP ${res.status})`);
-  const style = (await res.json()) as StyleSpecification;
+/**
+ * How long the tile style may take before the offline style is used instead.
+ *
+ * This fetch had **no deadline**, and its failure mode is a map that does not
+ * render: until the request settles, the map holds the empty placeholder style
+ * it was constructed with — background colour, no layers, no map — and nothing
+ * falls back, because nothing has failed yet. A request that hangs (a captive
+ * portal, a black-holed route, WiFi with no internet behind it — all everyday
+ * in a car) hangs the map with it, forever.
+ *
+ * The substitute is free and local: `offlineStyle` is built synchronously from
+ * geometry already on the device, so giving up on the network costs nothing but
+ * the better cartography. 8 s is the same order as the app's other network
+ * deadlines (12 s for geocoding, 20 s for routing) and much longer than this
+ * small document needs on any connection that is going to answer at all.
+ */
+export const STYLE_TIMEOUT_MS = 8_000;
+
+/**
+ * Fetch and transform the online tile style.
+ *
+ * `fetcher`/`timeoutMs` are injectable for tests; both default to the real
+ * thing. The deadline covers the body read as well as the response headers —
+ * a request that delivers headers and then stalls is the same hung map.
+ */
+export async function buildStyle(
+  options: { fetcher?: typeof fetch; timeoutMs?: number } = {},
+): Promise<StyleSpecification> {
+  const timeoutMs = options.timeoutMs ?? STYLE_TIMEOUT_MS;
+  // Hand-rolled rather than `AbortSignal.timeout`: as in `regions/service.ts`,
+  // that API does not exist in every WebView this app ships to, and a boot
+  // that cannot give up is the bug being fixed.
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException(`Timed out after ${timeoutMs} ms`, 'TimeoutError')),
+    timeoutMs,
+  );
+  let style: StyleSpecification;
+  try {
+    const res = await (options.fetcher ?? fetch)(TILES, { signal: controller.signal });
+    if (!res.ok) throw new Error(`Tile style unavailable (HTTP ${res.status})`);
+    style = (await res.json()) as StyleSpecification;
+  } finally {
+    clearTimeout(timer);
+  }
 
   const layers = style.layers as LayerDef[];
   for (const layer of layers) {

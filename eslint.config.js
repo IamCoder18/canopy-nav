@@ -22,7 +22,11 @@ export default tseslint.config(
     // `public` is static assets copied verbatim — and since the sound engine
     // (§20) it holds the ONNX Runtime's wasm glue, which is generated code and
     // not this project's to lint.
-    ignores: ['dist', 'node_modules', 'android', 'e2e-screenshots', 'server/target', 'public'],
+    // `e2e-screenshots` and `probe-shots` are evidence, not shipped code: the
+    // first is the browser suites' screenshot output, the second the scratch
+    // workspace for one-off browser probes (§14.27's map-boot measurement lives
+    // there). Both are gitignored artifacts of runs.
+    ignores: ['dist', 'node_modules', 'android', 'e2e-screenshots', 'probe-shots', 'server/target', 'public'],
   },
 
   js.configs.recommended,

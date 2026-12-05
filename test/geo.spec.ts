@@ -854,4 +854,29 @@ describe('pointAtDistance / lookAheadAlongRoute', () => {
     const flat = (p: LatLng) => ({ x: p[0] * 200, y: -p[1] * 200 });
     expect(Number.isFinite(lookAheadAlongRoute(flat, car, car, corner, along, 20))).toBe(true);
   });
+
+  it('solves the same on a many-vertex route as on its two-vertex form', () => {
+    // The solver probes the polyline dozens of times per bisection; the
+    // probes bisect a cached cumulative table instead of re-walking the
+    // segments, and the answer must not move for it. 201 vertices is the
+    // motorway-long case where the old walk was real work per fix.
+    const flat = (p: LatLng) => ({ x: p[0] * 200, y: -p[1] * 200 });
+    const long: LatLng[] = Array.from({ length: 201 }, (_, i) => [0, i * 0.001] as LatLng);
+    const d = lookAheadAlongRoute(flat, [0, 0], [0, 0], long, 0, 20);
+    expect(Math.abs(d - (20 * (6371008.8 * Math.PI / 180)) / 200)).toBeLessThan(0.25);
+  });
+
+  it('clamps the aim at the end of the route instead of extrapolating', () => {
+    // Near the destination `along + lookAhead` overhangs the line; the aim
+    // must sit on the last vertex, never past it. (The old probe path clamped
+    // through `pointAtDistance`; the cumulative-table path must clamp the
+    // same way.)
+    const short: LatLng[] = [[0, 0], [0, 0.001]];
+    const along = SEG * 0.99;
+    const car = pointAtDistance(short, along);
+    const flat = (p: LatLng) => ({ x: p[0] * 200, y: -p[1] * 200 });
+    const d = lookAheadAlongRoute(flat, car, car, short, along, 20);
+    expect(Number.isFinite(d)).toBe(true);
+    expect(pointAtDistance(short, along + d)).toEqual([0, 0.001]);
+  });
 });

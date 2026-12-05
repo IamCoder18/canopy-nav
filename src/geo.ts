@@ -404,6 +404,62 @@ export function pointAtDistance(line: LatLng[], along: number): LatLng {
 }
 
 /**
+ * Cumulative distance to every vertex of `line`, cached by the (immutable)
+ * geometry array — the same bargain `lineLength`'s cache makes.
+ *
+ * This exists for the look-ahead solver, which probes the route dozens of
+ * times per bisection: each probe used to walk the segments again, so a solve
+ * cost `probes × vertices` haversines — tens of thousands of them per GPS fix
+ * on a motorway-long route, all asking the same question about the same
+ * static line. With the cumulative table a solve is one walk plus a binary
+ * search per probe.
+ */
+const cumulativeCache = new WeakMap<LatLng[], number[]>();
+function cumulativeDistances(line: LatLng[]): number[] {
+  const cached = cumulativeCache.get(line);
+  if (cached !== undefined) return cached;
+  const cum = new Array<number>(line.length);
+  let t = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (i > 0) t += haversine(line[i - 1], line[i]);
+    cum[i] = t;
+  }
+  cumulativeCache.set(line, cum);
+  return cum;
+}
+
+/**
+ * Point at `along` metres into `line` (clamped to its extent), found by
+ * bisecting `cum` — O(log n) instead of `pointAtFraction`'s walk.
+ *
+ * Same interpolation as `pointAtDistance`, including its clamping (which
+ * matters here: `along + lookAhead` overhangs the end of the route on the
+ * approach to a destination, and the aim point must sit on the last vertex,
+ * not extrapolate).
+ */
+function pointAtCum(line: LatLng[], cum: number[], along: number): LatLng {
+  const total = cum[cum.length - 1] ?? 0;
+  const at = Math.max(0, Math.min(total, along));
+  // Last vertex at or before `at`. Zero-length segments resolve to their later
+  // vertex, which is the same coordinate as the earlier one.
+  let lo = 0;
+  let hi = line.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (cum[mid] <= at) lo = mid;
+    else hi = mid - 1;
+  }
+  const i = lo;
+  if (i >= line.length - 1) return line[line.length - 1] ?? [0, 0];
+  const seg = cum[i + 1] - cum[i];
+  const t = seg <= 0 ? 0 : (at - cum[i]) / seg;
+  return [
+    line[i][0] + (line[i + 1][0] - line[i][0]) * t,
+    line[i][1] + (line[i + 1][1] - line[i][1]) * t,
+  ];
+}
+
+/**
  * The direction the road runs at `along` metres into `line`, in degrees
  * clockwise from north.
  *
@@ -569,8 +625,11 @@ export function lookAheadAlongRoute(
 ): number {
   const total = lineLength(route);
   if (total <= 0 || route.length < 2) return 0;
+  // The cumulative table is built once and bisected per probe; `pointAtDistance`
+  // would re-walk the whole polyline on every one of the solver's probes.
+  const cum = cumulativeDistances(route);
   return solveLookAhead((ahead) => {
-    const aim = pointAtDistance(route, along + ahead);
+    const aim = pointAtCum(route, cum, along + ahead);
     const shifted: LatLng = [subject[0] + centre[0] - aim[0], subject[1] + centre[1] - aim[1]];
     return project(shifted).y - project(centre).y;
   }, offsetPx);

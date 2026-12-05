@@ -1468,6 +1468,13 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * its own fresh projection. `along` is also handed to `MapView` so the
    * look-ahead can aim *along the polyline* rather than along a straight
    * bearing from the car.
+   *
+   * `speed` is the fix's own ground speed, and it is what the auto zoom is
+   * derived from: `map/followZoom.ts` turns it into how far ahead of the car
+   * the camera should be *looking*, so the framing follows the drive — a city
+   * block up close, a motorway from further back — without this file (or any
+   * road classification) deciding which is which. Passed raw and unsmoothed:
+   * smoothing needs the fix stream's clock, which is the policy's business.
    */
   const followCam = useMemo(() => {
     if (!navActive || !follow || !route || route.geometry.length < 2) return null;
@@ -1480,10 +1487,11 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       // well inside the banner-free part of the viewport at 412px tall. Google's
       // own navigation camera sits in this range.
       pitch: 55,
+      speed: fix.speed,
       route: route.geometry,
       along: cameraAlong,
     };
-  }, [navActive, follow, route, location]);
+  }, [navActive, follow, route, location, fix.speed]);
 
   /**
    * Advance "already driven" from where the car actually is.
