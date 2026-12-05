@@ -17,7 +17,7 @@ import { renderEarcon, SAMPLE_RATE } from '../src/audio/earcons';
 import type { SoundSink, PlayHandle, PlayOptions, SinkStats } from '../src/audio/sink';
 import type { OrtRuntime, OrtSession, OrtTensor, Tokenizer } from '../src/audio/tts/synth';
 import type { VoiceProvider } from '../src/audio/tts/voices';
-import { STYLE_DIM, STYLE_FRAMES } from '../src/audio/tts/voices';
+import { styleFor, STYLE_DIM, STYLE_FRAMES } from '../src/audio/tts/voices';
 import { phonemizeForSpeech } from '../src/audio/tts/phonemize';
 
 /* ------------------------------------------------------------- fakes */
@@ -322,6 +322,24 @@ describe('priming', () => {
     engine.prime([{ text: 'Old route prompt.' }]);
     engine.prime([{ text: 'New route prompt.' }]);
     expect(engine.pendingPrimed).toBeLessThanOrEqual(1);
+  });
+});
+
+describe('the style row', () => {
+  it('is indexed by input length, with the boundary tokens not counted', () => {
+    // Pure index arithmetic, and worth pinning exactly: it is the one link in
+    // the chain the golden recording cannot separate from machine noise (a row
+    // one off moves the waveform by about as much as a CPU does). Row 0 for
+    // nothing but the boundaries; one row per token beyond them; the last row
+    // held for anything longer than the matrix covers.
+    const voice = new Float32Array(STYLE_DIM * STYLE_FRAMES);
+    for (let f = 0; f < STYLE_FRAMES; f += 1) voice[f * STYLE_DIM] = f;
+    const rowOf = (tokens: number) => styleFor(voice, tokens)[0];
+    expect(rowOf(2)).toBe(0); // nothing but the boundaries
+    expect(rowOf(3)).toBe(1); // one phoneme in
+    expect(rowOf(62)).toBe(60); // the golden sentence
+    expect(rowOf(2 + STYLE_FRAMES)).toBe(STYLE_FRAMES - 1);
+    expect(rowOf(2 + STYLE_FRAMES * 4)).toBe(STYLE_FRAMES - 1);
   });
 });
 

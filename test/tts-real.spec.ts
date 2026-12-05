@@ -139,8 +139,15 @@ describe('the model', () => {
       style: styleFor(await diskVoices('af_heart'), GOLDEN_IDS.length),
       speed: 1,
     });
-    expect(pcm.length).toBe(GOLDEN_SAMPLES);
-    // 3.7 seconds of speech is not silence and is not a test tone.
+    // 3.7 seconds of speech is not silence and is not a test tone. The length
+    // is machine-dependent at the ~1% level — the duration regulator rounds
+    // per phoneme and the rounding lands where the CPU's kernels land (the
+    // same graph gives 88,200 samples on one machine and 88,800 on the CI
+    // runner) — so the bounds are a band, not a point. What catches a *wrong*
+    // pipeline is the token golden above and the envelope below, neither of
+    // which moves with the hardware.
+    expect(pcm.length).toBeGreaterThan(GOLDEN_SAMPLES * 0.985);
+    expect(pcm.length).toBeLessThan(GOLDEN_SAMPLES * 1.015);
     expect(pcm.length / SAMPLE_RATE).toBeGreaterThan(3.5);
     expect(pcm.length / SAMPLE_RATE).toBeLessThan(3.9);
     expect(rms(pcm)).toBeGreaterThan(0.02);
@@ -162,13 +169,48 @@ describe('the model', () => {
       style: styleFor(await diskVoices('af_heart'), GOLDEN_IDS.length),
       speed: 1,
     });
-    expect(pcm.length).toBe(golden.length);
-    // Bit-exact on the same runtime; within a whisper on a different build of
-    // the same kernels. A wrong tokenizer, a wrong style row or a swapped model
-    // is off by whole milliseconds, not by a thousandth.
-    let maxDiff = 0;
-    for (let i = 0; i < pcm.length; i += 1) maxDiff = Math.max(maxDiff, Math.abs(pcm[i] - golden[i]));
-    expect(maxDiff).toBeLessThan(1e-3);
+    // Compared at two strengths, because the waveform is only *nearly*
+    // reproducible across machines: same model, same inputs, same runtime
+    // version — but the duration regulator's per-phoneme rounding follows the
+    // CPU's kernels, so one machine says 88,200 samples and another 88,800.
+    //
+    // Bit-level, when the lengths agree (they do on the machine that made the
+    // fixture — and this is where a wrong tokenizer or a style row one off
+    // shows up as whole milliseconds of difference).
+    if (pcm.length === golden.length) {
+      let maxDiff = 0;
+      for (let i = 0; i < pcm.length; i += 1) maxDiff = Math.max(maxDiff, Math.abs(pcm[i] - golden[i]));
+      expect(maxDiff).toBeLessThan(1e-3);
+    }
+    // Envelope-level, everywhere: the loudness profile of the sentence over
+    // time is the same shape whatever the hardware did to its timing. A
+    // different voice, a different style row, a swapped model or a different
+    // sentence *changes the shape*; a 0.7% timing drift does not.
+    expect(pcm.length).toBeGreaterThan(golden.length * 0.985);
+    expect(pcm.length).toBeLessThan(golden.length * 1.015);
+    const envelope = (x: Float32Array, windows = 24) => {
+      const out: number[] = [];
+      const per = Math.floor(x.length / windows);
+      for (let w = 0; w < windows; w += 1) out.push(rms(x.subarray(w * per, (w + 1) * per)));
+      return out;
+    };
+    const a = envelope(pcm);
+    const b = envelope(golden);
+    const mean = (xs: number[]) => xs.reduce((s, v) => s + v, 0) / xs.length;
+    const ma = mean(a);
+    const mb = mean(b);
+    let dot = 0;
+    let ea = 0;
+    let eb = 0;
+    for (let i = 0; i < a.length; i += 1) {
+      dot += (a[i] - ma) * (b[i] - mb);
+      ea += (a[i] - ma) ** 2;
+      eb += (b[i] - mb) ** 2;
+    }
+    const corr = dot / Math.sqrt(ea * eb);
+    expect(corr).toBeGreaterThan(0.98);
+    expect(rms(pcm)).toBeGreaterThan(rms(golden) * 0.85);
+    expect(rms(pcm)).toBeLessThan(rms(golden) * 1.15);
   }, 60_000);
 
   it('is deterministic: the same inputs, the same wave, every time', async () => {

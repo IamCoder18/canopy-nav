@@ -54,7 +54,7 @@ is in [STATUS.md](./STATUS.md).
 npm install
 npm run tts:fetch    # download the speech model (~120 MB, hash-pinned) into public/tts/
 npm run dev          # dev server
-npm test             # 1,595 unit tests
+npm test             # 1,596 unit tests
 npm run check        # typecheck + lint + unit tests
 npm run build        # typecheck + production build
 npm run verify       # every gate (unit, build, browser suites, audits)
@@ -201,7 +201,7 @@ set in ~75 ms warm) while avoiding an NDK toolchain of protobuf, boost and frien
 
 ```bash
 npm run verify       # every gate below, in one command (what CI runs)
-npm test             # 1,595 unit tests across 86 files
+npm test             # 1,596 unit tests across 86 files
 npm run check        # typecheck + type-aware lint + unit tests
 npm run e2e          # 93 browser checks against the built bundle (run per fixture format)
 npm run screens      # 53 checks × 3 viewports, plus compact-width checks

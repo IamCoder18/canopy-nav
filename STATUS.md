@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1595 unit tests across 86 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1596 unit tests across 86 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,7 +199,7 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1595 passing**, 86 files |
+| Unit tests | `npm test` | **1596 passing**, 86 files |
 | End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **86 files, 1595 tests**. The previous
+retyped by hand. The table is the complete set: **86 files, 1596 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -362,7 +362,7 @@ reading it.
 | `prompts.spec.ts` | 11 | what a prompt says, from the one source both callers use: the banded distance in the sentence, the "now" form at 20 m keyed apart from its distance refresh, fresh-vs-refresh handling, and `stepPrompts` covering exactly the set the guidance effect will ask for |
 | `tts-normalize.spec.ts` | 26 | guidance text to speakable text: "300 m" → "300 meters" and "1 km" → "1 kilometer", "N Main St" → "North Main Street" while "St Louis" is left alone, and clause splitting that keeps punctuation with its clause |
 | `tts-emotion.spec.ts` | 8 | the emotion profiles as numbers: urgent is faster, louder and higher than calm with clauses run tighter, warm is slower and softer than neutral, every knob inside the range the DSP honours, and one cache key per feeling |
-| `tts-engine.spec.ts` | 19 | orchestration over a counted fake synthesizer: clause order and the breath between them, the cache (one synthesis per sentence, ever), priming that pays for itself, cancellation whose handlers never fire, and every error mapped to the code the policy reasons about |
+| `tts-engine.spec.ts` | 20 | orchestration over a counted fake synthesizer: clause order and the breath between them, the cache (one synthesis per sentence, ever), priming that pays for itself, cancellation whose handlers never fire, and every error mapped to the code the policy reasons about |
 | `tts-real.spec.ts` | 16 | the real 88 MB model on real audio: a golden recording pinned to Kokoro's own reference implementation (the test that would have caught the tokenizer that dropped the space after a comma), the emotions measured as duration/loudness/pitch on real speech, the reference token ids, determinism, and an RTF gate |
 | `voice.spec.ts` | 19 | the policy of a voice that talks to a driver, against an engine that throws, errors late and lies: the key released on failure so an instruction is retried rather than swallowed, the one-deep queue that keeps a distance refresh from cutting a sentence in half, the first prompt of a trip held while the engine comes up, and an engine death that takes the claim away as well as the speech |
 | `serve.spec.ts` | 16 | test-server path containment and no side effects on import |
@@ -1946,7 +1946,7 @@ src/
                               and retrieve-by-id installs (§19)
     PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1595 unit tests, 86 files
+test/            1596 unit tests, 86 files
 test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
@@ -2488,7 +2488,7 @@ three cold-start console warnings (§3.15).
 npm install
 npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1595 unit tests
+npm test             # 1596 unit tests
 npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle
