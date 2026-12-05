@@ -5,7 +5,7 @@ with **fully offline OpenStreetMap routing**.
 
 **Stack:** Capacitor + React 19 + TypeScript + Vite + MapLibre GL
 **Repo:** https://github.com/IamCoder18/canopy-nav
-**Latest release:** v1.3.2 (APK attached). The work in it — including the offline
+**Latest release:** v1.4.1 (APK attached). The work in it — including the offline
 Valhalla engine (§17) and the packserver program (§19) — is recorded below, pass by pass:
 
 - **§3.17–3.18** — §3.17 closes the ETA gap this document once called the most dangerous
