@@ -91,22 +91,25 @@ const FILES = [
  * The ONNX Runtime wasm build, copied from the installed npm package.
  *
  * More than one file: since 1.22 the runtime loads its wasm through a small
- * `.mjs` glue module per mode (the asyncify one for the wasm fallback, the jsep
- * one for WebGPU), so copying only the `.wasm` — the obvious file — leaves the
- * runtime fetching a module that does not exist and the engine dead on its
- * feet. All of them are copied; they are ~23 MB together and the runtime knows
- * which it wants.
+ * `.mjs` glue module, so copying only the `.wasm` — the obvious file — leaves
+ * the runtime fetching a module that does not exist and the engine dead on its
+ * feet (it was, for a while; see §20).
+ *
+ * Exactly one pair, and it is the asyncify one: synthesis runs the wasm
+ * execution provider by design (`src/audio/tts/ortload.ts` — WebGPU fought the
+ * map for the GPU and lost). The other variants this package ships — the jsep
+ * pair for the WebGPU provider and the plain pair for the wasm-only entry —
+ * are ~44 MB of files nothing loads, and they rode along in the APK once. If
+ * WebGPU is ever re-enabled, `ort-wasm-simd-threaded.jsep.mjs` and
+ * `.jsep.wasm` come back here; the runtime names them itself, and a missing
+ * one fails in the same obvious way.
  */
 const ORT_WASM = {
   dir: join(ROOT, 'node_modules', 'onnxruntime-web', 'dist'),
   to: join(DEST, 'ort'),
   files: [
-    'ort-wasm-simd-threaded.jsep.mjs',
-    'ort-wasm-simd-threaded.jsep.wasm',
     'ort-wasm-simd-threaded.asyncify.mjs',
     'ort-wasm-simd-threaded.asyncify.wasm',
-    'ort-wasm-simd-threaded.mjs',
-    'ort-wasm-simd-threaded.wasm',
   ],
 };
 

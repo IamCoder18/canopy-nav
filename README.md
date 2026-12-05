@@ -52,7 +52,7 @@ is in [STATUS.md](./STATUS.md).
 
 ```bash
 npm install
-npm run tts:fetch    # download the speech model (~110 MB, hash-pinned) into public/tts/
+npm run tts:fetch    # download the speech model (~120 MB, hash-pinned) into public/tts/
 npm run dev          # dev server
 npm test             # 1,595 unit tests
 npm run check        # typecheck + lint + unit tests

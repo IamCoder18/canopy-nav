@@ -1957,7 +1957,7 @@ tools/build-pack.mjs     132  extract -> Valhalla routing pack (.tar of .gph til
 tools/serve.mjs         306 LAN static server for on-device manual testing
 tools/offline-smoke.mjs 253 device smoke: install the APK, go offline, import a fixture through the WebView DevTools socket, and scan logcat
 tools/bundle-budget.mjs 257 gzip size budget per role (entry, map vendor, engines, speech, totals); fails on regression
-tools/fetch-tts.mjs   192  fetch the speech model + voices + runtime wasm
+tools/fetch-tts.mjs   195  fetch the speech model + voices + runtime wasm
                              into public/tts/, every byte pinned by sha256
 tools/verify.mjs 149 every gate in one command: local and CI run this same list
 tools/reflow.mjs        382 chrome overlap at 100/175/200% text (§13.8) — a
