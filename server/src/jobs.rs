@@ -26,6 +26,16 @@ pub struct Job {
     #[serde(skip)]
     pub created: Option<Instant>,
 }
+/// One `GET /v1/builds` row: the exact `Job` wire shape (flattened, so status
+/// consumers see no second schema to track) with `ageSecs` layered on top.
+/// `None` age stays `null` rather than inventing a zero for unknown creation.
+#[derive(Serialize)]
+pub struct Listed {
+    #[serde(flatten)]
+    pub job: Job,
+    #[serde(rename = "ageSecs")]
+    pub age_secs: Option<u64>,
+}
 pub struct Rate {
     pub active: usize,
     pub times: VecDeque<Instant>,
@@ -126,6 +136,30 @@ impl State {
             .filter(|j| j.owner == owner && self.dir(id).is_dir())
             .cloned()
             .ok_or_else(|| Error::new("not_found", "Build not found"))
+    }
+    /// Browse listing behind `GET /v1/builds`: the same serialised record the
+    /// status endpoint shows, plus `ageSecs` measured at listing time. Newest
+    /// first so a UI can render the latest build unsorted, and jobs without a
+    /// `created` stamp sort last instead of panicking or jumping the queue.
+    /// In-memory like everything else here: a restart forgets jobs and a CLI
+    /// prune empties their rows, which is why `State::get`'s visibility rules
+    /// (owning key, surviving build dir) apply unchanged.
+    pub fn list(&self, owner: &str) -> Vec<Listed> {
+        let mut jobs: Vec<Job> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|j| j.owner == owner && self.dir(&j.id).is_dir())
+            .cloned()
+            .collect();
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.created));
+        jobs.into_iter()
+            .map(|job| Listed {
+                age_secs: job.created.map(|t| t.elapsed().as_secs()),
+                job,
+            })
+            .collect()
     }
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Job)) {
         if let Some(j) = self.jobs.lock().unwrap().get_mut(id) {

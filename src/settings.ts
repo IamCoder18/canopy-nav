@@ -355,13 +355,105 @@ export function isEndpointUsable(raw: string): boolean {
   return raw.trim().length > 0 && validateEndpoint(raw) === null;
 }
 
+/**
+ * One pack server's credentials — what `regions/service.ts` needs to talk to it.
+ *
+ * Deliberately just the pair: the transport layer must not know about names or
+ * ids, and a bare `{url, apiKey}` stays valid wherever a server is meant.
+ */
 export interface PackServiceSettings { url: string; apiKey: string; }
-export function readPackService(store: Store | null = defaultStore()): PackServiceSettings {
-  try {
-    const v = JSON.parse(safeGet(store, SETTINGS_KEYS.packService) ?? '{}') as Partial<PackServiceSettings>;
-    return { url: typeof v.url === 'string' ? v.url.trim() : '', apiKey: typeof v.apiKey === 'string' ? v.apiKey.trim() : '' };
-  } catch { return { url: '', apiKey: '' }; }
+
+/**
+ * A configured pack server: credentials plus the human label and local id that
+ * make several of them manageable.
+ *
+ * The app supports several servers — a home LAN box, a friend's, a hosted one —
+ * because one address per install was the first thing that broke the moment a
+ * second server existed: the settings held exactly one pair and choosing which
+ * server builds an upload meant overwriting it. The list is the model; "which
+ * one is active" is a pointer into it, not a second copy of the credentials.
+ */
+export interface PackServer extends PackServiceSettings {
+  /** Stable local id; never sent to any server. */
+  id: string;
+  /** User-editable label. Defaults to the host name when added. */
+  name: string;
 }
-export function writePackService(value: PackServiceSettings, store: Store | null = defaultStore()): string | null {
-  return persist(store, SETTINGS_KEYS.packService, JSON.stringify({ url: value.url.trim(), apiKey: value.apiKey.trim() }));
+
+/**
+ * The stored list key. The legacy single-server key (`SETTINGS_KEYS.packService`)
+ * is read once for migration and never written again: a downgraded app should
+ * still find its original pair rather than an empty settings screen.
+ */
+const PACK_SERVERS_KEY = `${PREFIX}packServers`;
+const ACTIVE_PACK_SERVER_KEY = `${PREFIX}activePackServer`;
+
+/** A local id for a new pack server. Random, not derived from anything. */
+export function packServerId(): string {
+  return `srv_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Default label for a server: its host, so the list reads like locations. */
+function hostName(url: string): string {
+  try { return new URL(url).host || 'Pack server'; } catch { return 'Pack server'; }
+}
+
+/**
+ * The configured pack servers, oldest first.
+ *
+ * When the new key has never been written and the legacy single-server blob
+ * holds real credentials, they are carried over as one server named after its
+ * host — a settings screen that silently forgets a working server is worse than
+ * a migration write. The migration is persisted immediately so two readers can
+ * never disagree about what is configured.
+ */
+export function readPackServers(store: Store | null = defaultStore()): PackServer[] {
+  const raw = safeGet(store, PACK_SERVERS_KEY);
+  if (raw !== null) {
+    try {
+      const list = JSON.parse(raw) as Partial<PackServer>[];
+      if (!Array.isArray(list)) return [];
+      return list
+        .filter((s): s is PackServer =>
+          !!s && typeof s.id === 'string' && typeof s.name === 'string'
+          && typeof s.url === 'string' && typeof s.apiKey === 'string')
+        .map((s) => ({ id: s.id, name: s.name.trim() || hostName(s.url), url: s.url.trim(), apiKey: s.apiKey.trim() }));
+    } catch { return []; }
+  }
+  // First read after an upgrade: fold the old single pair into the list.
+  try {
+    const legacy = JSON.parse(safeGet(store, SETTINGS_KEYS.packService) ?? '{}') as Partial<PackServiceSettings>;
+    const url = typeof legacy.url === 'string' ? legacy.url.trim() : '';
+    const apiKey = typeof legacy.apiKey === 'string' ? legacy.apiKey.trim() : '';
+    if (!url && !apiKey) return [];
+    const migrated: PackServer[] = [{ id: packServerId(), name: hostName(url), url, apiKey }];
+    persist(store, PACK_SERVERS_KEY, JSON.stringify(migrated));
+    return migrated;
+  } catch { return []; }
+}
+
+export function writePackServers(servers: PackServer[], store: Store | null = defaultStore()): string | null {
+  return persist(store, PACK_SERVERS_KEY, JSON.stringify(
+    servers.map((s) => ({ id: s.id, name: s.name.trim(), url: s.url.trim(), apiKey: s.apiKey.trim() })),
+  ));
+}
+
+/**
+ * The server used by default: the one last chosen for an upload or browse, so
+ * the pickers open where the driver left off. A missing or dangling id simply
+ * means "first server"; callers fall back, nothing else needs to know.
+ */
+export function readActivePackServerId(store: Store | null = defaultStore()): string | null {
+  const id = safeGet(store, ACTIVE_PACK_SERVER_KEY);
+  return id && id.trim() ? id.trim() : null;
+}
+
+export function writeActivePackServerId(id: string | null, store: Store | null = defaultStore()): string | null {
+  return id ? persist(store, ACTIVE_PACK_SERVER_KEY, id) : clearThen(store, ACTIVE_PACK_SERVER_KEY);
+}
+
+/** `clear` is module-private and returns nothing; this keeps the null case tidy. */
+function clearThen(store: Store | null, key: string): null {
+  clear(key, store);
+  return null;
 }

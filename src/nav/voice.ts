@@ -1,19 +1,24 @@
 /**
- * Spoken guidance.
+ * Spoken guidance: what is said, when, and whether it is heard at all.
  *
- * The navigation overlay has shown a Mute button since the first release, and it
- * muted nothing: an exhaustive search for `AudioContext`, `new Audio`,
- * `speechSynthesis`, `vibrate` and any bundled audio returned zero functional
- * hits. A driver taps Mute, hears no change, and concludes voice prompts are
- * off — which is the most damaging way for a single control to lie, because the
- * conclusion is safe-looking and wrong.
+ * ## The history this replaces
  *
- * So this wires the Web Speech API, which the Android WebView supports through
- * the platform's own text-to-speech engine. Nothing is bundled: no audio files,
- * no `AudioContext`, nothing to decode on a phone that is already parsing a
- * province in a worker.
+ * This module was written after the navigation overlay shipped a Mute button
+ * that muted nothing — the app had no sound at all — and it wired the Web
+ * Speech API to the *platform's* text-to-speech engine to fix that. Which it
+ * did, on devices that had one. The Android WebView reports `speechSynthesis`
+ * truthfully even with no TTS engine installed and fails on the first real
+ * attempt, so on the most common configuration the driver heard silence and
+ * blamed the road. And the platform engine has one voice, one mood, and a
+ * network dependency dressed up as a local one.
  *
- * Design decisions that matter for a car:
+ * So the platform layer is gone. What speaks now is the engine in
+ * `src/audio/` — a neural synthesizer that runs inside the app, offline, with
+ * a voice that can be soft or urgent or warm (`src/audio/tts/emotion.ts`).
+ * What *this* module keeps is the part that was right and is not about
+ * synthesis at all: the policy of a voice that talks to a driver.
+ *
+ * ## The policy, unchanged where it matters
  *
  *  - **Say on the maneuver, not the metre.** Distance is on screen and changes
  *    constantly; speaking it would mean talking over the driver. The instruction
@@ -26,22 +31,29 @@
  *    maneuver cancels the utterance in progress, so a turn instruction is never
  *    queued behind a stale one. A distance refresh of the instruction already
  *    being spoken does *not* interrupt: it waits its turn and speaks the newest
- *    number when the sentence in flight is done. Before this distinction
- *    existed, every 50 m of driving cut the sentence being spoken in half and
- *    restarted it — at 50 km/h a new bucket every 3.6 s against utterances of
- *    about the same length, so the driver never heard a complete prompt.
+ *    number when the sentence in flight is done.
  *  - **A failed instruction is retried, not swallowed.** The dedup key is
  *    released when the engine refuses to speak, so the same instruction is
  *    offered again on the next tick instead of being suppressed forever as a
  *    "repeat".
- *  - **Degrade honestly.** No `speechSynthesis` means no voice guidance, and an
- *    engine that fails for good — the WebView that exposes the API with no TTS
- *    engine installed, which is the common Android-without-Google-TTS case —
- *    takes the capability away *visibly*: `isVoiceAvailable()` turns false and
- *    `onVoiceAvailabilityChange` tells the UI, so the control becomes the
- *    disabled, explaining one rather than a Mute button for speech that can
- *    never happen.
+ *  - **Degrade honestly.** An engine that fails for good — no model, no audio
+ *    path, a WebView with nothing to play through — takes the capability away
+ *    *visibly*: `isVoiceAvailable()` turns false and `onVoiceAvailabilityChange`
+ *    tells the UI, so the control becomes the disabled, explaining one rather
+ *    than a Mute button for speech that can never happen.
+ *
+ * ## What is new here
+ *
+ *  - **Emotion.** An `Utterance` carries how it should feel — `urgent` for an
+ *    imminent turn, `warm` for arrival, `calm` for a distance refresh — and the
+ *    engine turns that into voice, rate, pitch and level. The policy decides
+ *    *when*; the emotion says *how*.
+ *  - **An engine seam, not a platform API.** `setSpeechEngine` is what tests
+ *    fake and what `src/audio/host.ts` fills with the real thing. The policy is
+ *    now testable without a WebView, a synthesizer or a speaker.
  */
+
+import type { Emotion } from '../audio/tts/emotion';
 
 /**
  * What `speak()` did with a request.
@@ -63,17 +75,44 @@ export interface Utterance {
    * instruction the driver is already hearing.
    */
   priority: 'assertive' | 'polite';
+  /**
+   * How it should feel. Defaults to `neutral`; the caller knows which prompts
+   * are urgent and which are a relief, and that knowledge is what makes the
+   * same voice able to whisper a countdown and bark a turn.
+   */
+  emotion?: Emotion;
+}
+
+/** What the engine calls back with, once per utterance. */
+export interface SpeechHandlers {
+  /** The utterance actually started — resets the engine's strike count. */
+  onStart?: () => void;
+  /** It finished, and was heard to the end. */
+  onEnd: () => void;
+  /**
+   * It did not. `synthesis-unavailable` and `not-allowed` mean the capability
+   * itself is gone; everything else is transient (see `FATAL_ERRORS`).
+   */
+  onError: (code: string) => void;
 }
 
 /**
- * The language the guidance strings are written in.
+ * The seam between policy and sound.
  *
- * Set on every utterance rather than left to the engine: on a device whose
- * locale is French, the engine's default voice reads "turn left onto Main
- * Street" with French phonetics. The app's strings are English, so the speech
- * is English.
+ * `src/audio/host.ts` implements it over the real engine; tests implement it
+ * with a bag of callbacks. The contract is what the policy needs and no more:
+ * `speak` takes exactly one utterance at a time — anything already speaking is
+ * superseded and its handlers are never called, because a superseded prompt
+ * failed nothing.
  */
-const SPEECH_LANG = 'en';
+export interface SpeechEngine {
+  speak(u: { text: string; emotion: Emotion }, handlers: SpeechHandlers): void;
+  cancel(): void;
+  /** False when this engine will never speak. */
+  isAvailable(): boolean;
+  /** Fired when `isAvailable()` may have changed its answer. Returns unsubscribe. */
+  onAvailabilityChange(cb: () => void): () => void;
+}
 
 /**
  * The distance rungs guidance is announced at.
@@ -96,7 +135,7 @@ const SPARSE_STEP_IMPERIAL = 16093;
 
 /**
  * Failures that mean the capability is gone, not that this utterance was
- * refused: no synthesis engine at all, or speech denied to the app. Retrying
+ * refused: no model to synthesize with, or playback denied to the app. Retrying
  * cannot help, so the honest response is to stop claiming voice guidance at
  * all. Everything else — `audio-hardware` included, because a phone call owns
  * the audio path and hands it back — is transient until three refusals in a row
@@ -107,26 +146,43 @@ const FATAL_ERRORS = new Set(['synthesis-unavailable', 'not-allowed']);
 /**
  * How many consecutive refusals mark the engine dead.
  *
- * One `synthesis-failed` can be a flaky network voice; three in a row is an
- * engine that cannot speak. The counter resets when an utterance actually
- * starts, so an engine that recovers keeps working — but only if it recovered
- * before its third strike.
+ * One `synthesis-failed` can be a flaky decode; three in a row is an engine
+ * that cannot speak. The counter resets when an utterance actually starts, so
+ * an engine that recovers keeps working — but only if it recovered before its
+ * third strike.
  */
 const FAILURE_LIMIT = 3;
 
+let engine: SpeechEngine | null = null;
+let engineUnsubscribe: (() => void) | null = null;
+/** The utterance waiting for an engine to exist. One, newest wins. */
+let pending: Utterance | null = null;
+/** The utterance in flight, or null. Identity-checked by token, not by object. */
+let current: Utterance | null = null;
+let currentToken = 0;
+let currentKey: string | null = null;
+/** The one polite utterance waiting behind `current`. Newest wins. */
+let queued: Utterance | null = null;
+let lastKey: string | null = null;
+let engineDead = false;
+let consecutiveFailures = 0;
+const listeners = new Set<() => void>();
+
 /** Feature-detected plus engine-verified; see `markEngineDead`. */
 export function isVoiceAvailable(): boolean {
-  return !engineDead && typeof window !== 'undefined' && 'speechSynthesis' in window;
+  if (engineDead) return false;
+  if (engine && !engine.isAvailable()) return false;
+  return true;
 }
 
 /**
  * Called whenever `isVoiceAvailable()` may have changed its answer.
  *
- * The one way it changes is an engine that dies mid-session — the Android
- * WebView without a TTS engine reports `speechSynthesis` truthfully and fails
- * on the first real attempt. A UI that computed availability once per mount
- * would keep showing "Mute voice guidance" for speech that will never happen,
- * which is the exact lie this module exists to prevent. Returns the
+ * The ways it changes are an engine that dies mid-session and one that never
+ * arrives: a WebView with no way to play audio reports the API truthfully and
+ * fails on the first real attempt. A UI that computed availability once per
+ * mount would keep showing "Mute voice guidance" for speech that will never
+ * happen, which is the exact lie this module exists to prevent. Returns the
  * unsubscribe.
  */
 export function onVoiceAvailabilityChange(cb: () => void): () => void {
@@ -136,28 +192,47 @@ export function onVoiceAvailabilityChange(cb: () => void): () => void {
   };
 }
 
-let current: SpeechSynthesisUtterance | null = null;
-let currentKey: string | null = null;
-/** The one polite utterance waiting behind `current`. Newest wins. */
-let queued: Utterance | null = null;
-let lastKey: string | null = null;
-let engineDead = false;
-let consecutiveFailures = 0;
-const listeners = new Set<() => void>();
+/**
+ * Install the engine that speaks, replacing whatever was there.
+ *
+ * Called once with the real engine (`src/audio/host.ts`) and once per test with
+ * a fake. Installing also wires the engine's own availability changes through
+ * to `onVoiceAvailabilityChange`, and flushes an utterance that was accepted
+ * while there was nothing to speak it — the first prompt of a trip, which
+ * arrives before the model has finished loading and must not be lost.
+ */
+export function setSpeechEngine(next: SpeechEngine | null): void {
+  engineUnsubscribe?.();
+  engineUnsubscribe = null;
+  engine = next;
+  if (next) {
+    engineUnsubscribe = next.onAvailabilityChange(notify);
+  }
+  notify();
+  if (next && pending) {
+    const u = pending;
+    pending = null;
+    // The latch was set when the request was *accepted*; it has not been
+    // spoken yet, so it must not suppress its own flush.
+    releaseKey(u.key);
+    speak(u);
+  }
+}
 
 /**
  * Cancel anything in flight, including the queue.
  *
  * Called on unmount and whenever guidance is replaced. Without it, leaving the
- * navigating screen mid-utterance leaves the WebView speaking into the home
+ * navigating screen mid-utterance leaves the app speaking into the home
  * screen, which is the kind of bug that gets the app uninstalled.
  */
 export function cancelSpeech(): void {
   lastKey = null;
   queued = null;
+  pending = null;
   current = null;
   currentKey = null;
-  stopPlatform();
+  engine?.cancel();
 }
 
 /**
@@ -186,7 +261,7 @@ export function speak(u: Utterance): VoiceState {
   // Anything queued behind this point was waiting on a sentence that a more
   // urgent thing has now replaced; it is stale by definition.
   queued = null;
-  return start(u) ? 'speaking' : 'unavailable';
+  return start(u);
 }
 
 /** True while an utterance is in flight. Used by tests and diagnostics. */
@@ -205,6 +280,17 @@ export function isSpeaking(): boolean {
 export function voiceKey(instruction: string, metres: number, units: 'metric' | 'imperial'): string {
   return `${instruction}@${announceBand(metres, units)}`;
 }
+
+/**
+ * The rungs themselves, for the one caller that must enumerate them: the
+ * pre-synthesis pass (`src/nav/prompts.ts`), which builds every prompt a step
+ * will produce. Exported rather than duplicated because a second list would
+ * drift, and a primed prompt the driver never hears is the drift's price.
+ */
+export const ANNOUNCE_RUNGS: { metric: readonly number[]; imperial: readonly number[] } = {
+  metric: RUNGS_METRIC,
+  imperial: RUNGS_IMPERIAL,
+};
 
 /**
  * The rung a distance announces at — the smallest rung at or above `metres`.
@@ -228,12 +314,14 @@ export function announceBand(metres: number, units: 'metric' | 'imperial'): numb
 
 /* ------------------------------------------------------------------ internals */
 
-function stopPlatform(): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-  } catch {
-    // A cancelled synthesis is not an error worth surfacing.
+/** Tell every listener that the capability may have changed. Copy first. */
+function notify(): void {
+  for (const cb of [...listeners]) {
+    try {
+      cb();
+    } catch {
+      // One listener that throws must not keep the others uninformed.
+    }
   }
 }
 
@@ -246,18 +334,12 @@ function markEngineDead(): void {
   if (engineDead) return;
   engineDead = true;
   queued = null;
+  pending = null;
   current = null;
   currentKey = null;
   lastKey = null;
-  stopPlatform();
-  // Copy: a listener may unsubscribe itself while being notified.
-  for (const cb of [...listeners]) {
-    try {
-      cb();
-    } catch {
-      // One listener that throws must not keep the others uninformed.
-    }
-  }
+  engine?.cancel();
+  notify();
 }
 
 /**
@@ -265,12 +347,12 @@ function markEngineDead(): void {
  *
  * The key is released unconditionally here, and that is only reachable for a
  * *real* refusal: this module's own cancels — the cancel before a more urgent
- * utterance, or `cancelSpeech` — set `current` to something else before the
- * platform event arrives, so the guard in the handlers above has already
- * returned. A platform-side `canceled` or `interrupted` on the utterance still
- * current is the platform's doing, not this module's, and the instruction is
- * allowed to retry; it is only the strike count that spares it, because this
- * module did nothing wrong and the engine did nothing broken.
+ * utterance, or `cancelSpeech` — move `current` on before the engine's callback
+ * arrives, so the staleness guard in the handlers has already returned. An
+ * error on the utterance still current is the engine's doing, not this module's,
+ * and the instruction is allowed to retry; it is only the strike count that
+ * spares it, because this module did nothing wrong and the engine did nothing
+ * broken.
  */
 function failed(key: string, code: string): void {
   releaseKey(key);
@@ -286,65 +368,53 @@ function failed(key: string, code: string): void {
   if (consecutiveFailures >= FAILURE_LIMIT) markEngineDead();
 }
 
-/** Begin `u`, cancelling whatever was still talking first. False if the engine refused. */
-function start(u: Utterance): boolean {
-  current = null;
-  currentKey = null;
-  stopPlatform();
-
-  let utter: SpeechSynthesisUtterance;
-  try {
-    utter = new SpeechSynthesisUtterance(u.text);
-  } catch {
-    failed(u.key, 'synthesis-unavailable');
-    return false;
+/**
+ * Begin `u`. False means "not now": no engine has been installed yet, so the
+ * utterance is held — accepted, not refused — and flushed by `setSpeechEngine`.
+ */
+function start(u: Utterance): VoiceState {
+  if (!engine) {
+    pending = u;
+    return 'queued';
   }
 
-  // A little above default so it is audible over road noise without being
-  // startling; ~1.15x is roughly what navigation apps use. (Measured intent:
-  // the number is 1.05, chosen as the audible-uplift without the clipped
-  // urgency of 1.2.)
-  utter.rate = 1.05;
-  utter.pitch = 1;
-  utter.volume = 1;
-  utter.lang = SPEECH_LANG;
-  const local = pickLocalVoice();
-  if (local) utter.voice = local;
-
-  // Success resets the refusals: an engine that recovered keeps working. Both
-  // events count — `onstart` says the engine began, `onend` says it finished.
-  utter.onstart = () => {
-    consecutiveFailures = 0;
-  };
-  utter.onend = () => {
-    if (current !== utter) return;
-    consecutiveFailures = 0;
-    current = null;
-    currentKey = null;
-    pump();
-  };
-  utter.onerror = (ev) => {
-    if (current !== utter) return;
-    // The Android WebView reports a missing engine here and not as a throw —
-    // asynchronously, on the next task. This is the path that swallowed every
-    // instruction exactly once while `isVoiceAvailable()` still said `true`.
-    current = null;
-    currentKey = null;
-    failed(u.key, ev.error);
-  };
-
-  current = utter;
+  current = u;
   currentKey = u.key;
+  const token = ++currentToken;
+  const stale = () => currentToken !== token;
+
   try {
-    window.speechSynthesis.speak(utter);
-    return true;
+    // Explicit supersession: whatever was in flight is cancelled before the new
+    // sentence begins, so a turn instruction is never queued behind a stale one
+    // and no engine implementation has to infer the policy from call order.
+    engine.cancel();
+    engine.speak({ text: u.text, emotion: u.emotion ?? 'neutral' }, {
+      onStart: () => {
+        if (stale()) return;
+        // Success resets the refusals: an engine that recovered keeps working.
+        consecutiveFailures = 0;
+      },
+      onEnd: () => {
+        if (stale()) return;
+        current = null;
+        currentKey = null;
+        pump();
+      },
+      onError: (code) => {
+        if (stale()) return;
+        current = null;
+        currentKey = null;
+        failed(u.key, code);
+      },
+    });
+    return 'speaking';
   } catch {
-    // Some WebViews expose the API but throw when the engine is missing. That is
-    // "no voice", not a crash, and the caller reports it as such.
+    // The engine refused outright. That is a failure of this utterance, and the
+    // caller may offer it again on the next tick.
     current = null;
     currentKey = null;
     failed(u.key, 'synthesis-failed');
-    return false;
+    return 'unavailable';
   }
 }
 
@@ -354,23 +424,4 @@ function pump(): void {
   const u = queued;
   queued = null;
   start(u);
-}
-
-/**
- * A local TTS voice, so prompts survive losing signal.
- *
- * This app routes, searches and navigates offline; guidance that needs the
- * network to *speak* is guidance that dies at the county line. `getVoices()`
- * can legitimately return `[]` before the async voice list loads, in which case
- * the engine's own default is used — which on Android is a local voice anyway.
- */
-function pickLocalVoice(): SpeechSynthesisVoice | null {
-  try {
-    const voices = window.speechSynthesis.getVoices?.() ?? [];
-    const local = voices.filter((v) => v.localService);
-    const english = local.filter((v) => v.lang.toLowerCase().startsWith('en'));
-    return english[0] ?? local[0] ?? null;
-  } catch {
-    return null;
-  }
 }

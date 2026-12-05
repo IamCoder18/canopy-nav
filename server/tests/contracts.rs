@@ -514,6 +514,190 @@ async fn malformed_path_rejections_use_the_json_error_envelope() {
     assert!(value["error"]["detail"].is_string());
 }
 #[tokio::test]
+async fn me_reports_key_identity_and_configured_limits() {
+    let (_d, s, key) = state();
+    let response = api::router(s.clone())
+        .oneshot(
+            Request::get("/v1/me")
+                .header("x-api-key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "key": {"id": "key_test", "name": "test"},
+            "limits": {
+                "maxUploadBytes": s.config.max_upload_bytes,
+                "concurrentUploads": s.config.concurrent_uploads,
+                "uploadsPerHour": s.config.uploads_per_hour,
+            }
+        })
+    );
+}
+#[tokio::test]
+async fn me_rejects_missing_and_bad_keys_with_the_unauthorized_envelope() {
+    let (_d, s, _key) = state();
+    let app = api::router(s);
+    for auth in [None, Some("canopy_pk_wrong")] {
+        let mut req = Request::get("/v1/me");
+        if let Some(key) = auth {
+            req = req.header("x-api-key", key);
+        }
+        let r = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers()["connection"], "close");
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value["error"]["code"], "unauthorized");
+        assert!(value["error"]["message"].is_string());
+        assert!(value["error"]["detail"].is_string());
+    }
+}
+#[tokio::test]
+async fn builds_listing_is_empty_before_any_submission() {
+    let (_d, s, key) = state();
+    let response = api::router(s)
+        .oneshot(
+            Request::get("/v1/builds")
+                .header("x-api-key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(value, serde_json::json!({"builds":[]}));
+}
+#[tokio::test]
+async fn builds_listing_shows_own_builds_newest_first_with_age() {
+    let (_d, s, key) = state();
+    let app = api::router(s.clone());
+    let insert = |id: &str, owner: &str, created: Option<Instant>| {
+        s.jobs.lock().unwrap().insert(
+            id.into(),
+            jobs::Job {
+                id: id.into(),
+                state: "done",
+                stages: jobs::stages(),
+                progress: serde_json::json!({}),
+                inputs: vec![],
+                error: None,
+                owner: owner.into(),
+                created,
+            },
+        );
+    };
+    fs::create_dir(s.dir("bld_old")).unwrap();
+    fs::create_dir(s.dir("bld_unaged")).unwrap();
+    fs::create_dir(s.dir("bld_theirs")).unwrap();
+    insert(
+        "bld_old",
+        "key_test",
+        Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now),
+        ),
+    );
+    insert("bld_unaged", "key_test", None);
+    insert("bld_theirs", "key_other", Some(Instant::now()));
+    // No build dir: pruned outside the process, invisible to listings too.
+    insert("bld_gone", "key_test", Some(Instant::now()));
+    let mut body=b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.osm.pbf\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+    body.extend(sorted());
+    body.extend(b"\r\n--test--\r\n");
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/builds")
+                .header("x-api-key", &key)
+                .header("content-type", "multipart/form-data; boundary=test")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let id = v["id"].as_str().unwrap();
+    let response = app
+        .oneshot(
+            Request::get("/v1/builds")
+                .header("x-api-key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let builds = value["builds"].as_array().unwrap();
+    // Newest first: the fresh submission leads, unaged rows sort last, and
+    // foreign-owner/pruned rows are omitted rather than leaked.
+    assert_eq!(
+        builds
+            .iter()
+            .map(|b| b["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![id, "bld_old", "bld_unaged"]
+    );
+    assert!(builds[0]["ageSecs"].as_u64().unwrap() < 60);
+    assert!(builds[1]["ageSecs"].as_u64().unwrap() < 60);
+    assert!(builds[2]["ageSecs"].is_null());
+    assert!(
+        ["queued", "running", "done", "failed"]
+            .iter()
+            .any(|state| builds[0]["state"] == *state)
+    );
+    assert_eq!(builds[0]["inputs"][0]["filename"], "fixture.osm.pbf");
+    for b in builds {
+        for field in [
+            "id", "state", "stages", "progress", "inputs", "error", "ageSecs",
+        ] {
+            assert!(b.get(field).is_some(), "{field}");
+        }
+        // owner/created stay serde(skipped) on the listing row as on status.
+        assert!(b.get("owner").is_none() && b.get("created").is_none());
+    }
+}
+#[tokio::test]
+async fn builds_listing_rejects_missing_and_bad_keys_with_the_unauthorized_envelope() {
+    let (_d, s, _key) = state();
+    let app = api::router(s);
+    for auth in [None, Some("canopy_pk_wrong")] {
+        let mut req = Request::get("/v1/builds");
+        if let Some(key) = auth {
+            req = req.header("x-api-key", key);
+        }
+        let r = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers()["connection"], "close");
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value["error"]["code"], "unauthorized");
+        assert!(value["error"]["message"].is_string());
+        assert!(value["error"]["detail"].is_string());
+    }
+}
+#[tokio::test]
 async fn pipeline_api_artifact_hashes_and_bundle_roundtrip() {
     let (d, s, key) = state();
     let mut c = s.config.clone();

@@ -42,6 +42,14 @@ export default defineConfig({
         // so they have to be read from disk. Without this the favicon and the web
         // app manifest were the assets that still failed offline.
         for (const f of readdirSync(new URL('./public', import.meta.url))) {
+          // The speech model is not part of the offline shell. It is ~110 MB of
+          // assets the APK already ships *inside itself* — precaching it would
+          // copy that into `CacheStorage` on first run (doubling its footprint)
+          // and hold the shell's install hostage to a 110 MB download. It is
+          // fetched on demand by `src/audio/host.ts`, from the package on a
+          // device and from the host on the web, and it is excluded from the
+          // worker's cache below (`src/sw.ts`) for the same reason.
+          if (f === 'tts') continue;
           files.push(`./${f}`);
         }
         this.emitFile({
@@ -56,6 +64,32 @@ export default defineConfig({
   ],
   define: {
     __CANOPY_BUILD__: JSON.stringify(version),
+  },
+  /**
+   * Workers are ES modules.
+   *
+   * The synthesis worker (§20) dynamically imports the ONNX Runtime, which
+   * makes its bundle a code-splitting build — and Vite's default worker format
+   * (`iife`) cannot express one. `es` is what the worker was written against:
+   * `type: 'module'`, real imports, no glue.
+   */
+  worker: {
+    format: 'es',
+  },
+  resolve: {
+    /**
+     * The ONNX Runtime loads its wasm from a path *we* name, never from a URL
+     * it bakes in at build time.
+     *
+     * The default build imports its wasm as a bundled asset — which put a
+     * second, hashed copy of a 28 MB wasm into `dist/assets`, where the
+     * service worker's precache manifest would have made every first load
+     * download it again. The `onnxruntime-web-use-extern-wasm` build keeps the
+     * runtime's wasm external and honours `env.wasm.wasmPaths`, which
+     * `src/audio/tts/ortload.ts` points at `public/tts/ort/` — one copy, served
+     * from the APK on a device and bypassed by the worker's cache (§20).
+     */
+    conditions: ['onnxruntime-web-use-extern-wasm'],
   },
   server: { host: true, port: 5173 },
   /**

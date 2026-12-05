@@ -65,9 +65,21 @@ curl -H 'Authorization: Bearer canopy_pk_…' -H 'Expect: 100-continue' \
 # 202: {id, state:"queued", inputs, links:{status,artifacts,bundle}}
 curl -H 'X-API-Key: canopy_pk_…' https://packs.example.org/v1/builds/BUILD_ID
 curl -H 'X-API-Key: canopy_pk_…' -OJ https://packs.example.org/v1/builds/BUILD_ID/bundle
+curl -H 'X-API-Key: canopy_pk_…' https://packs.example.org/v1/me
+# 200: {key:{id,name}, limits:{maxUploadBytes,concurrentUploads,uploadsPerHour}}
+curl -H 'X-API-Key: canopy_pk_…' https://packs.example.org/v1/builds
+# 200: {builds:[{id,state,stages,progress,inputs,error,ageSecs}, …]} newest first
 ```
 
 `GET /healthz` is public liveness only. All `/v1` endpoints require a key.
+`GET /v1/me` echoes the verified key's `id`/`name` with the server's effective
+limits (`maxUploadBytes`, `concurrentUploads`, `uploadsPerHour`) so an app can
+validate a key and size its uploads before a large POST; missing or invalid
+keys get 401 with the `unauthorized` error envelope. `GET /v1/builds` lists the
+calling key's builds, newest first. Each entry is the status record plus
+`ageSecs` (integer seconds since submission, `null` when unknown). Other keys'
+builds and pruned build directories are omitted, and the list is in-memory
+only: a restart forgets jobs and re-submission is required.
 `GET /v1/builds/{id}/artifacts` returns the manifest; append `/{artifact-name}`
 for one allowlisted file with SHA-256 ETag. Bundle downloads are deterministic
 streaming tar+gzip, never an extra disk copy. Errors use

@@ -7,13 +7,20 @@ android {
         applicationId "com.canopy.nav"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 6
-        versionName "1.3.2"
+        versionCode 7
+        versionName "1.4.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+            // The speech engine's assets (§20) are ~110 MB of binary served to
+            // the WebView straight out of the APK: the 88 MB voice model, the
+            // ONNX Runtime's wasm, and the per-voice style tensors. Compressing
+            // them would trade a little APK size for a decompression pass on
+            // first synthesis and asset streams with no known length; stored as
+            // they are, they load once and sit in the page's memory.
+            noCompress 'onnx', 'wasm', 'bin', 'mjs'
         }
     }
     buildTypes {

@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
@@ -47,7 +47,7 @@ impl IntoResponse for Error {
     }
 }
 #[derive(Clone)]
-pub struct Auth(pub String);
+pub struct Auth(pub auth::Verified);
 impl FromRequestParts<Arc<AppState>> for Auth {
     type Rejection = Error;
     async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self> {
@@ -85,7 +85,7 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
         {
             return Error::new("too_large", "Upload exceeds configured body cap").into_response();
         }
-        let permit = match state.upload(&auth.0) {
+        let permit = match state.upload(&auth.0.id) {
             Ok(p) => p,
             Err(e) => return e.into_response(),
         };
@@ -105,7 +105,8 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/v1/auth-check", get(auth_check))
-        .route("/v1/builds", post(submit))
+        .route("/v1/me", get(me))
+        .route("/v1/builds", get(list_builds).post(submit))
         .route("/v1/builds/{id}", get(status))
         .route("/v1/builds/{id}/artifacts", get(manifest))
         .route("/v1/builds/{id}/artifacts/{name}", get(artifact))
@@ -187,9 +188,34 @@ fn multipart_error(e: axum::extract::multipart::MultipartError) -> Error {
         e.body_text(),
     )
 }
+/// Key identity plus effective limits, so an app can validate a key and size
+/// its uploads before committing to a large POST. Limits are echoed from config
+/// rather than hardcoded at clients: the operator, not the app, chooses them.
+async fn me(
+    State(s): State<Arc<AppState>>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
+) -> Json<Value> {
+    Json(json!({
+        "key": {"id": key.id, "name": key.name},
+        "limits": {
+            "maxUploadBytes": s.config.max_upload_bytes,
+            "concurrentUploads": s.config.concurrent_uploads,
+            "uploadsPerHour": s.config.uploads_per_hour,
+        },
+    }))
+}
+/// The "browse your builds" screen: owned, surviving builds newest first with
+/// their age. The guard already proved the key, so a missing or bad key never
+/// reaches here and gets the standard 401 envelope instead.
+async fn list_builds(
+    State(s): State<Arc<AppState>>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
+) -> Json<Value> {
+    Json(json!({"builds": s.list(&key.id)}))
+}
 async fn submit(
     State(s): State<Arc<AppState>>,
-    axum::Extension(Auth(owner)): axum::Extension<Auth>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
     multipart: std::result::Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Result<Response> {
     let mut multipart = multipart.map_err(|e| Error::new("input_not_pbf", e.to_string()))?;
@@ -312,7 +338,7 @@ async fn submit(
             progress: json!({}),
             inputs,
             error: None,
-            owner,
+            owner: key.id,
             created: Some(Instant::now()),
         },
         options,
@@ -324,10 +350,10 @@ async fn submit(
 }
 async fn status(
     State(s): State<Arc<AppState>>,
-    axum::Extension(Auth(owner)): axum::Extension<Auth>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
     Path(id): Path<String>,
 ) -> Result<Json<jobs::Job>> {
-    Ok(Json(s.get(&id, &owner)?))
+    Ok(Json(s.get(&id, &key.id)?))
 }
 fn ready(s: &AppState, id: &str, owner: &str) -> Result<()> {
     let j = s.get(id, owner)?;
@@ -338,22 +364,22 @@ fn ready(s: &AppState, id: &str, owner: &str) -> Result<()> {
 }
 async fn manifest(
     State(s): State<Arc<AppState>>,
-    axum::Extension(Auth(owner)): axum::Extension<Auth>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let _lease = s.lease(&id)?;
-    ready(&s, &id, &owner)?;
+    ready(&s, &id, &key.id)?;
     Ok(Json(serde_json::from_slice(
         &tokio::fs::read(s.dir(&id).join("manifest.json")).await?,
     )?))
 }
 async fn artifact(
     State(s): State<Arc<AppState>>,
-    axum::Extension(Auth(owner)): axum::Extension<Auth>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Response> {
     let lease = s.lease(&id)?;
-    ready(&s, &id, &owner)?;
+    ready(&s, &id, &key.id)?;
     let manifest: Value =
         serde_json::from_slice(&tokio::fs::read(s.dir(&id).join("manifest.json")).await?)?;
     let a = manifest["artifacts"]
@@ -390,11 +416,11 @@ async fn artifact(
 }
 async fn bundle(
     State(s): State<Arc<AppState>>,
-    axum::Extension(Auth(owner)): axum::Extension<Auth>,
+    axum::Extension(Auth(key)): axum::Extension<Auth>,
     Path(id): Path<String>,
 ) -> Result<Response> {
     let lease = s.lease(&id)?;
-    ready(&s, &id, &owner)?;
+    ready(&s, &id, &key.id)?;
     let dir = s.dir(&id);
     let (writer, reader) = tokio::io::duplex(65536);
     tokio::task::spawn_blocking(move || {

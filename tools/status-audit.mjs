@@ -192,7 +192,7 @@ for (const m of doc.matchAll(/§7 gaps? (\d+)(?:[–-](\d+))?/g)) {
 
 const scripts = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).scripts;
 const commands = doc.slice(doc.indexOf('## 8. Commands'), doc.indexOf('## 9. The plan'));
-for (const m of commands.matchAll(/npm run ([\w-]+)/g)) {
+for (const m of commands.matchAll(/npm run ([\w:-]+)/g)) {
   if (!scripts[m[1]]) problems.push(`§8 documents \`npm run ${m[1]}\` but package.json has no such script`);
 }
 

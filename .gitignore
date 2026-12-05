@@ -56,3 +56,8 @@ probe-shots/
 
 # Release APK staging (built locally or in CI, attached to a GitHub Release)
 dist-artifacts/
+
+# The on-device speech model (Kokoro int8 + voices + ONNX Runtime wasm, ~105 MB).
+# Not source: fetched and hash-pinned by `npm run tts:fetch` (tools/fetch-tts.mjs),
+# copied verbatim into the APK so guidance speaks with the radio off.
+public/tts/

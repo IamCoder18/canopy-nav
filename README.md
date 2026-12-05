@@ -28,10 +28,15 @@ is in [STATUS.md](./STATUS.md).
   metrics (8dp grid, 96dp app bar, 76dp touch targets). Colour is solid rather than
   alpha-blended, and every text/surface pair is asserted at ≥ 4.5:1 contrast by
   `test/contrast.spec.ts`.
-- **Turn-by-turn guidance** — spoken through the platform TTS engine, with full
-  sentences that are never cut off mid-utterance. Guidance is real Valhalla maneuvers
-  where a pack or online engine produced the route; the raw-import engine infers
-  turns from geometry and labels them as inferred.
+- **Turn-by-turn guidance** — spoken by an on-device neural voice (Kokoro, int8,
+  running in the WebView) with full sentences that are never cut off mid-utterance.
+  No system TTS, no cloud API: the 88 MB voice model ships inside the APK and every
+  prompt is synthesized on the device. The voice can be soft or urgent — each
+  prompt carries an *emotion* (a distance refresh is calm, an imminent turn is
+  urgent and gets a chime ahead of it, arrival is warm), rendered through voice
+  style, rate, pitch and level. Guidance is real Valhalla maneuvers where a pack or
+  online engine produced the route; the raw-import engine infers turns from
+  geometry and labels them as inferred.
 - **Rerouting** when you miss a turn, keeping current guidance on screen until a
   replacement route exists.
 - **Follow camera** that points the way you are driving and glides through turns.
@@ -47,13 +52,20 @@ is in [STATUS.md](./STATUS.md).
 
 ```bash
 npm install
+npm run tts:fetch    # download the speech model (~110 MB, hash-pinned) into public/tts/
 npm run dev          # dev server
-npm test             # 1,458 unit tests
+npm test             # 1,595 unit tests
 npm run check        # typecheck + lint + unit tests
 npm run build        # typecheck + production build
 npm run verify       # every gate (unit, build, browser suites, audits)
 npm run serve        # LAN server, so a phone can load the built app
 ```
+
+`tts:fetch` is the one step that brings in bytes that are not source: the Kokoro
+voice model, its voices, and the ONNX Runtime wasm build. Everything else works
+without it, but voice guidance and `test/tts-real.spec.ts` — which synthesizes
+real audio and compares it against a golden recording — need it. `npm run sync`
+(and therefore `npm run apk`) runs it for you.
 
 ### Build the APK
 
@@ -142,9 +154,21 @@ src/
   App.tsx              screens and navigation state
   settings.ts          durable settings + endpoint validation
   sw.ts                offline shell (service worker)
-  voice.ts             spoken guidance
   theme.ts             design tokens: Google Maps dark palette + AAOS metrics
   search/              one matcher, one ranking: typos, abbreviations, cross-source
+  audio/
+    host.ts            the browser sound host: model loading, AudioContext, the policy seam
+    sink.ts            playback queue: gapless clauses, fade-not-cut interruption
+    pcm.ts             levels, fades, trimming — the numbers "too loud" and "too quiet"
+    pitch.ts           WSOLA pitch shifting: emotion without changing the pace
+    earcons.ts         the chimes, synthesized rather than bundled
+    tts/
+      engine.ts        chunked synthesis, the prompt cache, the priming pass
+      emotion.ts       emotion -> voice, rate, pitch, level, chime
+      phonemize.ts     text to the model's IPA, punctuation preserved for prosody
+      normalize.ts     "300 m" -> "300 meters", "N Main St" -> "North Main Street"
+      synth.ts         tokenizer + the ONNX session (runtime injected per environment)
+      voices.ts        the bundled voice styles and how they are blended
   osm/
     engine.worker.ts   OSM parser (streaming), road graph, A* (deprecated engine)
     pbf.ts             .osm.pbf protobuf reader
@@ -155,14 +179,16 @@ src/
     providers.ts       engine chain, attempt trace, connectivity
     engines.ts         engine selection, readiness, provenance
     guidance.ts        step model and progress along the route
+    prompts.ts         what a prompt says — one source for speech and pre-synthesis
     reroute.ts         reroute policy: when to act, backoff, messaging
+    voice.ts           the policy of a voice that talks to a driver: rungs, dedup, priority
     valhalla.ts        hosted Valhalla client
     geocode.ts         Nominatim client
   map/                 MapLibre view, tile/offline style switch, overlays
   regions/             region library, pack/bundle stores, pack service client
 server/                packserver: Rust build service (see server/README.md)
-tools/                 build-pack, offline-smoke, bundle budget, audits
-test/                  76 unit specs + browser suites (e2e, screens, focus, shots)
+tools/                 build-pack, fetch-tts, offline-smoke, bundle budget, audits
+test/                  85 unit specs + browser suites (e2e, screens, focus, shots)
 ```
 
 Capacitor was chosen over Expo because MapLibre needs WebGL and the OSM parser needs
@@ -175,9 +201,9 @@ set in ~75 ms warm) while avoiding an NDK toolchain of protobuf, boost and frien
 
 ```bash
 npm run verify       # every gate below, in one command (what CI runs)
-npm test             # 1,458 unit tests across 76 files
+npm test             # 1,595 unit tests across 86 files
 npm run check        # typecheck + type-aware lint + unit tests
-npm run e2e          # 89 browser checks against the built bundle (run per fixture format)
+npm run e2e          # 93 browser checks against the built bundle (run per fixture format)
 npm run screens      # 53 checks × 3 viewports, plus compact-width checks
 npm run focus        # 15 keyboard and focus checks in a real browser
 npm run shots        # screenshot every screen + record computed styles
@@ -195,6 +221,16 @@ focus` exists because a unit suite structurally cannot see where focus ended up.
 `npm run shots` records each screen's *computed* styles alongside its screenshot, so
 a defect that CSS error recovery silently discarded shows up as a recorded value
 rather than an opinion about a picture.
+
+The sound engine is tested at three levels, and the third is the one that matters
+most: `test/tts-real.spec.ts` loads the real 88 MB model (`npm run tts:fetch`),
+synthesizes real prompts and asserts on the waveform — a golden recording pinned
+against Kokoro's own reference implementation, the emotions measured as duration,
+loudness and pitch, and the model invoked once per sentence ever. The browser suite
+then plays a prompt through a real `AudioContext` and reads the level off an
+analyser at the speaker. What the golden catches is the shape of defect that
+actually shipped here once: a tokenizer that dropped a space after a comma — one
+token less, one style row off, and every prompt subtly wrong.
 
 The server has its own gate: `cd server && cargo test --locked`, plus a Docker
 image whose real Valhalla pipeline is exercised by `server/smoke.mjs`

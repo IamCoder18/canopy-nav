@@ -83,7 +83,14 @@ const browser = await chromium.launch({
   // Prefer a Playwright-managed Chromium so this works in CI, but fall back to
   // a system Chrome for local runs where nothing has been downloaded.
   executablePath: process.env.CHROME_PATH || undefined,
-  args: ['--no-sandbox'],
+  // `--autoplay-policy=no-user-gesture-required` because the sound checks below
+  // are the *only* thing in this file that needs audio, and headless Chromium
+  // has no speaker to be careful of. In the app itself the audio path is
+  // unlocked by the Start tap, which is a real gesture; here the tap happens
+  // but headless still parks `AudioContext` without the flag, and a suspended
+  // context would fail the sound checks for a reason that has nothing to do
+  // with the sound engine.
+  args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'],
 });
 // The fixture sits at lon -1.4 / lat 51.5 (near Edinburgh). Without this the
 // app falls back to a simulated Calgary fix and a cross-ocean route is
@@ -169,6 +176,10 @@ try {
 
   console.log('\nimport');
   await page.click('text=Import .osm or routing pack');
+  await page.waitForTimeout(600);
+  // The import hub routes raw extracts behind their deprecated entry; this
+  // section imports the raw fixture on purpose, so go through it.
+  await page.click('text=Import raw');
   await page.waitForTimeout(600);
   const input = await page.$('input[type=file]');
   check('file input present', !!input);
@@ -902,6 +913,10 @@ console.log('\ndrive simulator');
     const importLink = await page.$('button:has-text("Import .osm")');
     if (importLink) await importLink.click().catch(() => {});
     await page.waitForTimeout(600);
+    // Through the hub's deprecated raw entry — this re-import must be the same
+    // raw-parse path as the first import above, or the comparison is vacuous.
+    await page.click('text=Import raw').catch(() => {});
+    await page.waitForTimeout(600);
 
     const input = await page.$('input[type=file]');
     if (input) {
@@ -1494,6 +1509,93 @@ console.log('\ndrive simulator');
       await page.waitForTimeout(300);
       await page.goBack().catch(() => {});
       await page.waitForTimeout(400);
+    }
+  }
+
+  /* ---------------- the sound engine (§20) ---------------- */
+  //
+  // The claim this section proves is the one no unit test can: that the whole
+  // chain runs in a real browser — the 88 MB voice model loaded from the app's
+  // own files, synthesized by the wasm (or WebGPU) runtime, and played as real
+  // audio through the page's `AudioContext`. The unit suites fake the model or
+  // the speaker; here both are real, and the level is read from an analyser at
+  // the destination node — the same signal a driver's speakers would receive —
+  // rather than inferred from anything the app claims about itself.
+  //
+  // It runs against a live navigation screen because that is the only place
+  // the host is installed: the model is loaded when a trip starts, not at boot.
+  console.log('\nsound');
+  {
+    await page.goto(BASE, { waitUntil: 'networkidle' });
+    await page.waitForTimeout(1500);
+    const importInput = await page.$('input[type=file]');
+    if (importInput) {
+      await importInput.setInputFiles(join(__dirname, FIXTURE));
+      await page.waitForFunction(
+        () => !document.body.innerText.includes('Parsing') && !document.body.innerText.includes('Building graph'),
+        undefined,
+        { timeout: 30000 },
+      );
+      await page.waitForTimeout(800);
+    }
+    await page.click('.search-field').catch(() => {});
+    await page.waitForTimeout(400);
+    await page.fill('.inline-search input', 'Elbow');
+    await page.waitForTimeout(1200);
+    const hit = await page.$('.result-row');
+    if (hit) {
+      await hit.click();
+      await page.waitForTimeout(2500);
+      const start = await page.$('button.primary-btn');
+      if (start) await start.click();
+
+      // The model is fetched from the app's own origin and parsed on the
+      // device. This is the step that would fail if speech needed a server.
+      await page.waitForFunction(
+        () => window.__canopySound && window.__canopySound.state() === 'ready',
+        undefined,
+        { timeout: 180000 },
+      );
+      const ready = await page.evaluate(() => window.__canopySound.state());
+      check('the voice model loads from the app itself, with no network', ready === 'ready', ready);
+
+      // Priming: the prompt a driver will hear at the next rung is synthesized
+      // while they are still approaching it.
+      await page.evaluate(() => window.__canopySound.prime([
+        { text: 'In 300 meters, turn left onto Main Street.', emotion: 'calm' },
+      ]));
+      await page.waitForFunction(() => window.__canopySound.cacheSize() > 0, undefined, { timeout: 60000 });
+      const cached = await page.evaluate(() => window.__canopySound.cacheSize());
+      check('a prompt is synthesized in the background before it is needed', cached > 0, `${cached} clause(s) cached`);
+
+      // Play it, and measure what leaves the master gain — the analyser sits
+      // after the fades and the volume, so a non-zero level here is audio on
+      // its way to a speaker, not samples in an array.
+      //
+      // The loop waits for *both* pieces — the chime and the words — before it
+      // reads anything. An earlier version stopped at the first non-zero
+      // level, which is the chime's, and then asserted on stats that only
+      // contained the chime: the check raced its own subject and reported
+      // "1 pieces" for a prompt that went on to speak fine.
+      const before = await page.evaluate(() => window.__canopySound.stats());
+      await page.evaluate(() => window.__canopySound.speak('In 300 meters, turn left onto Main Street.', 'urgent'));
+      let peakLevel = 0;
+      let after = before;
+      for (let i = 0; i < 300; i += 1) {
+        after = await page.evaluate(() => window.__canopySound.stats());
+        peakLevel = Math.max(peakLevel, await page.evaluate(() => window.__canopySound.level()));
+        if (after.chunksPlayed - before.chunksPlayed >= 2 && peakLevel > 0.05) break;
+        await page.waitForTimeout(100);
+      }
+      check('the prompt plays as real audio, measured at the speaker',
+        after.samplesPlayed - before.samplesPlayed > 10000 && peakLevel > 0.05,
+        `${after.samplesPlayed - before.samplesPlayed} samples, peak ${peakLevel.toFixed(3)}`);
+      check('an urgent prompt leads with its chime, so attention lands before the words',
+        after.chunksPlayed - before.chunksPlayed >= 2,
+        `${after.chunksPlayed - before.chunksPlayed} pieces`);
+      await page.screenshot({ path: join(SHOTS, '12-sound.png') });
+    } else {
+      check('the voice model loads from the app itself, with no network', false, 'no search result to navigate to');
     }
   }
 

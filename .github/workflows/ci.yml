@@ -22,6 +22,14 @@ jobs:
 
       - run: npm ci
 
+      # The speech model (~110 MB, hash-pinned) is not source and not in git:
+      # `test/tts-real.spec.ts` synthesizes real audio against it, so the suite
+      # is not green without it. Fetched before anything that runs tests —
+      # `npm run verify` builds the bundle the browser suites drive, and the
+      # sound checks in `test/e2e.mjs` load it from the built output.
+      - name: Fetch the speech model
+        run: npm run tts:fetch
+
       # End-to-end drives the real built app in headless Chromium through
       # import -> offline search -> route -> navigate -> regions. That is the
       # only check exercising the worker, region store, router and screens

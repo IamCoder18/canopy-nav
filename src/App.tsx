@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import type { TrafficOverlay } from './map/overlays';
 import { buildStageStep, type BuildProgress } from './osm/engine';
 import type { OsmDataset } from './osm/engine.worker';
+import type { Region } from './osm/regions';
 import type { GazEntry } from './search/gaz';
 import { searchContext, searchType } from './search/types';
 import {
@@ -52,7 +53,9 @@ import {
 } from './settings';
 import { describeError } from './errors';
 import { useTextScale } from './textscale';
-import { isVoiceAvailable, onVoiceAvailabilityChange, speak, cancelSpeech, voiceKey, announceBand } from './nav/voice';
+import { isVoiceAvailable, onVoiceAvailabilityChange, speak, cancelSpeech, announceBand, ANNOUNCE_RUNGS } from './nav/voice';
+import { promptFor, stepPrompts, ARRIVAL_PROMPT } from './nav/prompts';
+import type { PrimeItem } from './audio/tts/engine';
 import {
   importRegionFile, importPackFile, packRegionId, localRegionId, localRegionName, regionLib, useRegions,
   restoreRegions,
@@ -84,6 +87,8 @@ const ENGINE_IDS: readonly string[] = [...PROVIDERS.map((p) => p.id as string), 
 const MapView = lazy(() => import('./map/MapView'));
 const RegionsScreen = lazy(() => import('./regions/RegionsScreen'));
 const PackServiceSettings = lazy(() => import('./regions/PackServiceSettings'));
+const CreatePackFlow = lazy(() => import('./regions/CreatePackFlow'));
+const ImportPackView = lazy(() => import('./regions/ImportPackView'));
 
 type Screen = 'home' | 'search' | 'preview' | 'navigating' | 'steps' | 'settings' | 'import' | 'regions' | 'engines';
 
@@ -2083,6 +2088,15 @@ const banner = rerouteNotice ?? routeError ?? null;
           onDismissError={() => setImportError(null)}
           onDismissWarn={() => setImportWarn(null)}
           onFile={onFile}
+          onInstalled={(r) => {
+            // A pack installed through the pack flow lands exactly where the
+            // bundle-by-file path lands (see `onFile` above): focused on it,
+            // announced once, home.
+            setDataset(r.dataset);
+            setFocus({ center: [(r.bbox[0] + r.bbox[2]) / 2, (r.bbox[1] + r.bbox[3]) / 2], zoom: 12 });
+            showToast(`${r.name} installed — Valhalla routing, real search and offline tiles.`);
+            go('home');
+          }}
           onBack={() => go('home')}
         />
       )}
@@ -2952,10 +2966,16 @@ function NavOverlay(props: {
   /**
    * Speak the guidance as it changes.
    *
-   * `voiceKey` bands the distance, so the position updates that arrive several
+   * The prompt itself — its text, its key, whether it interrupts, and how it
+   * feels — is built by `nav/prompts`, not here, because the pre-synthesis pass
+   * below must build *the same sentences* for the cache to have them ready.
+   * Two places computing prompt text was how priming came to synthesize
+   * sentences no driver ever heard.
+   *
+   * `promptFor` bands the distance, so the position updates that arrive several
    * times a second are silent and only a rung crossing or a genuine new step is
    * spoken. Unmounting cancels anything in flight — otherwise leaving the
-   * screen mid-sentence leaves the WebView talking over the home screen.
+   * screen mid-sentence leaves the app talking over the home screen.
    */
   const lastSaid = useRef<string | null>(null);
   useEffect(() => {
@@ -2968,36 +2988,102 @@ function NavOverlay(props: {
     // volume down and is listening, which is the entire point of the feature —
     // got no information at the exact moment the instruction changed.
     //
-    // `voiceKey` bands the distance, so the several position updates per
-    // second that would otherwise re-announce the same turn stay silent; only a
-    // rung crossing or a genuine new step speaks.
-    //
-    // What interrupts what, which is the difference between a prompt heard and
-    // a prompt chopped in half: a *new* instruction, an `imminent` turn or an
-    // arrival is `assertive` and cuts off the sentence in flight, because the
-    // driver is about to act on it and must never hear it queued behind a stale
-    // one. A distance refresh of the instruction already being spoken is
-    // `polite` and waits its turn (`nav/voice` queues it and speaks the newest
-    // number when the current sentence ends). Before the two were
-    // distinguished, every rung crossing cancelled the sentence being spoken —
-    // so at driving speed the driver heard sentence fragments and never a
-    // complete prompt. `lastSaid` is what tells the two apart: the instruction
-    // text, remembered across the position ticks this effect also runs on.
+    // `promptFor` bands the distance and keys on the band, so the several
+    // position updates per second that would otherwise re-announce the same
+    // turn stay silent; only a rung crossing or a genuine new step speaks. It
+    // also decides what interrupts what: a *new* instruction, a turn at
+    // arm's length or an arrival is `assertive` and cuts off the sentence in
+    // flight, because the driver is about to act on it and must never hear it
+    // queued behind a stale one. A distance refresh of the instruction already
+    // being spoken is `polite` and waits its turn (`nav/voice` queues it and
+    // speaks the newest number when the current sentence ends). Before the two
+    // were distinguished, every rung crossing cancelled the sentence being
+    // spoken — so at driving speed the driver heard sentence fragments and
+    // never a complete prompt. `lastSaid` is what tells the two apart: the
+    // instruction text, remembered across the position ticks this effect also
+    // runs on.
     const changed = lastSaid.current !== instructionText;
     lastSaid.current = instructionText;
-    speak({
-      text: arriving
-        ? 'You have arrived at your destination.'
-        : `In ${formatDistance(laneDist, units)}, ${instructionText}`,
-      // Arrival is keyed on the fact, not on the distance: `laneDist` keeps
-      // shrinking after the trip is over, and a key built from it re-announced
-      // "You have arrived" at every band near zero. Keyed on `arrived` it is
-      // said once, which is one time more than enough.
-      key: arriving ? 'arrived' : voiceKey(instructionText, laneDist, units),
-      priority: arriving || imminent || changed ? 'assertive' : 'polite',
-    });
+    speak(promptFor({
+      instruction: instructionText,
+      metres: laneDist,
+      units,
+      arriving,
+      fresh: changed,
+    }));
     return () => { /* keep speaking across re-render; cancel only on unmute */ };
-  }, [muted, voiceAvailable, instructionText, laneDist, units, arriving, imminent]);
+  }, [muted, voiceAvailable, instructionText, laneDist, units, arriving]);
+
+  /**
+   * The sound engine, and the prompts it should make before they are needed.
+   *
+   * The synthesizer is a neural model running on the same cores as the map: a
+   * prompt takes a second or two to make, and "Turn left now" has a second or
+   * two of lead time. So every prompt the next few maneuvers will produce —
+   * the fresh announcement, each rung crossing, the turn itself, and arrival —
+   * is synthesized in the background while the driver is still hundreds of
+   * metres away, in the order it will be needed. When a rung is crossed, the
+   * sentence is already audio and starts in a frame.
+   *
+   * Re-run when the step the driver is on changes (the window follows the
+   * trip) and when the route or unit system changes (every string in it
+   * changes). The engine keeps what it made: re-priming a prompt it already
+   * has is a cache hit, not a re-synthesis.
+   */
+  const primeStart = (() => {
+    if (g && nextManeuver) {
+      const i = route.maneuvers.indexOf(nextManeuver);
+      return i >= 0 ? i : 0;
+    }
+    if (lg?.nextStep) {
+      const i = lg.steps.indexOf(lg.nextStep);
+      return i >= 0 ? i : 0;
+    }
+    return 0;
+  })();
+  useEffect(() => {
+    // The host is imported here rather than at the top of the file: it brings
+    // the synthesizer, the phonemizer's wasm and the ONNX Runtime with it, and
+    // none of that is work a cold start should do. Navigation is the first
+    // moment any of it matters — and it is also the moment that is always a
+    // tap, which the audio path needs anyway. Until the import resolves, the
+    // policy layer *holds* accepted prompts (`nav/voice`), so the first
+    // instruction of the trip is spoken rather than lost.
+    const items: PrimeItem[] = [];
+    const steps = (g ? g.steps : lg?.steps) ?? [];
+    const rungs = units === 'metric' ? ANNOUNCE_RUNGS.metric : ANNOUNCE_RUNGS.imperial;
+    // How many maneuvers ahead to prepare. Each is up to ~9 prompts and a
+    // prompt is ~2 s of synthesis, so this is minutes of background work —
+    // spent on the turns that are minutes away, which is exactly the turns a
+    // driver can still be told about.
+    const AHEAD = 5;
+    for (const step of steps.slice(primeStart, primeStart + AHEAD)) {
+      for (const u of stepPrompts({ instruction: step.title, legMeters: step.distanceMeters, units, rungs })) {
+        items.push({ text: u.text, emotion: u.emotion });
+      }
+    }
+    // Arrival last: it is the last thing the trip will need to say.
+    items.push({ text: ARRIVAL_PROMPT, emotion: 'warm' });
+
+    let cancelled = false;
+    void (async () => {
+      const { installSpeechHost } = await import('./audio/host');
+      if (cancelled) return;
+      const host = installSpeechHost();
+      // The audio path up, now: navigating is always arrived at through a tap,
+      // and Android only unfreezes an `AudioContext` inside a user gesture.
+      void host.resume();
+      host.prime(items);
+    })();
+    return () => { cancelled = true; };
+    // `g` and `lg` are deliberately not dependencies: both are rebuilt on every
+    // GPS fix (they carry `progressAlong`), and this pass would restart its
+    // queue several times a second — meaning the prompts further out never
+    // finished synthesizing, which is the entire point of priming. Their
+    // *contents* — the step list — are derived from `route`, which is a
+    // dependency, and `primeStart` moves when the driver's step does.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [primeStart, units, route]);
 
   /* Stop talking the moment guidance is torn down or unmuted. */
   useEffect(() => {
@@ -5337,6 +5423,23 @@ function SettingsScreen(props: {
 
 /* ---------------------------- ImportScreen -------------------------- */
 
+/**
+ * The import hub — the answer to "I have a map to bring in", in the order the
+ * app wants drivers to use it:
+ *
+ * 1. **Import a pack** — a finished pack (`.tar.gz` bundle or Valhalla `.tar`)
+ *    from a file on this device, or from a pack server's completed builds.
+ * 2. **Create a pack** — upload `.osm.pbf` extracts to a pack server and
+ *    install the pack it builds, with the setup wizard when no server is
+ *    configured yet.
+ * 3. **Raw map data (deprecated)** — direct `.osm`/`.osm.pbf` import, which
+ *    builds an offline graph with the deprecated router. Kept working and
+ *    kept reachable, but de-emphasised and labelled for what it is.
+ *
+ * The hub is a view stack inside one screen rather than three screens, so the
+ * back button means "up one choice" while in a sub-view and "back to the map"
+ * only at the top — the same contract as before, one level deeper.
+ */
 function ImportScreen(props: {
   progress: BuildProgress | null;
   error: string | null;
@@ -5345,14 +5448,43 @@ function ImportScreen(props: {
   onDismissError?: () => void;
   onDismissWarn?: () => void;
   onFile: (f: File) => void;
+  /** A finished pack flow: land on the map with the region installed. */
+  onInstalled: (r: Region) => void;
   onBack: () => void;
   /** This screen's heading, focused on arrival. */
   headingRef?: React.Ref<HTMLHeadingElement>;
 }) {
+  const [view, setView] = useState<'hub' | 'import' | 'create' | 'raw'>('hub');
   const [dragging, setDragging] = useState(false);
+  /**
+   * A pack flow reports itself busy with the abort that would stop it. Back
+   * while busy must ask first: one mis-tap used to silently cancel a
+   * multi-hundred-megabyte upload with nothing on screen to say so.
+   */
+  const busyAbort = useRef<(() => void) | null>(null);
+  const [flowBusy, setFlowBusy] = useState(false);
+  const [leaveConfirm, setLeaveConfirm] = useState(false);
+  const onBusyChange = useCallback((abort: (() => void) | null) => {
+    busyAbort.current = abort;
+    setFlowBusy(!!abort);
+  }, []);
   /** The file the user picked, named back at them while it is worked through. */
   const [pickedName, setPickedName] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  /**
+   * The title is focused when the view changes (the same contract `headingRef`
+   * has on screen arrival), so a keyboard or screen-reader user is placed at
+   * the top of the new choice rather than left where the click happened. One
+   * element, two owners: the callback ref forwards to `headingRef` as well.
+   */
+  const titleRef = useRef<HTMLHeadingElement | null>(null);
+  const setTitleRef = (el: HTMLHeadingElement | null) => {
+    titleRef.current = el;
+    const r = props.headingRef;
+    if (typeof r === 'function') r(el);
+    else if (r && typeof r === 'object') (r as React.MutableRefObject<HTMLHeadingElement | null>).current = el;
+  };
+  useEffect(() => { focusQuietly(titleRef.current); }, [view]);
   /**
    * The last stage reported, kept after the report stops.
    *
@@ -5376,70 +5508,186 @@ function ImportScreen(props: {
     props.onFile(f);
   };
 
+  const title = view === 'import' ? 'Import a pack'
+    : view === 'create' ? 'Create a pack'
+    : view === 'raw' ? 'Raw map data'
+    : 'Import a map';
+
   return (
     <div className="search-root">
       <div className="top-app-bar">
-        <button className="icon-btn" onClick={props.onBack} aria-label="Back"><IconBack size={ICON.primary} /></button>
-        <h1 ref={props.headingRef} tabIndex={-1} className="screen-title" style={{ ...T.body1m, marginLeft: DP.P2 }}>Import a map</h1>
+        <button
+          className="icon-btn"
+          onClick={() => {
+            if (view === 'hub') { props.onBack(); return; }
+            // A run in progress is not abandoned by a stray tap on Back.
+            if (flowBusy) { setLeaveConfirm(true); return; }
+            setView('hub');
+          }}
+          aria-label="Back"
+        ><IconBack size={ICON.primary} /></button>
+        <h1 ref={setTitleRef} tabIndex={-1} className="screen-title" style={{ ...T.body1m, marginLeft: DP.P2 }}>{title}</h1>
       </div>
 
       <div className="settings-body">
-        <ImportSteps phase={phase} done={false} failed={!!props.error} />
-
-        {/*
-          The picker is a real button, not a styled `<label>` wrapped around a
-          `hidden` input.
-
-          A `hidden` input is removed from the accessibility tree entirely, so
-          the whole dropzone exposed *zero* controls: tab order ran from the four
-          attribution links to Back to the map canvas with no way to open a file
-          dialog at all. A visually-hidden input driven by a real button is
-          operable by keyboard, announced with a name, and still styled as the
-          large drop target.
-
-          The button carries the drop handlers too, so both gestures land on one
-          element rather than two overlapping ones.
-
-          While a file is being worked through, the target is replaced by the
-          run card: picking a second extract mid-parse would queue behind the
-          first with nothing on screen to say so.
-        */}
-        {running && props.progress ? (
-          <ImportRunCard progress={props.progress} pickedName={pickedName} />
-        ) : (
-          <button
-            type="button"
-            className={`dropzone ${dragging ? 'over' : ''}`}
-            onClick={() => fileRef.current?.click()}
-            onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragging(false);
-              const f = e.dataTransfer.files[0];
-              if (f) pick(f);
-            }}
-          >
-            <span className="dropzone-icon"><IconFile size={64} color={ink.secondary} /></span>
-            <span style={{ ...T.body1m, marginTop: DP.P3 }}>Choose or drop an .osm file</span>
-            <span style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1, textAlign: 'center' }}>
-              Prefer a pack-service <code>.tar.gz</code> bundle for turn-by-turn, real search and offline tiles.<br />
-              Raw <code>.osm</code> and <code>.osm.pbf</code> imports remain supported with deprecated graph routing.
-            </span>
-          </button>
+        {leaveConfirm && (
+          <div className="error-card warn" role="alert">
+            <div>
+              A build is in progress. Leaving cancels it on this device — the
+              pack server may still finish the build, and it can be retrieved
+              later from Import a pack.
+            </div>
+            <div className="region-actions">
+              <button className="pill-btn" onClick={() => setLeaveConfirm(false)}>Keep building</button>
+              <button
+                className="pill-btn danger"
+                onClick={() => {
+                  busyAbort.current?.();
+                  busyAbort.current = null;
+                  setFlowBusy(false);
+                  setLeaveConfirm(false);
+                  setView('hub');
+                }}
+              >Leave and cancel</button>
+            </div>
+          </div>
         )}
-        {/* Present for the programmatic `.click()` above and for automation;
-            taken out of the layout and out of the tab order so the visible
-            button is the only stop. */}
-        <input
-          ref={fileRef}
-          type="file"
-          accept=".osm,.pbf,.xml,.tar,.gz,application/gzip,application/octet-stream"
-          className="visually-hidden-input"
-          tabIndex={-1}
-          aria-hidden="true"
-          onChange={(e) => { const f = e.target.files?.[0]; if (f) pick(f); }}
-        />
+        {/*
+          The hub: two first-class choices as full-width tappable rows (the
+          home screen's `.continue-card` language — icon, title, one line of
+          what happens, chevron), and the deprecated third visibly receded into
+          a muted row rather than a third equal card. The buttons are real
+          buttons for the accessibility reason the old dropzone comment spells
+          out — operable controls with names, in the tab order, that the browser
+          gates also click by their text.
+        */}
+        {view === 'hub' && (
+          <>
+            {running && props.progress && <ImportRunCard progress={props.progress} pickedName={pickedName} />}
+            <button
+              type="button"
+              className="continue-card"
+              style={{ width: '100%', marginBottom: DP.P3 }}
+              aria-label="Import a pack"
+              onClick={() => setView('import')}
+            >
+              <IconFile size={ICON.primary} />
+              <div className="continue-left">
+                <div style={T.body3m}>Import a pack</div>
+                <div style={{ ...T.sub3, color: ink.secondary }}>
+                  A finished pack from this device or a completed build on your
+                  pack server — turn-by-turn routing, real search, offline tiles.
+                </div>
+              </div>
+              <IconChevronRight size={ICON.primary} />
+            </button>
+            <button
+              type="button"
+              className="continue-card"
+              style={{ width: '100%', marginBottom: DP.P3 }}
+              aria-label="Create a pack"
+              onClick={() => setView('create')}
+            >
+              <IconPlus size={ICON.primary} />
+              <div className="continue-left">
+                <div style={T.body3m}>Create a pack</div>
+                <div style={{ ...T.sub3, color: ink.secondary }}>
+                  Upload <code>.osm.pbf</code> extracts to a pack server and
+                  install the pack it builds. The server and its API key are
+                  checked first — and set up here if you have none.
+                </div>
+              </div>
+              <IconChevronRight size={ICON.primary} />
+            </button>
+            <div className="hint-card">
+              <div style={{ display: 'flex', gap: DP.P2, alignItems: 'flex-start' }}>
+                <IconWarning size={ICON.secondary} color="#F0B45A" />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={T.body3m}>Raw map data — deprecated</div>
+                  <p style={{ ...T.sub3, color: ink.secondary, margin: `${DP.P1}px 0 ${DP.P2}px` }}>
+                    Direct <code>.osm</code> and <code>.osm.pbf</code> imports
+                    build an offline graph with the deprecated router: no
+                    turn-by-turn, no real search, no offline tiles.
+                  </p>
+                  <button className="text-btn" onClick={() => setView('raw')}>Import raw .osm or .osm.pbf</button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {view === 'import' && (
+          <Suspense fallback={null}>
+            <ImportPackView onFile={props.onFile} onInstalled={props.onInstalled} onBusyChange={onBusyChange} />
+          </Suspense>
+        )}
+
+        {view === 'create' && (
+          <Suspense fallback={null}>
+            <CreatePackFlow onInstalled={props.onInstalled} onExit={() => setView('hub')} onBusyChange={onBusyChange} />
+          </Suspense>
+        )}
+
+        {view === 'raw' && (
+          <>
+            <ImportSteps phase={phase} done={false} failed={!!props.error} />
+
+            {/*
+              The picker is a real button, not a styled `<label>` wrapped around a
+              `hidden` input.
+
+              A `hidden` input is removed from the accessibility tree entirely, so
+              the whole dropzone exposed *zero* controls: tab order ran from the four
+              attribution links to Back to the map canvas with no way to open a file
+              dialog at all. A visually-hidden input driven by a real button is
+              operable by keyboard, announced with a name, and still styled as the
+              large drop target.
+
+              The button carries the drop handlers too, so both gestures land on one
+              element rather than two overlapping ones.
+
+              While a file is being worked through, the target is replaced by the
+              run card: picking a second extract mid-parse would queue behind the
+              first with nothing on screen to say so.
+            */}
+            {running && props.progress ? (
+              <ImportRunCard progress={props.progress} pickedName={pickedName} />
+            ) : (
+              <button
+                type="button"
+                className={`dropzone ${dragging ? 'over' : ''}`}
+                onClick={() => fileRef.current?.click()}
+                onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragging(false);
+                  const f = e.dataTransfer.files[0];
+                  if (f) pick(f);
+                }}
+              >
+                <span className="dropzone-icon"><IconFile size={64} color={ink.secondary} /></span>
+                <span style={{ ...T.body1m, marginTop: DP.P3 }}>Choose or drop an .osm file</span>
+                <span style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1, textAlign: 'center' }}>
+                  Read directly and routed with the deprecated graph router.<br />
+                  For turn-by-turn, real search and offline tiles, create a pack instead.
+                </span>
+              </button>
+            )}
+            {/* Present for the programmatic `.click()` above and for automation;
+                taken out of the layout and out of the tab order so the visible
+                button is the only stop. */}
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".osm,.pbf,.xml,application/octet-stream"
+              className="visually-hidden-input"
+              tabIndex={-1}
+              aria-hidden="true"
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) pick(f); }}
+            />
+          </>
+        )}
 
         {props.error && (
           <ImportMessage tone="error" message={props.error} onDismiss={() => props.onDismissError?.()} />

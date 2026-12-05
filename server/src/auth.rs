@@ -63,7 +63,15 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut Vec<Key>) -> Result<T>) -> Result
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(result)
 }
-pub fn verify(dir: &Path, plaintext: &str) -> Result<String> {
+/// The key identity a verified request may carry. Deliberately just id and
+/// name: the hash and plaintext stay inside this module, so no handler can
+/// leak credential material by echoing its extractor.
+#[derive(Clone, Debug)]
+pub struct Verified {
+    pub id: String,
+    pub name: String,
+}
+pub fn verify(dir: &Path, plaintext: &str) -> Result<Verified> {
     if !plaintext.starts_with("canopy_pk_") {
         return Err(Error::new("unauthorized", "API key required"));
     }
@@ -74,6 +82,9 @@ pub fn verify(dir: &Path, plaintext: &str) -> Result<String> {
             .find(|k| k.hash == wanted && !k.revoked && k.expires.is_none_or(|t| t > Utc::now()))
             .ok_or_else(|| Error::new("unauthorized", "Invalid or expired API key"))?;
         key.last_used = Some(Utc::now());
-        Ok(key.id.clone())
+        Ok(Verified {
+            id: key.id.clone(),
+            name: key.name.clone(),
+        })
     })
 }

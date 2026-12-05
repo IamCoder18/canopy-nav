@@ -6,16 +6,28 @@ export interface BuildStatus {
   progress: Record<string, number>;
   error?: { code: string; message: string; detail: string };
 }
-export function serviceAddress(settings: PackServiceSettings): URL {
+/**
+ * Validate a pack server address, without any credentials.
+ *
+ * The setup wizard must be able to check the address *before* asking for an API
+ * key — health first, key second — so URL validation is shared rather than
+ * living inside `serviceAddress`, which also demands a key.
+ */
+export function packServerUrl(input: string): URL {
   let url: URL;
-  try { url = new URL(settings.url.trim()); } catch { throw new Error('Provide a pack server address, for example https://packs.example.org'); }
+  try { url = new URL(input.trim()); } catch { throw new Error('Provide a pack server address, for example https://packs.example.org'); }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Pack server address must be an HTTP(S) URL without credentials, query or fragment');
-  if (!settings.apiKey.trim()) throw new Error('Provide the pack server API key');
   // Self-hosted pack servers may sit on plain HTTP (a LAN box, or a host whose
   // TLS is terminated elsewhere), and this app accepts that by explicit choice.
   // `isInsecureTransport` lets the UI say so out loud rather than pretending a
   // clear-text link is private.
   url.pathname = url.pathname.replace(/\/$/, ''); return url;
+}
+
+export function serviceAddress(settings: PackServiceSettings): URL {
+  const url = packServerUrl(settings.url);
+  if (!settings.apiKey.trim()) throw new Error('Provide the pack server API key');
+  return url;
 }
 
 /**
@@ -28,6 +40,125 @@ export function isInsecureTransport(url: URL): boolean {
   return url.protocol === 'http:' && !['localhost','127.0.0.1','[::1]'].includes(url.hostname);
 }
 function address(base: URL, path: string): string { return `${base.href.replace(/\/$/,'')}${path}`; }
+
+/**
+ * The result of a pack server health check.
+ *
+ * Only the host is echoed back — enough for "Connected to packs.example.org"
+ * without the check needing to know anything about the server's shape.
+ */
+export interface HealthReport { host: string; }
+
+/**
+ * Ask a pack server whether it is one, before any credentials exist.
+ *
+ * `GET /healthz` is the server's public liveness route (`{"ok":true}`), which
+ * makes it the right first step of the setup wizard: the address can be proven
+ * to reach a pack server before the user is asked to paste an API key into it.
+ * No key is sent here, and none is needed — an address that answers anything
+ * else is named for what it did instead.
+ */
+export async function checkHealth(
+  input: string,
+  options: { fetcher?: typeof fetch; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<HealthReport> {
+  const url = packServerUrl(input);
+  const host = url.host;
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  // Hand-rolled rather than `AbortSignal.timeout`/`AbortSignal.any`: those do
+  // not both exist in every WebView this app ships to, and a health check that
+  // cannot be cancelled is exactly what the wizard's Back button needs.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException('Timed out', 'TimeoutError')), timeoutMs);
+  const onAbort = () => ctrl.abort(options.signal?.reason);
+  if (options.signal?.aborted) { clearTimeout(timer); throw options.signal.reason ?? new DOMException('Cancelled', 'AbortError'); }
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const response = await (options.fetcher ?? fetch)(address(url, '/healthz'), {
+      redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ctrl.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`That address answered (HTTP ${response.status}) but not like a pack server. Check the address.`);
+    }
+    const body = await response.json().catch(() => null);
+    if ((body as { ok?: unknown } | null)?.ok !== true) {
+      throw new Error('That address answered but not like a pack server. Check the address.');
+    }
+    return { host };
+  } catch (e) {
+    // The caller's abort is reported as the caller's, never as a failure to
+    // reach the server — Back and Cancel must not read as network errors.
+    if (options.signal?.aborted) throw options.signal.reason ?? e;
+    // `fetch` reports "could not connect" as TypeError and a dead server as a
+    // timeout; both are worded for the address the user typed.
+    if ((e as Error).name === 'TypeError') throw new Error(`Could not reach the pack server at ${host}. Check the address and this device's connection.`);
+    if ((e as Error).name === 'TimeoutError' || (e as Error).name === 'AbortError') throw new Error(`The pack server at ${host} did not answer within ${Math.round(timeoutMs / 1000)} seconds. Check the address and this device's connection.`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/** What `GET /v1/me` says about the key and what the server will accept. */
+export interface MeInfo {
+  keyId: string;
+  keyName: string;
+  /** `null` when the server did not say; the default cap note applies. */
+  maxUploadBytes: number | null;
+  concurrentUploads: number | null;
+  uploadsPerHour: number | null;
+}
+
+/** One build as `GET /v1/builds` lists it: the status record plus its inputs and age. */
+export interface BuildSummary extends BuildStatus {
+  /** What was uploaded into the build. */
+  inputs: { filename: string; bytes: number }[];
+  /** Seconds since the build was submitted, or `null` when the server is unsure. */
+  ageSecs: number | null;
+}
+
+/**
+ * Download progress: `received` bytes against `total`.
+ *
+ * `total` is the manifest's artifact bytes — an *estimate* of the compressed
+ * bundle's size, because the bundle stream carries no Content-Length. The UI
+ * says "about" where it shows a percentage from this; nothing pretends the
+ * estimate is a measurement.
+ */
+export interface DownloadProgress {
+  received: number;
+  total: number | null;
+  fraction: number | null;
+}
+
+/** Rolling-window speed/ETA for a transfer, from raw progress samples. */
+export interface RateEstimate {
+  bytesPerSecond: number | null;
+  etaSeconds: number | null;
+}
+
+/**
+ * Speed and ETA from `{at: ms, bytes}` samples, oldest first.
+ *
+ * The speed is taken over the trailing 8 seconds rather than the whole
+ * transfer: a phone's radio ramps up, and an average from the first kilobyte
+ * makes a gigabyte look like an hour. Two samples less than half a second
+ * apart say nothing, so the result is `null` rather than a number made up from
+ * rounding noise — the UI hides the line instead of showing "0 B/s".
+ */
+export function rateAndEta(samples: readonly { at: number; bytes: number }[], total: number | null): RateEstimate {
+  const last = samples[samples.length - 1];
+  if (!last) return { bytesPerSecond: null, etaSeconds: null };
+  const window = samples.filter((s) => s.at >= last.at - 8000);
+  const first = window[0];
+  const spanMs = last.at - first.at;
+  const bytesPerSecond = spanMs >= 500 && last.bytes > first.bytes ? (last.bytes - first.bytes) / (spanMs / 1000) : null;
+  const etaSeconds = bytesPerSecond !== null && total !== null
+    ? Math.max(0, (total - last.bytes) / bytesPerSecond)
+    : null;
+  return { bytesPerSecond, etaSeconds };
+}
 
 /** Bytes the *default* server configuration accepts (`PACKSERVER_MAX_UPLOAD_MB`). */
 const DEFAULT_UPLOAD_CAP = 2048 * 1024 * 1024;
@@ -89,7 +220,7 @@ export function explainFailure(status: number, body: unknown, retryAfter?: strin
   const minutes = Number(retryAfter) / 60;
   const retry = Number.isFinite(minutes) && minutes >= 1 ? ` Try again in about ${Math.round(minutes)} minutes.` : ' Try again later.';
   let action = '';
-  if (status === 401 || code === 'unauthorized') action = 'The pack server rejected the API key. Check it in Settings → Pack service.';
+  if (status === 401 || code === 'unauthorized') action = 'The pack server rejected the API key. Check the key configured for this server.';
   else if (status === 413 || code === 'too_large') action = 'The upload is larger than the pack server accepts. Crop the extract — osmium extract -b <west,south,east,north> in.osm.pbf -o area.osm.pbf — or raise PACKSERVER_MAX_UPLOAD_MB on the server.';
   else if (code === 'input_not_pbf') action = 'The pack server refused the input: every file must be a real .osm.pbf extract.';
   else if (code === 'input_unsorted') action = 'The pack server could not sort this extract. Sort it first — osmium sort in.osm.pbf -o sorted.osm.pbf — and upload again.';
@@ -162,6 +293,60 @@ export class PackService {
     });
   }
   private id(id: string): string { if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('Invalid build id'); return id; }
+  /**
+   * `GET /v1/me` — who this key is and what the server accepts.
+   *
+   * The wizard's second step: the key is proven against the *configured*
+   * address before anything is uploaded, and the name it answers with is shown
+   * back so a wrong key is visible as "someone else's key" rather than as a
+   * failure three minutes into an upload.
+   */
+  async me(signal?: AbortSignal): Promise<MeInfo> {
+    const body = (await (await this.request('/v1/me', { signal })).json()) as {
+      key?: { id?: unknown; name?: unknown };
+      limits?: { maxUploadBytes?: unknown; concurrentUploads?: unknown; uploadsPerHour?: unknown };
+    } | null;
+    const keyId = typeof body?.key?.id === 'string' ? body.key.id : '';
+    if (!keyId) throw new Error('The pack server did not identify the API key.');
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    return {
+      keyId,
+      keyName: typeof body?.key?.name === 'string' ? body.key.name : '',
+      maxUploadBytes: num(body?.limits?.maxUploadBytes),
+      concurrentUploads: num(body?.limits?.concurrentUploads),
+      uploadsPerHour: num(body?.limits?.uploadsPerHour),
+    };
+  }
+  /**
+   * `GET /v1/builds` — this key's builds, newest first.
+   *
+   * The browse list behind "import from your pack server": a build made from
+   * another device (or curl) can be found here and installed without anyone
+   * copying a build id by hand. Servers hold builds in memory until their TTL,
+   * so a short list is not an error and the UI says as much.
+   */
+  async listBuilds(signal?: AbortSignal): Promise<BuildSummary[]> {
+    const body = (await (await this.request('/v1/builds', { signal })).json()) as { builds?: unknown[] } | null;
+    const builds = Array.isArray(body?.builds) ? body.builds : [];
+    return builds.map((raw): BuildSummary => {
+      const b = raw as Partial<BuildStatus> & { ageSecs?: unknown; inputs?: unknown };
+      const id = typeof b.id === 'string' ? b.id : '';
+      this.id(id);
+      const inputs = Array.isArray(b.inputs) ? b.inputs.map((i) => {
+        const input = i as { filename?: unknown; bytes?: unknown };
+        return { filename: typeof input.filename === 'string' ? input.filename : '', bytes: typeof input.bytes === 'number' ? input.bytes : 0 };
+      }) : [];
+      return {
+        id,
+        state: (['queued', 'running', 'done', 'failed'] as const).includes(b.state as never) ? b.state as BuildStatus['state'] : 'failed',
+        stages: Array.isArray(b.stages) ? b.stages : [],
+        progress: (b.progress && typeof b.progress === 'object' ? b.progress : {}) as Record<string, number>,
+        inputs,
+        error: b.error,
+        ageSecs: typeof b.ageSecs === 'number' && Number.isFinite(b.ageSecs) ? b.ageSecs : null,
+      };
+    });
+  }
   async status(id: string, signal?: AbortSignal): Promise<BuildStatus> { return (await this.request(`/v1/builds/${this.id(id)}`,{signal})).json(); }
   async poll(id: string, options: { signal?: AbortSignal; onProgress?: (s: BuildStatus) => void; timeoutMs?: number } = {}): Promise<BuildStatus> {
     let delay = 500; const deadline = Date.now() + (options.timeoutMs ?? 3 * 3600_000);
@@ -180,13 +365,28 @@ export class PackService {
     }
   }
   async manifest(id: string, signal?: AbortSignal): Promise<BundleManifest> { return validateManifest(await (await this.request(`/v1/builds/${this.id(id)}/artifacts`,{signal})).json()); }
-  async download(id: string, signal?: AbortSignal): Promise<Blob> {
-    const manifest = await this.manifest(id,signal); await diskGate(manifest);
-    const response = await this.request(`/v1/builds/${this.id(id)}/bundle`,{signal});
+  /**
+   * Stream the bundle into memory, reporting progress against the manifest's
+   * artifact bytes (the stream has no Content-Length, so the total is that
+   * estimate — see `DownloadProgress`).
+   */
+  async download(id: string, options: { signal?: AbortSignal; onProgress?: (p: DownloadProgress) => void } = {}): Promise<Blob> {
+    const manifest = await this.manifest(id, options.signal); await diskGate(manifest);
+    const response = await this.request(`/v1/builds/${this.id(id)}/bundle`, { signal: options.signal });
     if (!response.body) throw new Error('Empty bundle response');
+    const estimated = manifest.artifacts.reduce((n, a) => n + a.bytes, 0);
     const reader = response.body.getReader(); const parts: ArrayBuffer[] = []; let size = 0;
-    const cap = manifest.artifacts.reduce((n,a) => n+a.bytes,0) * 1.02 + 2 * 1024 * 1024;
-    try { for (;;) { const r = await reader.read(); if (r.done) break; size += r.value.byteLength; if (size > cap) throw new Error('Bundle exceeds manifest size'); parts.push(r.value.slice().buffer); } }
+    const cap = estimated * 1.02 + 2 * 1024 * 1024;
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        size += r.value.byteLength;
+        if (size > cap) throw new Error('Bundle exceeds manifest size');
+        options.onProgress?.({ received: size, total: estimated > 0 ? estimated : null, fraction: estimated > 0 ? Math.min(1, size / estimated) : null });
+        parts.push(r.value.slice().buffer);
+      }
+    }
     finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
     return new Blob(parts,{ type: 'application/gzip' });
   }

@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1464 unit tests across 76 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1595 unit tests across 86 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,8 +199,8 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1464 passing**, 76 files |
-| End-to-end | `npm run e2e` | **89 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
+| Unit tests | `npm test` | **1595 passing**, 86 files |
+| End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
 | Document audit | `npm run status` | every `wc -l`, cross-reference, current total, browser-gate figure and `npm run` in this file, checked against disk |
@@ -208,7 +208,7 @@ stands. **Bold** = fully working and verified.
 | Reflow at large text | `npm run reflow` | **12 checks, all passing** — was 3 failing at the start of §14 |
 | Text-scale detection | `npm run textscale` | **13 checks** — the large-text layout switches on for every way a platform can scale text (§14.8). Was recorded as 14 and as passing; it failed **3 of 12 runs** (§2.3) |
 | Memory gate | `npm run memory` | **8 checks** — the boxed node map measured at **116–133 B/node** against the 229 B/node budget, plus four structural properties (§15.3 item 10) |
-| Bundle budget | `npm run bundle` | entry 129.6 kB / 130, initial 137.8 / 150, largest 278.0 / 300, total JS 503.6 / 510 (gzip; §19) |
+| Bundle budget | `npm run bundle` | entry 130.7 kB / 131, initial 139.0 / 150, largest 278.0 / 300, total JS 515.2 / 520 (gzip; §19) |
 | Offline cold start | verified in-browser | reload with the network off renders the app: 5 tiles, map sized, 0 console errors |
 | Release | v1.2.1 tag | **CI green, Release green**, APK attached |
 | APK | `npm run apk` | debug APK, `com.canopy.nav`, minSdk 23, targetSdk 35 |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **76 files, 1464 tests**. The previous
+retyped by hand. The table is the complete set: **86 files, 1595 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -331,7 +331,7 @@ reading it.
 | `valhalla-tilesource.spec.ts` | 10 | pack tile sources and the whole-tile cache: one source read per tile however much the search asks, LRU bounds, correctness across eviction |
 | `pack-import.spec.ts` | 8 | routing-pack import: naming ties a pack to its region, a non-pack changes nothing, persistence failure is non-fatal, removal takes the pack with it |
 | `packstore.spec.ts` | 6 | pack persistence: byte round-trip, listing without bytes, replacement, deletion, and no-IndexedDB degrading to session-only |
-| `packserver.spec.ts` | 25 | Rust/JS bundle, gazetteer, PMTiles and WASM contracts; verified ingestion, checksums, storage gate, real addresses and alts, service-only routing policy, IPv6 URL/key settings, authenticated client, and the upload path: filename preflight, multipart submit, progress/cancel, redirect refusal and error translation |
+| `packserver.spec.ts` | 31 | Rust/JS bundle, gazetteer, PMTiles and WASM contracts; verified ingestion, checksums, storage gate, real addresses and alts, service-only routing policy, IPv6 URL/key settings, authenticated client, multi-server settings with legacy migration, the upload path: filename preflight, multipart submit, progress/cancel, redirect refusal and error translation, setup-wizard validation (`/healthz`, `/v1/me`) and transfer rate/ETA + download progress |
 | `merge.spec.ts` | 37 | node-ID union, direction permissions, dead-edge sweep, >2^21 node regression |
 | `download.spec.ts` | 37 | streaming, progress, abort, retry/resume, HTML-error detection, truncation, disk cache, poisoned part files |
 | `engine.spec.ts` | 35 | OSM parsing, graph construction, one-ways, A\* route quality, geometry continuity, index isolation and keying, and that `buildDataset` consumes its inputs |
@@ -354,7 +354,17 @@ reading it.
 | `shellcheck.spec.ts` | 18 | the service worker's shell predicate, and that the fetch handler consults it |
 | `import.spec.ts` | 24 | a bad file is refused and never replaces a working map, that the memory guard gates the import and `forceMemory` overrides it, and that the engine's stage names map onto the pipeline steps the import screen draws |
 | `navigation.spec.ts` | 17 | off-route detection, speed-scaled thresholds, traffic verdicts |
-| `voice.spec.ts` | 17 | spoken guidance against an engine that throws, errors late and lies about its voices: the key released on failure so an instruction is retried rather than swallowed, the one-deep queue that keeps a distance refresh from cutting a sentence in half, the rung banding, and an engine death that takes the claim away as well as the speech |
+| `audio-pcm.spec.ts` | 11 | levels, fades, gap joins and silence trimming — the numbers behind "too loud", "too quiet" and "a click at the seam", plus the pitch estimator (which reported this engine's own 659 Hz chime as 329 Hz until it was taught to prefer the shortest period) |
+| `audio-pitch.spec.ts` | 9 | WSOLA pitch shifting on synthetic signals where the true answer is known exactly: ±N semitones moves the pitch by N, the duration is held while the pace moves, and the useful range is a clamp rather than a suggestion |
+| `audio-sink.spec.ts` | 7 | the playback queue on a stubbed `AudioContext`: scheduling on the audio clock (a clause synthesized late joins now rather than replaying history), the gap asked for and no more, a fade instead of a cut, one handle stopping one piece, and `resume` only when there is something to resume |
+| `audio-earcons.spec.ts` | 8 | the chimes at the sample level: the notes are the notes (measured), decay like struck things, start and end silent, never clip, and none of them renders the same as another |
+| `audio-host.spec.ts` | 8 | the window between Start and a loaded model: the first prompt of a trip is held rather than refused, a newer prompt supersedes rather than queues behind it, a failed load takes the capability away *visibly*, and nothing speaks after a cancel |
+| `prompts.spec.ts` | 11 | what a prompt says, from the one source both callers use: the banded distance in the sentence, the "now" form at 20 m keyed apart from its distance refresh, fresh-vs-refresh handling, and `stepPrompts` covering exactly the set the guidance effect will ask for |
+| `tts-normalize.spec.ts` | 26 | guidance text to speakable text: "300 m" → "300 meters" and "1 km" → "1 kilometer", "N Main St" → "North Main Street" while "St Louis" is left alone, and clause splitting that keeps punctuation with its clause |
+| `tts-emotion.spec.ts` | 8 | the emotion profiles as numbers: urgent is faster, louder and higher than calm with clauses run tighter, warm is slower and softer than neutral, every knob inside the range the DSP honours, and one cache key per feeling |
+| `tts-engine.spec.ts` | 19 | orchestration over a counted fake synthesizer: clause order and the breath between them, the cache (one synthesis per sentence, ever), priming that pays for itself, cancellation whose handlers never fire, and every error mapped to the code the policy reasons about |
+| `tts-real.spec.ts` | 16 | the real 88 MB model on real audio: a golden recording pinned to Kokoro's own reference implementation (the test that would have caught the tokenizer that dropped the space after a comma), the emotions measured as duration/loudness/pitch on real speech, the reference token ids, determinism, and an RTF gate |
+| `voice.spec.ts` | 19 | the policy of a voice that talks to a driver, against an engine that throws, errors late and lies: the key released on failure so an instruction is retried rather than swallowed, the one-deep queue that keeps a distance refresh from cutting a sentence in half, the first prompt of a trip held while the engine comes up, and an engine death that takes the claim away as well as the speech |
 | `serve.spec.ts` | 16 | test-server path containment and no side effects on import |
 | `renderzoom.spec.ts` | 14 | zoom LOD re-application and reduced motion |
 | `reroute-backoff.spec.ts` | 14 | backoff growth to its cap |
@@ -402,7 +412,7 @@ Browser gates, measured the same way:
 
 | Suite | Checks | Command |
 |---|---|---|
-| `test/e2e.mjs` | 89 | `npm run e2e` |
+| `test/e2e.mjs` | 93 | `npm run e2e` |
 | `test/valhalla-wasm.e2e.mjs` | 15 | `npm run e2e:wasm` |
 | `test/screens.mjs` | 159 (53 × 3 viewports) | `npm run screens` |
 | `tools/focus.mjs` | 15 | `npm run focus` |
@@ -1796,13 +1806,14 @@ checked. Treat this table as a snapshot with a date, not a fact.
 
 ```
 src/
-  App.tsx 5507  screens, navigation state, focus + announcements,
+  App.tsx 5755  screens, navigation state, focus + announcements,
                                 keyboard shortcuts, request gates, Home/Work places
   textscale.ts            252  detects the platform's font scale, whichever way it is applied (§12.7, §14.8)
   shellcheck.ts            77  is this document the app? (the service worker's guard)
-  sw.ts                   264  offline shell service worker
+  sw.ts                   272  offline shell service worker
   errors.ts                54  describeError: a message for any thrown value
-  settings.ts             367  typed, validated, quota-safe persistence
+  settings.ts             459  typed, validated, quota-safe persistence,
+                                + the pack-server list model with legacy migration (§19)
   theme.ts 423  AAOS design tokens (colour, type, layout, shape)
   icons.tsx               430  29 maneuver kinds + system icons, hand-drawn SVG
   geo.ts                  629  polyline codec, haversine, formatting, snapping,
@@ -1835,6 +1846,39 @@ src/
     search/all.ts       48  the one matcher, looped over every region
     search/types.ts      16  the Photon type vocabulary + admin-context rows (§19)
 
+  audio/               the sound engine (§20): an on-device neural voice,
+                       not the system TTS. Everything under here runs in the
+                       WebView with the radio off
+    audio/host.ts       296  the browser host: model loading, AudioContext,
+                              and the facade that holds a prompt while the
+                              model is still parsing
+    audio/sink.ts       282  the playback queue: gapless clauses, fade-not-cut
+                              interruption, and the analyser that says whether
+                              anything actually came out
+    audio/pitch.ts      179  WSOLA pitch shifting — emotion without changing
+                              the pace (clamped ±3 semitones)
+    audio/pcm.ts        185  levels, fades, joins, silence trimming, and the
+                              pitch estimator the tests measure with
+    audio/earcons.ts    120  the chimes, synthesized rather than bundled
+    audio/tts/engine.ts 332  chunked synthesis, the prompt cache, the priming
+                              pass that makes "turn now" arrive on time
+    audio/tts/normalize.ts 176  "300 m" -> "300 meters", "N Main St" -> "North
+                              Main Street", and clause splitting
+    audio/tts/synth.ts  146  the tokenizer and the ONNX session, with the
+                              runtime injected per environment (web vs node)
+    audio/tts/workerclient.ts 134  the main thread's end of the synthesis
+                              worker: a worker presented as an OrtSession,
+                              with deadlines on every request
+    audio/tts/ortload.ts  88  loading the runtime and the model: wasm paths
+                              resolved against the app (not the worker), and
+                              why synthesis is wasm and not WebGPU
+    audio/tts/synth.worker.ts 92  where the model actually runs — init, run
+                              and phonemize, off the thread that draws
+    audio/tts/emotion.ts 129  emotion -> voice, rate, pitch, level, chime
+    audio/tts/voices.ts 116  the bundled voice styles and how to blend them
+    audio/tts/phonemize.ts 109  text to the model's IPA, punctuation preserved
+    audio/ort-web.d.ts   12  types for the runtime's WebGPU entry point
+
   nav/
     valhalla.ts 583  Valhalla /route client, response validation,
                               + the trip parser and request body shared with the
@@ -1865,9 +1909,14 @@ src/
     progress.ts           126  ETA policy: monotone, never zero, keep last good
     maneuver.ts            85  Valhalla maneuver codes -> icons
     traffic.ts            163  fastest-of-N-alternates traffic verdict
-    voice.ts              376  spoken guidance: rung-banded, polite behind
-                                assertive, retried on failure, honestly
-                                unavailable when the engine is gone (§16)
+    prompts.ts            134  what a prompt says — one source for the guidance
+                                effect and the pre-synthesis pass, so primed
+                                prompts are the prompts that are spoken (§20)
+    voice.ts              427  the policy of spoken guidance: rung-banded,
+                                polite behind assertive, retried on failure,
+                                honestly unavailable when the engine is gone.
+                                The platform TTS seam is gone; the engine is
+                                injected (`setSpeechEngine`) (§16, §20)
 
   map/
     MapView.tsx 653  MapLibre view, follow/fit/flat camera, tile/offline style switch
@@ -1882,14 +1931,23 @@ src/
     packstore.ts          155  routing-pack persistence (its own database, its own failure policy)
     store.ts              594  RegionLibrary singleton, per-region workers, memory gate,
                               + pack import/restore and the engine mount lifecycle
-    service.ts           193  packserver client: URL/key validation, upload with progress, poll, download (§19)
+    service.ts           393  packserver client: URL/key validation, health check,
+                              upload/download progress with rate+ETA, poll,
+                              /v1/me key validation and /v1/builds listing (§19)
     bundle.ts            138  verified bundle ingest: streaming tar, sha256, route stores (§19)
     bundlestore.ts        22  bundle-manifest records (its own IDB database)
     artifactstore.ts      56  random-access artifacts: OPFS / Android private files (§19)
-    PackServiceSettings.tsx 117  Settings -> Pack service: server address + API key, PBF upload and build retrieval (§19)
+    packservers.ts        58  the configured server list as screen state (§19)
+    PackSetup.tsx        317  pack server setup: address -> health -> key -> validate,
+                              the manager list and the server picker (§19)
+    CreatePackFlow.tsx   409  create-a-pack wizard: guided setup, upload -> build ->
+                              download -> install with full progress (§19)
+    ImportPackView.tsx   254  import-a-pack: local pack files + server build browse
+                              and retrieve-by-id installs (§19)
+    PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1464 unit tests, 76 files
-test/e2e.mjs           89 browser checks, built bundle
+test/            1595 unit tests, 86 files
+test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
                              extract slicing is done by osmium on a desktop),
@@ -1898,7 +1956,9 @@ tools/build-pack.mjs     132  extract -> Valhalla routing pack (.tar of .gph til
                              the supply chain's smallest instance (§17)
 tools/serve.mjs         306 LAN static server for on-device manual testing
 tools/offline-smoke.mjs 253 device smoke: install the APK, go offline, import a fixture through the WebView DevTools socket, and scan logcat
-tools/bundle-budget.mjs 203 gzip size budget per role (entry, map vendor, engine, totals); fails on regression
+tools/bundle-budget.mjs 257 gzip size budget per role (entry, map vendor, engines, speech, totals); fails on regression
+tools/fetch-tts.mjs   192  fetch the speech model + voices + runtime wasm
+                             into public/tts/, every byte pinned by sha256
 tools/verify.mjs 149 every gate in one command: local and CI run this same list
 tools/reflow.mjs        382 chrome overlap at 100/175/200% text (§13.8) — a
                              diagnostic, still not a gate: it needs a
@@ -2426,12 +2486,13 @@ three cold-start console warnings (§3.15).
 
 ```bash
 npm install
+npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1464 unit tests
-npm run e2e          # 89 browser checks against the built bundle
+npm test             # 1595 unit tests
+npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle
-npm run sync         # build, clear android assets, cap sync
+npm run sync         # tts:fetch, build, clear android assets, cap sync
 npm run apk          # sync + gradlew assembleDebug
 npm run apk:smoke    # install the APK, go offline, import a fixture, scan logcat
 npm run typecheck
@@ -6410,9 +6471,12 @@ the registry; diagnostic job snapshots do not restore jobs.
 
 **Hosting is direct public IPv6 through Caddy, not Cloudflare Tunnels.** DNS-only
 AAAA points at the host, public TLS terminates in Caddy, and Docker exposes
-8787 only on IPv6 loopback. No tunnel agent/token exists. The app requires the
-user to provide **server address + API key** in Settings → Pack service;
-credentials remain device-local and redirects cannot forward the key elsewhere.
+8787 only on IPv6 loopback. No tunnel agent/token exists. The app holds **any
+number of named pack servers** — address + API key per server, all
+device-local, with one marked default and every upload/browse choosing its
+server explicitly. Setup is the guided order health first, key second (§19.4):
+credentials are never sent to an address before it answers like a pack server,
+and redirects cannot forward the key elsewhere.
 Public service URLs require HTTPS; HTTP is allowed only on loopback for tests.
 
 The service is an artifact source, not a routing provider. Its client submits,
@@ -6439,14 +6503,18 @@ Current implementation checks:
 - Final app gate: `npm run verify` — **11/11 gates passed** in 15.5 minutes:
   typecheck/lint, all unit tests, production build, bundle budgets, fixture
   reproducibility, both e2e formats (89 checks each), three-viewport screens,
-  reflow, text scaling and zero UI-audit findings. Per-file unit totals were
-  also checked against the final Vitest JSON report by the status audit.
-- Rust: `cd server && cargo test --locked` — 14 passing, one intentionally
+  reflow, text scaling and zero UI-audit findings. Rerun green after the
+  §19.4 rebuild, with the browser gates routed through the new import hub.
+  Per-file unit totals were also checked against the final Vitest JSON report
+  by the status audit.
+- Rust: `cd server && cargo test --locked` — 19 passing, one intentionally
   ignored real-binary test. Includes panic-on-body-poll auth tests, actual TCP
   `Expect` rejection, streaming cap, rate/revocation/lease checks, sort fallback,
   stub pipeline, admin holes, missing-reference geometry, JSON rejections,
-  tar determinism, MVT commands, PMTiles leaf/dedup checks and
-  bundle round-trip. This is separate from the app-only npm gate.
+  tar determinism, MVT commands, PMTiles leaf/dedup checks,
+  bundle round-trip, and the `/v1/me` + `GET /v1/builds` contracts (key
+  identity and limits, listing order and `ageSecs`, unauthorized envelopes).
+  This is separate from the app-only npm gate.
 - Docker: clean multi-stage image built and its real pinned Valhalla 3.9.1
   pipeline completed `server/smoke.mjs` over IPv6 loopback. The shipped Caddyfile
   passed `server/edge-smoke.mjs`, including headers-first refusals and a forced
@@ -6492,6 +6560,186 @@ is present, but a tiny fixture is not evidence for these resource envelopes.
 The service keeps the plan's upload cap and conservative build concurrency;
 importance remains an approximation without Wikipedia weights. MapLibre Native,
 planet uploads and stateful regional projects remain out of scope.
+
+## 19.4 The import flow rebuild: hub, wizard, multi-server
+
+The import screen is now a **choice**, in the order the app wants it used
+(`src/App.tsx` `ImportScreen`, a view stack over three views):
+
+1. **Import a pack** (`src/regions/ImportPackView.tsx`) — a finished bundle
+   from a file on this device, or from a pack server: its completed builds are
+   listed (`GET /v1/builds`) with age and inputs, installable one tap, plus
+   retrieve-by-id for a build made elsewhere. Download reports bytes against
+   the manifest's artifact sum — an estimate, labelled "about", because the
+   bundle stream has no Content-Length.
+2. **Create a pack** (`src/regions/CreatePackFlow.tsx`) — when no server is
+   configured, the guided setup runs first: the address is proven against
+   `/healthz` before an API key field is even shown, and the key is proven
+   against `/v1/me` (key name echoed back, limits shown) before anything is
+   saved. Then extracts, a server picker over however many servers exist, and
+   one continuous progress view: upload with bytes, percentage, speed and ETA,
+   the server's own stage list while it builds, the estimated download, and
+   install. Phases are resumable — a failed download retries the download, not
+   the upload — and cancelling during a build says the build may still finish
+   and how to retrieve it. While a run is live the screen's Back asks before
+   cancelling it: a stray tap used to abandon a multi-hundred-megabyte upload
+   silently. The build id is on screen from submission, so an interrupted run
+   can always be retrieved.
+3. **Raw map data, deprecated** — the direct `.osm`/`.osm.pbf` parse kept
+   working and reachable, labelled for what it is.
+
+**Several pack servers are supported** (`src/settings.ts` `PackServer` list,
+`src/regions/packservers.ts` state, `src/regions/PackSetup.tsx` form + manager):
+named entries with per-server keys, a default that follows the last use, and
+add/edit/re-check/remove from Settings → Pack servers *and* from inside both
+pack flows. The legacy single `{url, apiKey}` pair migrates to one entry named
+after its host on first read; an emptied list is a decision and is not
+re-migrated. Setup order is health first, key second everywhere the wizard
+appears — a key is never pasted into an address that is not a pack server.
+
+Server side (§19.2): `GET /v1/me` returns key id/name and the configured
+upload limits; `GET /v1/builds` lists the key's surviving builds newest first
+with `ageSecs`. Key verification now returns id and name; the hash and
+plaintext stay inside `auth.rs`.
+
+Bundle budgets moved with the rebuild, stated rather than absorbed: entry
+130 -> 131 kB gzip (the hub and the server-list model), total 510 -> 520
+(the three deferred pack-flow chunks). The browser gates were rerouted through
+the hub rather than weakened: the raw fixture import walks the deprecated
+entry, and the bundle gate walks "Import a pack", each checking the same
+behaviour it did before the hub existed.
+
+## 20. The sound engine pass: a voice that is in the app, and has moods
+
+### What was wrong
+
+§16 fixed the mute button that muted nothing, and it fixed it by wiring the Web
+Speech API to the *platform's* text-to-speech engine. That was an improvement
+over silence and it was not a sound engine. Three things were wrong with it, in
+rising order of how much they cost a driver:
+
+1. **It was not local.** `speechSynthesis` on Android is a front for whatever
+   TTS service the device has, and the common one — Google's — streams *network
+   voices*. An app that routes, searches and navigates with the radio off was
+   one county line away from silent again, and the module's own comment claimed
+   the opposite ("which on Android is a local voice anyway").
+2. **It had one mood.** One voice, one rate (1.05, chosen as "audible-uplift
+   without the clipped urgency of 1.2"), one pitch. "Turn left" at 500 m and
+   "Turn left" *now* were the same sentence said the same way — and the whole
+   point of a spoken prompt is that the driver can tell which one it is without
+   looking.
+3. **It failed the way it always had.** The WebView reports `speechSynthesis`
+   truthfully with no TTS engine installed and errors on the first attempt;
+   on the most common configuration the driver heard silence and blamed the
+   road. §16 made that failure *visible*; it did not make it *not happen*.
+
+### What speaks now
+
+A neural synthesizer that runs inside the WebView. Kokoro-82M (Apache-2.0),
+int8-quantized, 88 MB of weights that ship inside the APK — `npm run
+tts:fetch` pins every byte by sha256, and the APK serves them from its own
+package. No system TTS, no cloud API, nothing that moves a byte while a
+sentence is being said. The phonemizer is espeak-ng compiled to wasm with its
+dictionary embedded, so "300 m" is pronounced "three hundred meters" and
+"N Main St" is "North Main Street" (`src/audio/tts/normalize.ts`) at the county
+line exactly as it is in the city.
+
+The voice has moods. Every utterance carries an *emotion* — `calm` for a
+distance refresh, `neutral` for a new instruction, `urgent` for the turn at
+arm's length (with the rising chime ahead of it), `alert`, `warm` for arrival,
+`apologetic` for a reroute — and the profile behind it is five measurable
+knobs: which bundled voice, how fast, how high (WSOLA pitch shifting, ±3
+semitones, `src/audio/pitch.ts`), how loud, and how tight the clauses run
+(`src/audio/tts/emotion.ts`). "Sounds urgent" is not a claim here; "25%
+shorter, a fifth louder, a semitone and a half up, preceded by the alert
+chime" is, and the suite asserts exactly that on real audio.
+
+### The problem that had to be solved for it to work at all
+
+The model speaks at roughly real time — measured RTF 0.4 with the native
+runtime, RTF 1.1 through the WebView's wasm fallback — and "Turn left now"
+has a second or two of lead time. So the engine never synthesizes what it can
+prepare: every prompt a trip will need is knowable in advance (the rungs are
+fixed, the instructions are on the route), and `src/audio/tts/engine.ts` works
+through them in the background nearest-turn-first, caching the audio by the
+exact text and prosody. A rung crossing plays a `Float32Array` that has been
+waiting for a minute. A long prompt is also synthesized *clause by clause*,
+each clause played the moment it exists, so first audio arrives after one
+clause of synthesis rather than one sentence. The prompt strings have one
+source (`src/nav/prompts.ts`) for both the speaking and the preparing — two
+places computing them was how priming briefly synthesized sentences no driver
+ever heard.
+
+### What was measured, and what it caught
+
+The vendored pipeline (tokenizer, phonemizer stitching, style slicing) was
+verified against Kokoro's own reference implementation (kokoro-js): identical
+inputs, **byte-identical waveform**, sha256 `1a476194…`. That comparison is
+frozen as `test/fixtures/tts/golden-af_heart.f32` and asserted on every run,
+and it earned its keep twice before it ever passed:
+
+- **A dropped space.** The reference keeps punctuation attached to its
+  surrounding whitespace when splitting text into phoneme runs; the first
+  version here did not, so "mˈiːɾɚz, tˈɜːn" became "mˈiːɾɚz,tˈɜːn" — one token
+  less, the style row one off, and every prompt subtly wrong *sounding* rather
+  than broken. The golden differed by 600 samples and said exactly where.
+- **A missing module.** onnxruntime-web ≥ 1.22 loads its wasm through a small
+  `.mjs` glue module; copying the obvious `.wasm` alone left the browser engine
+  loading forever. The unit suites could not see it (they inject a different
+  runtime on purpose) — `test/e2e.mjs` waiting for `state() === 'ready'` saw
+  nothing for three minutes, which is the shape of defect only a browser gate
+  finds.
+
+And the ui-audit gate found the one nobody was looking for: **the map froze
+while the voice warmed up.** Loading the model and synthesizing on the main
+thread produced multi-second long tasks, and the pixel sampler — a gate whose
+job is to notice when a page cannot draw — timed out on the navigating screen,
+every run, reproducibly. Fixing it took the synthesis where it belonged and
+then found two more of the same species: the phonemizer's embedded dictionary
+costs 2.6 s to decode *at module load*, so the page must not import it at all
+(the worker does); and a relative URL inside a worker resolves against the
+*worker script*, so `./tts/...` quietly fetched `/assets/tts/...` — a 404 whose
+HTML page the model loader tried to parse as protobuf, leaving a "run on the
+main thread" fallback that froze the map again with only a console warning to
+show for it. Now the model, the phonemizer and every synthesis run in
+`synth.worker.ts`; the URLs are app-absolute; the fallback warns loudly; and
+the sampler completes hundreds of screenshots through a live navigation screen
+with the engine warm. WebGPU was tried first and dropped deliberately: session
+compilation fought the map for the GPU (screenshots at 800 ms each), and
+pre-synthesis already pays for the wasm speed.
+
+Runtime numerics are version-dependent — the same graph on onnxruntime 1.21 and
+1.31 differs by 600 samples on a 3.7 s prompt — so both runtimes are pinned to
+1.31.1 and the golden is the recording *that* produces. An upgrade that moves
+what drivers hear moves the golden visibly, in a diff, instead of silently.
+
+### What is checked, and where
+
+Unit side (`test/audio-*.spec.ts`, `test/tts-*.spec.ts`, `test/prompts.spec.ts`,
+`test/voice.spec.ts`): the DSP on synthetic signals with known answers, the
+emotion profiles as numbers, the prompt strings from both callers, the
+orchestration over a counted fake synthesizer (cache: one synthesis per
+sentence *ever*), the policy against an engine that throws, errors late and
+lies, and the real model on real audio — the golden, the emotions measured as
+duration/loudness/pitch on real speech, determinism, and an RTF gate. Browser
+side (`test/e2e.mjs`, "sound"): the model loads from the app's own files with
+no network, priming fills the cache, and a prompt plays as real audio measured
+at an analyser on the master gain — 71,061 samples, peak 0.329, in the run
+recorded here.
+
+### What is not covered, said plainly
+
+- **The phone itself.** No emulator run of this pass: `tools/offline-smoke.mjs`
+  covers the APK's offline boot and import on a device, but the sound engine's
+  on-device speed is extrapolated from the wasm RTF on a desktop CPU. The
+  pre-synthesis pass exists because of that extrapolation, and a phone run is
+  the honest way to confirm it.
+- **Audio focus.** A car radio playing music will not duck for these prompts:
+  Android's audio focus is a native API and this app is a WebView. The chime
+  before an urgent prompt is the mitigation that ships.
+- **Emotion is a mapping, not a measurement of feeling.** The profiles are
+  defensible numbers and the tests prove the numbers move; whether a driver
+  *hears* "apologetic" is a claim this suite cannot make.
 
 ## Attribution
 

@@ -19,7 +19,10 @@ import tseslint from 'typescript-eslint';
  */
 export default tseslint.config(
   {
-    ignores: ['dist', 'node_modules', 'android', 'e2e-screenshots', 'server/target'],
+    // `public` is static assets copied verbatim — and since the sound engine
+    // (§20) it holds the ONNX Runtime's wasm glue, which is generated code and
+    // not this project's to lint.
+    ignores: ['dist', 'node_modules', 'android', 'e2e-screenshots', 'server/target', 'public'],
   },
 
   js.configs.recommended,

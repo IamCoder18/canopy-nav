@@ -102,7 +102,7 @@ jobs:
             ## Canopy Nav ${{ github.ref_name }}
 
             Android app recreating the Android Auto / Google Maps navigation UI
-            with offline OpenStreetMap routing.
+            with offline OpenStreetMap routing and an on-device neural voice.
 
             ### Install
             ```
@@ -120,5 +120,9 @@ jobs:
 
             Routing works entirely offline once a map is loaded. Valhalla and
             Nominatim are available as optional online providers.
+
+            Voice guidance is spoken by a neural text-to-speech model that runs
+            inside the app — no system TTS, no network. Prompts carry emotion:
+            calm countdowns, urgent chimes before imminent turns, a warm arrival.
 
             Map data © OpenStreetMap contributors (ODbL).

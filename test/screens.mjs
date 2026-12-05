@@ -181,6 +181,10 @@ for (const vp of VIEWPORTS) {
   // commit updated one gate and missed this one).
   await page.click('text=Import .osm or routing pack');
   await page.waitForTimeout(500);
+  // The import hub routes raw extracts behind their deprecated entry; this
+  // harness imports `test/fixture.osm` directly on purpose, so go through it.
+  await page.click('text=Import raw');
+  await page.waitForTimeout(500);
   const input = await page.$('input[type=file]');
   if (input) {
     await input.setInputFiles(join(__dirname, FIXTURE));

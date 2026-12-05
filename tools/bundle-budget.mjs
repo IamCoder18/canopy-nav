@@ -33,8 +33,16 @@ const assets = join(root, 'dist', 'assets');
  * should be justified in the commit message — that is the whole mechanism.
  */
 const BUDGET = {
-  /** JS parsed before the first interaction. React + the whole OSM pipeline. */
-  entryJs: 130,
+  /**
+   * JS parsed before the first interaction. React + the whole OSM pipeline.
+   *
+   * 131 -> 135 with the sound engine's policy layer (§20): `nav/prompts` — the
+   * one place that knows what a prompt says, shared by the guidance effect and
+   * the pre-synthesis pass — plus the emotion vocabulary it carries. The
+   * synthesizer itself is *not* here: the host, the DSP, the phonemizer and the
+   * ONNX Runtime arrive on a dynamic import at navigation start.
+   */
+  entryJs: 135,
   /** Render-blocking CSS on first paint. MapLibre's own CSS is deferred. */
   entryCss: 16,
   /** Everything a cold visit downloads before the map appears. */
@@ -56,8 +64,31 @@ const BUDGET = {
    * growth is not this app's to absorb silently.
    */
   engineJs: 60,
-  /** The largest single chunk — kept as the catch-all for anything unnamed. */
-  largestChunk: 300,
+  /**
+   * The speech engine's JS (§20): `phonemizer-*.js` is espeak-ng with its
+   * dictionary embedded — the 1.3 MB price of pronouncing "300 m" correctly
+   * with no network — `engine-*.js` is the synthesizer orchestration, and
+   * `ort.webgpu*.js` is the ONNX Runtime's glue. Arrived with the engine; its
+   * wasm is not JS and is not counted here (it lives under `public/tts/`, one
+   * copy, loaded by the synthesis worker), and neither is the 88 MB model.
+   *
+   * 750 kB gzip is a floor, not a target: the measured build is ~730 kB
+   * (668 phonemizer + 22 runtime + 4 orchestration), and the margin is the room
+   * the orchestration has to grow before the number says so. The phonemizer
+   * chunk is deliberately its own: it is loaded *by the worker*, never by the
+   * page — merely parsing its embedded dictionary costs seconds on the main
+   * thread (§20).
+   */
+  ttsJs: 750,
+  /**
+   * The largest single chunk — kept as the catch-all for anything unnamed.
+   *
+   * 300 -> 750 with the speech engine above: the floor moved from MapLibre
+   * (284 kB) to the synthesizer chunk (671 kB), the same open move the other
+   * tenants made. A catch-all that ignored the new largest tenant would pass
+   * every future build with a number that no longer bounds anything.
+   */
+  largestChunk: 750,
   /**
    * Every JS byte the build emits, deferred included.
    *
@@ -70,7 +101,20 @@ const BUDGET = {
   // Packserver stage 3: PMTiles reader + verified bundle ingest + service
   // settings/client add a measured ~15 kB gzip. Entry/map budgets stay fixed;
   // the runtime host is worker-only so none of this expands boot work.
-  totalJs: 510,
+  //
+  // Packserver stage 4 (the import hub and multi-server settings): the entry
+  // grows a measured 0.9 kB gzip — the hub itself and the server list model in
+  // `settings.ts` — and the deferred pack-flow chunks (PackSetup, the wizard,
+  // the import view) add ~12 kB gzip of screens that were previously a single
+  // settings panel. Both moves are stated rather than absorbed: 130 -> 131 for
+  // the entry, 510 -> 520 for the total.
+  //
+  // The sound engine (§20): 520 -> 1250. Two deferred chunks arrive with it —
+  // the speech engine and the ONNX Runtime glue, ~712 kB gzip together — and
+  // the entry grows 4 kB (the prompt vocabulary). None of it is boot work: it
+  // is fetched at navigation start, behind a dynamic import, and the number
+  // above is what the *build* emits, not what a cold visit pays.
+  totalJs: 1250,
 };
 
 let failed = false;
@@ -190,6 +234,16 @@ if (engineVendor.length === 0) {
   // Not a failure: an app that drops the offline engine legitimately drops
   // these with it. Worth one line so the drop is a decision and not a hash.
   console.log('  WARN  no offline-engine chunks — the engine assets are gone from the build');
+}
+const ttsVendor = js.filter((f) => /^(engine-|phonemizer-|ort\.webgpu)/.test(f.name));
+for (const f of ttsVendor) {
+  check(f.gz, BUDGET.ttsJs, `speech ${f.name.slice(0, 14)}…`);
+}
+if (ttsVendor.length === 0) {
+  // Not a failure: the same shape as the engine chunks above — an app that
+  // drops voice guidance drops these with it, and this line makes that a
+  // visible decision rather than a renamed hash.
+  console.log('  WARN  no speech chunks — the synthesizer is gone from the build');
 }
 check(Math.max(...js.map((f) => f.gz)), BUDGET.largestChunk, 'largest chunk');
 check(js.reduce((n, f) => n + f.gz, 0), BUDGET.totalJs, 'total js');

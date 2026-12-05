@@ -183,6 +183,14 @@ sw.addEventListener('fetch', (event) => {
   // be served stale, because a cached route would be presented as current.
   if (url.origin !== sw.location.origin) return;
 
+  // The speech model (`tts/`) is not the shell and must not enter its cache:
+  // it is ~110 MB that the APK already serves from its own package, and a copy
+  // in `CacheStorage` would double its footprint on the device for nothing. On
+  // the web build the host's HTTP cache is the right layer for it — a model
+  // pinned by hash in `tools/fetch-tts.mjs` is immutable content, so a cached
+  // hit and a network hit are the same bytes. Passed through untouched.
+  if (url.pathname.includes('/tts/')) return;
+
   /**
    * Look a request up by URL alone.
    *
