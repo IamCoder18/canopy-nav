@@ -86,6 +86,16 @@ export interface ValhallaManeuver {
   sign?: { exit_number_elements?: {text: string }[]; exit_to_elements?: {text: string }[] };
   toll?: boolean;
   roundabout_exit_streets?: string[];
+  lanes?: unknown[];
+  speed_limit?: number;
+  speedLimitKph?: number;
+}
+
+export interface ValhallaEdge {
+  begin_shape_index?: number;
+  end_shape_index?: number;
+  speed_limit?: number;
+  speedLimitKph?: number;
 }
 
 export interface ValhallaLeg {
@@ -93,6 +103,7 @@ export interface ValhallaLeg {
   maneuvers: ValhallaManeuver[];
   summary: { length: number; time: number; min_lat: number; min_lon: number; max_lat: number; max_lon: number };
   steps?: { shape: string; length: number; time: number }[];
+  edges?: ValhallaEdge[];
 }
 
 export interface Route {
@@ -100,7 +111,7 @@ export interface Route {
   geometry: LatLng[];
   /** Genuinely distinct alternate paths, when the provider returned any. */
   alternates?: Route[];
-  legs: { geometry: LatLng[]; maneuvers: ValhallaManeuver[]; summary: ValhallaLeg['summary'] }[];
+  legs: { geometry: LatLng[]; maneuvers: ValhallaManeuver[]; summary: ValhallaLeg['summary']; edges?: ValhallaEdge[] }[];
   maneuvers: ValhallaManeuver[];
   summary: { length: number; time: number; min_lat: number; min_lon: number; max_lat: number; max_lon: number };
   units: 'km' | 'miles';
@@ -131,6 +142,8 @@ export interface RouteAvoidances {
 export interface RouteRequest extends RouteAvoidances {
   from: LatLng;
   to: LatLng;
+  /** Optional intermediate stopovers inserted between `from` and `to`. */
+  waypoints?: LatLng[];
   costing?: Costing;
   units?: 'km' | 'miles';
   /** Avoid these polylines (e.g. user-selected avoid areas). */
@@ -262,9 +275,93 @@ function lengthToMetres(value: number, units: 'km' | 'miles'): number {
   return units === 'miles' ? value * 1609.344 : value * 1000;
 }
 
+function normalizeSpeedLimitKph(
+  raw: { speedLimitKph?: unknown; speed_limit?: unknown },
+  units: 'km' | 'miles',
+): number | undefined {
+  if (typeof raw.speedLimitKph === 'number' && Number.isFinite(raw.speedLimitKph) && raw.speedLimitKph > 0) {
+    return raw.speedLimitKph;
+  }
+  if (typeof raw.speed_limit === 'number' && Number.isFinite(raw.speed_limit) && raw.speed_limit > 0) {
+    return units === 'miles' ? Math.round(raw.speed_limit * 1.609344) : raw.speed_limit;
+  }
+  return undefined;
+}
+
+/**
+ * Look up the posted speed limit (in km/h) at a given shape index on a route.
+ *
+ * Checks per-leg edge attributes first (when present), then falls back to the
+ * covering maneuver's speed limit. Returns `undefined` gracefully when no speed
+ * limit data is available or the index is out of range.
+ */
+export function speedLimitAt(route: Route, index: number): number | undefined {
+  if (!Number.isFinite(index) || index < 0) return undefined;
+
+  if (route.legs.length > 0) {
+    let offset = 0;
+    for (let li = 0; li < route.legs.length; li++) {
+      const leg = route.legs[li];
+      const localIndex = index - offset;
+      const legLen = leg.geometry.length;
+
+      if (localIndex >= 0 && (legLen === 0 || localIndex < legLen)) {
+        if (Array.isArray(leg.edges)) {
+          for (const edge of leg.edges) {
+            const begin = edge.begin_shape_index;
+            const end = edge.end_shape_index;
+            if (
+              typeof begin === 'number' &&
+              typeof end === 'number' &&
+              localIndex >= begin &&
+              localIndex <= end
+            ) {
+              const limit = normalizeSpeedLimitKph(edge, route.units);
+              if (limit !== undefined) return limit;
+            }
+          }
+        }
+        for (const m of leg.maneuvers) {
+          if (localIndex >= m.begin_shape_index && localIndex <= m.end_shape_index) {
+            const limit = normalizeSpeedLimitKph(m, route.units);
+            if (limit !== undefined) return limit;
+          }
+        }
+      }
+
+      const nextLeg = route.legs[li + 1];
+      const lastPt = leg.geometry[legLen - 1];
+      const nextFirstPt = nextLeg?.geometry[0];
+      const sharesBreak =
+        lastPt !== undefined &&
+        nextFirstPt !== undefined &&
+        Math.abs(lastPt[0] - nextFirstPt[0]) < 1e-9 &&
+        Math.abs(lastPt[1] - nextFirstPt[1]) < 1e-9;
+      offset += sharesBreak ? Math.max(0, legLen - 1) : legLen;
+    }
+  } else {
+    for (const m of route.maneuvers) {
+      if (index >= m.begin_shape_index && index <= m.end_shape_index) {
+        const limit = normalizeSpeedLimitKph(m, route.units);
+        if (limit !== undefined) return limit;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 function parseTrip(json: unknown, units: 'km' | 'miles', engine: Route['engine'] = 'valhalla'): Route {
   const trip = (json as { trip?: { legs?: ValhallaLeg[]; summary?: ValhallaLeg['summary']; units?: string; language?: string } }).trip;
   if (!trip || !trip.legs?.length) throw new RoutingError('Route not found between the selected points');
+
+  // Valhalla echoes its own vocabulary — `trip.units: "kilometers"` — where
+  // this app's type is `'km' | 'miles'`. Normalised here rather than passed
+  // through: a field typed `'km' | 'miles'` that has actually held
+  // `"kilometers"` since the first hosted route is a type that has never
+  // described the code.
+  const resolvedUnits: 'km' | 'miles' =
+    trip.units === 'miles' ? 'miles' : trip.units === 'kilometers' || trip.units === 'km' ? 'km' : units;
 
   // A leg's `shape` already includes its final coordinate, and the last
   // maneuver's end_shape_index is that coordinate's index (geometry.length - 1).
@@ -284,26 +381,34 @@ function parseTrip(json: unknown, units: 'km' | 'miles', engine: Route['engine']
         e instanceof PolylineError ? e.message : String(e),
       );
     }
+    const rawManeuvers = Array.isArray(leg.maneuvers) ? leg.maneuvers : [];
+    const maneuvers = rawManeuvers.map((m) => {
+      const limit = normalizeSpeedLimitKph(m, resolvedUnits);
+      return limit !== undefined && m.speedLimitKph === undefined
+        ? { ...m, speedLimitKph: limit }
+        : m;
+    });
     // A single-point geometry is degenerate but not corrupt, and the app already
-  // handles it honestly: `guidance` returns null for a line under two points
-  // rather than inventing turns, and `snapToPolyline` reports a distance of 0
-  // instead of Infinity. Refusing here would turn a case that degrades into one
-  // that fails, so it is deliberately left alone — the decode failure above is
-  // the case that silently produces a *wrong* answer.
-  return {
-    geometry,
+    // handles it honestly: `guidance` returns null for a line under two points
+    // rather than inventing turns, and `snapToPolyline` reports a distance of 0
+    // instead of Infinity. Refusing here would turn a case that degrades into one
+    // that fails, so it is deliberately left alone — the decode failure above is
+    // the case that silently produces a *wrong* answer.
+    return {
+      geometry,
       // Absent rather than malformed on a healthy response, but a server that
       // omits it must not turn into `undefined` reaching the guidance model,
       // which walks `maneuvers` as an array.
-      maneuvers: Array.isArray(leg.maneuvers) ? leg.maneuvers : [],
+      maneuvers,
       summary: leg.summary,
+      ...(Array.isArray(leg.edges) ? { edges: leg.edges } : {}),
     };
   });
 
   // Normalise to metres once, here, so no consumer has to know which engine or
   // unit produced a length — and refuse a summary that is missing rather than
   // inventing one. See `requireSummary`.
-  const summary = requireSummary(trip.summary ?? legs[0].summary, units);
+  const summary = requireSummary(trip.summary ?? legs[0].summary, resolvedUnits);
 
   // Valhalla may return alternates as extra top-level trips or nested alongside
   // the primary; accept either so traffic comparison has something to work with.
@@ -321,28 +426,43 @@ function parseTrip(json: unknown, units: 'km' | 'miles', engine: Route['engine']
   // the repeat -- but only when the points genuinely coincide, otherwise a real
   // gap between legs would be closed by silently discarding a coordinate.
   const geometry: LatLng[] = [];
+  const legStarts: number[] = [];
   for (const leg of legs) {
+    let legStart = geometry.length;
     for (const [i, p] of leg.geometry.entries()) {
       const prev = geometry[geometry.length - 1];
       if (i === 0 && prev && Math.abs(prev[0] - p[0]) < 1e-9 && Math.abs(prev[1] - p[1]) < 1e-9) {
+        legStart = geometry.length - 1;
         continue;
       }
       geometry.push(p);
+    }
+    legStarts.push(legStart);
+  }
+
+  const maneuvers: ValhallaManeuver[] = [];
+  for (let li = 0; li < legs.length; li++) {
+    const offset = legStarts[li];
+    for (const m of legs[li].maneuvers) {
+      maneuvers.push(
+        offset === 0
+          ? m
+          : {
+              ...m,
+              begin_shape_index: m.begin_shape_index + offset,
+              end_shape_index: m.end_shape_index + offset,
+            },
+      );
     }
   }
 
   return {
     geometry,
     legs,
-    maneuvers: legs[0].maneuvers,
+    maneuvers,
     summary,
     ...(alternates.length ? { alternates } : {}),
-    // Valhalla echoes its own vocabulary — `trip.units: "kilometers"` — where
-    // this app's type is `'km' | 'miles'`. Normalised here rather than passed
-    // through: a field typed `'km' | 'miles'` that has actually held
-    // `"kilometers"` since the first hosted route is a type that has never
-    // described the code.
-    units: trip.units === 'miles' ? 'miles' : trip.units === 'kilometers' || trip.units === 'km' ? 'km' : units,
+    units: resolvedUnits,
     engine,
   };
 }
@@ -380,6 +500,7 @@ export function buildValhallaRequestBody(
   const body: Record<string, unknown> = {
     locations: [
       { lat: req.from[1], lon: req.from[0], type: 'break' },
+      ...(req.waypoints ?? []).map((w) => ({ lat: w[1], lon: w[0], type: 'break' })),
       { lat: req.to[1], lon: req.to[0], type: 'break' },
     ],
     costing,
@@ -388,15 +509,17 @@ export function buildValhallaRequestBody(
     directions_options: { units, language: req.language ?? 'en-US' },
   };
 
-  if (typeof req.alternates === 'number' && req.alternates > 0) {
-    body.alternates = req.alternates;
+  const hasWaypoints = (req.waypoints?.length ?? 0) > 0;
+  if (!hasWaypoints && typeof req.alternates === 'number' && Number.isFinite(req.alternates)) {
+    const alts = Math.floor(req.alternates);
+    if (alts > 0) body.alternates = alts;
   }
 
   if (costing === 'auto') {
     // Turnarounds, u-turns and unpaved roads are what make car routes feel wrong.
     body.shape_format = 'polyline6';
     (body as Record<string, unknown>).filters = {
-      attributes: ['edge.surface', 'edge.access'],
+      attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
       exclude_polygons: [],
     };
     const autoOpts: Record<string, unknown> = {

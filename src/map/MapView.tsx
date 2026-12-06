@@ -31,6 +31,8 @@ export interface MapViewProps {
   dataset: OsmDataset | null;
   useTiles: boolean;
   route: LatLng[] | null;
+  /** Alternative route geometries rendered below the active route. */
+  alternateRoutes?: LatLng[][] | null;
   /** Portion of the route already driven (drawn greyed out). */
   travelled: LatLng[] | null;
   /**
@@ -40,6 +42,8 @@ export interface MapViewProps {
   traffic?: TrafficOverlay[];
   origin: LatLng | null;
   destination: LatLng | null;
+  /** Tapped or dropped map pin coordinate. */
+  selectedPin?: LatLng | null;
   location: LocationInput;
   /** Optional horizontal GPS accuracy in metres, for a true-scale accuracy ring. */
   locationAccuracy?: number | null;
@@ -49,8 +53,10 @@ export interface MapViewProps {
   reportPoints?: LatLng[];
   onMapClick?: (p: LatLng) => void;
   onMapLongPress?: (p: LatLng) => void;
+  /** Called when the user clicks an alternative route on the map. */
+  onSelectAlternate?: (index: number) => void;
   /** Programmatic camera target; changes re-fit the map. */
-  focus?: { center: LatLng; zoom: number; bearing?: number; pitch?: number } | null;
+  focus?: { center: LatLng; zoom: number; bearing?: number; pitch?: number; nonce?: number } | null;
   /**
    * Where the camera should be while it is following the car.
    *
@@ -200,8 +206,10 @@ export function MapView(props: MapViewProps) {
    */
   const clickRef = useRef(props.onMapClick);
   const longPressRef = useRef(props.onMapLongPress);
+  const selectAltRef = useRef(props.onSelectAlternate);
   clickRef.current = props.onMapClick;
   longPressRef.current = props.onMapLongPress;
+  selectAltRef.current = props.onSelectAlternate;
   /** Live bearing reporter, same ref treatment as the tap handlers. */
   const bearingRef = useRef(props.onBearing);
   bearingRef.current = props.onBearing;
@@ -288,8 +296,33 @@ export function MapView(props: MapViewProps) {
       },
     });
 
-    const onClick = (e: { lngLat: { lng: number; lat: number } }) =>
+    const onClick = (e: { point?: { x: number; y: number }; lngLat: { lng: number; lat: number } }) => {
+      if (e.point && selectAltRef.current) {
+        const altLayers = ['canopy-route-alts-line', 'canopy-route-alts-casing'].filter((id) =>
+          Boolean(m.getLayer(id)),
+        );
+        if (altLayers.length > 0) {
+          const queryLayers = ['canopy-route', 'canopy-route-casing', ...altLayers].filter((id) =>
+            Boolean(m.getLayer(id)),
+          );
+          const pad = 10;
+          const bbox: [maplibregl.PointLike, maplibregl.PointLike] = [
+            [e.point.x - pad, e.point.y - pad],
+            [e.point.x + pad, e.point.y + pad],
+          ];
+          const hits = m.queryRenderedFeatures(bbox, { layers: queryLayers });
+          const top = hits[0];
+          if (top && altLayers.includes(top.layer.id)) {
+            const idx = top.properties?.index;
+            if (typeof idx === 'number' && Number.isFinite(idx)) {
+              selectAltRef.current(idx);
+              return;
+            }
+          }
+        }
+      }
       clickRef.current?.([e.lngLat.lng, e.lngLat.lat]);
+    };
     m.on('click', onClick);
     const detachLongPress = attachLongPress(m, (p) => longPressRef.current?.(p));
 
@@ -505,7 +538,7 @@ export function MapView(props: MapViewProps) {
     // on every one of App's 1 Hz re-renders, so depending on it would
     // re-serialise the province every second whether or not anything visible
     // had changed. These are the values `applyOverlays` actually reads.
-  }, [props.route, props.travelled, props.traffic, props.origin, props.destination, props.location, props.locationAccuracy, props.maneuverPoints, props.reportPoints, props.dataset]);
+  }, [props.route, props.alternateRoutes, props.travelled, props.traffic, props.origin, props.destination, props.selectedPin, props.location, props.locationAccuracy, props.maneuverPoints, props.reportPoints, props.dataset]);
 
   /* ---------------------------- camera ------------------------------- */
   useEffect(() => {
@@ -522,7 +555,7 @@ export function MapView(props: MapViewProps) {
         : {};
     m.easeTo({ center: props.focus.center, zoom: props.focus.zoom, ...angle, duration: cameraDuration(400) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.focus?.center?.[0], props.focus?.center?.[1], props.focus?.zoom, props.focus?.bearing, props.focus?.pitch]);
+  }, [props.focus?.center?.[0], props.focus?.center?.[1], props.focus?.zoom, props.focus?.bearing, props.focus?.pitch, props.focus?.nonce]);
 
   /**
    * The follow camera: where the drive camera points, and the glide that

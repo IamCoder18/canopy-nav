@@ -179,7 +179,7 @@ for (const vp of VIEWPORTS) {
   // since the button was renamed, so the whole suite died on a 30 s timeout at
   // its own first step (found while running the gates for §18; the rename's
   // commit updated one gate and missed this one).
-  await page.click('text=Import .osm or routing pack');
+  await page.click('button.home-chip:has-text("Import")');
   await page.waitForTimeout(500);
   // The import hub routes raw extracts behind their deprecated entry; this
   // harness imports `test/fixture.osm` directly on purpose, so go through it.
@@ -434,7 +434,7 @@ for (const vp of VIEWPORTS) {
   }
 
   // regions
-  const regionTile = await page.$('.quick-tile:has-text("Regions")');
+  const regionTile = await page.$('button.home-chip:has-text("Regions")');
   if (regionTile) {
     await regionTile.click().catch(() => {});
     await visit('regions', 'regions');

@@ -5,7 +5,7 @@ with **fully offline OpenStreetMap routing**.
 
 **Stack:** Capacitor + React 19 + TypeScript + Vite + MapLibre GL
 **Repo:** https://github.com/IamCoder18/canopy-nav
-**Latest release:** v1.4.2 (APK attached). The work in it — including the offline
+**Latest release:** v1.5.0 (APK attached). The work in it — including the offline
 Valhalla engine (§17) and the packserver program (§19) — is recorded below, pass by pass:
 
 - **§3.17–3.18** — §3.17 closes the ETA gap this document once called the most dangerous
@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1688 unit tests across 91 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1730 unit tests across 94 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,7 +199,7 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1688 passing**, 91 files |
+| Unit tests | `npm test` | **1730 passing**, 94 files |
 | End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **91 files, 1688 tests**. The previous
+retyped by hand. The table is the complete set: **94 files, 1730 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -289,8 +289,8 @@ it reports 47; count its own `it(` calls and there are 13. `13 + 34 = 47`.
 
 This was established by subtraction rather than assumed, and the table carries the number
 the audit compares against — the **run's** count, not the file's own. The consequence is
-that **the 1688 total double-counts contrast's 34 tests**: 1654 distinct test cases are
-declared across 91 files. Both figures are recorded rather than reconciled by lowering the
+that **the 1730 total double-counts contrast's 34 tests**: 1696 distinct test cases are
+declared across 94 files. Both figures are recorded rather than reconciled by lowering the
 total, because `tools/status-audit.mjs` checks the sum a run reports and a "corrected"
 total would fail it for the right reason on the wrong number.
 
@@ -412,6 +412,9 @@ reading it.
 | `offlinestyle.spec.ts` | 5 | the offline style is accepted by MapLibre's own validator and names nothing to fetch — one validation error is a style `_load` never applies, which is a map that draws nothing (§14.24) |
 | `maneuver.spec.ts` | 6 | Valhalla maneuver helpers: exit shields, highway signposts (`exit_to_elements`), and verbal pre-transition instructions |
 | `map-longpress.spec.ts` | 6 | map long-press gesture: mouse + single-finger touch, drag/multi-touch cancellation, listener cleanup |
+| `bundle-progress.spec.ts` | 2 | monotonic `0..100%` stage progress across `unpackBundle` and `importBundle` |
+| `geouri.spec.ts` | 12 | `geo:` intent URI parser: coordinates, zoom, labels, queries, fragments, and bounds validation |
+| `reverse-offline.spec.ts` | 6 | offline spatial nearest-feature reverse geocoder over loaded gazetteers |
 
 Browser gates, measured the same way:
 
@@ -1811,13 +1814,13 @@ checked. Treat this table as a snapshot with a date, not a fact.
 
 ```
 src/
-  App.tsx 5931  screens, navigation state, focus + announcements,
+  App.tsx 5478  screens, navigation state, focus + announcements,
                                 keyboard shortcuts, request gates, Home/Work places
   textscale.ts            252  detects the platform's font scale, whichever way it is applied (§12.7, §14.8)
   shellcheck.ts            77  is this document the app? (the service worker's guard)
   sw.ts                   272  offline shell service worker
   errors.ts                54  describeError: a message for any thrown value
-  settings.ts             578  typed, validated, quota-safe persistence,
+  settings.ts             600  typed, validated, quota-safe persistence,
                                 + the pack-server list model with legacy migration (§19)
   theme.ts 423  AAOS design tokens (colour, type, layout, shape)
   icons.tsx               430  29 maneuver kinds + system icons, hand-drawn SVG
@@ -1825,7 +1828,7 @@ src/
                                 + snapAlong (metres along a line) and vertexAt,
                                 + headingAlong and lookAheadMetres (camera geometry),
                                 + lookAheadAlongRoute over a cached cumulative table
-  styles.css 3701  layout, insets, responsive rules
+  styles.css 3921  layout, insets, responsive rules
 
   osm/
     engine.worker.ts     1268  parse (whole + streaming) -> graph -> index -> gazetteer, + A*
@@ -1886,7 +1889,7 @@ src/
     audio/ort-web.d.ts   12  types for the runtime's WebGPU entry point
 
   nav/
-    valhalla.ts 599  Valhalla /route client, response validation,
+    valhalla.ts 722  Valhalla /route client, response validation,
                               + the trip parser and request body shared with the
                                 offline engine (one route shape, one set of sentences)
     valhalla-local/         the offline Valhalla engine: WASM over routing packs (§17)
@@ -1901,7 +1904,7 @@ src/
       protocol.ts           20  mount/route/dispose messages
     reroute.ts            415  reroute policy: when to act, backoff, banner,
                                         and why a refusal keeps saying why (§14.10)
-    providers.ts 572  provider chain, attempt trace, connectivity,
+    providers.ts 580  provider chain, attempt trace, connectivity,
                               + the two offline sources as separate providers (§17.7)
     requests.ts           107  RequestGate: one live route request at a time
     chrome.ts             121  the bottom sheet's measured height, as --nav-h
@@ -1913,7 +1916,7 @@ src/
     location.ts           257  device/browser/simulated location
     offroute.ts           120  deviation detection primitives, reroute origin
     progress.ts           126  ETA policy: monotone, never zero, keep last good
-    maneuver.ts           113  Valhalla maneuver codes -> icons
+    maneuver.ts           163  Valhalla maneuver codes -> icons
     traffic.ts            163  fastest-of-N-alternates traffic verdict
     prompts.ts            171  what a prompt says — one source for the guidance
                                 effect and the pre-synthesis pass, so primed
@@ -1925,11 +1928,11 @@ src/
                                 injected (`setSpeechEngine`) (§16, §20)
 
   map/
-    MapView.tsx 780  MapLibre view, follow/fit/flat camera, tile/offline style switch
+    MapView.tsx 813  MapLibre view, follow/fit/flat camera, tile/offline style switch
     followGlide.ts 220  the follow camera's rAF glide loop: one writer, retarget-not-restart, zoom hold, centre/bearing/pitch/zoom eased to the target
     followZoom.ts 197  the follow camera's zoom policy: seconds of driving ahead solved from the fix's speed against the live projection, and the driver's own zoom as a decaying bias — no road class anywhere
-    overlays.ts 360  overlay sources: change-detecting setData, basemap LRU
-    style.ts 734  Google palette, tile remap, offline LOD style,
+    overlays.ts 406  overlay sources: change-detecting setData, basemap LRU
+    style.ts 775  Google palette, tile remap, offline LOD style,
                                 + STYLE_TIMEOUT_MS: the tile-style fetch gives up (§14.27)
     adoptStyle.ts        105  adopt a style and know when it is live — armed before
                                 setStyle, ready on the zero-event identical-style diff (§14.27)
@@ -1945,7 +1948,7 @@ src/
     service.ts           393  packserver client: URL/key validation, health check,
                               upload/download progress with rate+ETA, poll,
                               /v1/me key validation and /v1/builds listing (§19)
-    bundle.ts            138  verified bundle ingest: streaming tar, sha256, route stores (§19)
+    bundle.ts            241  verified bundle ingest: streaming tar, sha256, route stores (§19)
     bundlestore.ts        22  bundle-manifest records (its own IDB database)
     artifactstore.ts      56  random-access artifacts: OPFS / Android private files (§19)
     packservers.ts        58  the configured server list as screen state (§19)
@@ -1953,11 +1956,11 @@ src/
                               the manager list and the server picker (§19)
     CreatePackFlow.tsx   409  create-a-pack wizard: guided setup, upload -> build ->
                               download -> install with full progress (§19)
-    ImportPackView.tsx   254  import-a-pack: local pack files + server build browse
+    ImportPackView.tsx   263  import-a-pack: local pack files + server build browse
                               and retrieve-by-id installs (§19)
     PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1688 unit tests, 91 files
+test/            1730 unit tests, 94 files
 test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
@@ -2499,7 +2502,7 @@ three cold-start console warnings (§3.15).
 npm install
 npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1688 unit tests
+npm test             # 1730 unit tests
 npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle
@@ -5611,7 +5614,7 @@ fake map, abort-aware fake fetches — no DOM, no MapLibre, no network), and the
 readiness assertions were each shown red against the old behaviour before the fix
 was restored. `test/audit-regressions.spec.ts` pins the wiring: adoption goes
 through `adoptStyle`, handlers before `setStyle`, the fetch carries its abort.
-`npx vitest run` 1688 passing across 91 files, `npx tsc --noEmit` clean, lint 0
+`npx vitest run` 1730 passing across 94 files, `npx tsc --noEmit` clean, lint 0
 errors, `tools/status-audit.mjs` green.
 
 ## 15. The roadmap

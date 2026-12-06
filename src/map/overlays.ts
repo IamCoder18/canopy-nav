@@ -40,6 +40,8 @@ export type LocationInput = LatLng | { pos: LatLng; accuracy?: number | null } |
 export interface OverlayInputs {
   dataset: OsmDataset | null;
   route: LatLng[] | null;
+  /** Alternative route geometries rendered below the active route. */
+  alternateRoutes?: LatLng[][] | null;
   /** Portion of the route already driven (drawn greyed out). */
   travelled: LatLng[] | null;
   /**
@@ -49,6 +51,8 @@ export interface OverlayInputs {
   traffic?: TrafficOverlay[];
   origin: LatLng | null;
   destination: LatLng | null;
+  /** Tapped or dropped map pin coordinate. */
+  selectedPin?: LatLng | null;
   location: LocationInput;
   /** Optional horizontal GPS accuracy in metres, for a true-scale accuracy ring. */
   locationAccuracy?: number | null;
@@ -169,6 +173,8 @@ export function applyOverlays(m: MLMap, p: OverlayInputs) {
 
   const route = p.route ?? [];
   set('canopy-route', route, () => lineToGeoJSON(route));
+  const alternateRoutes = p.alternateRoutes ?? [];
+  set('canopy-route-alts', alternateRoutes, () => alternateRoutesToGeoJSON(alternateRoutes));
   const travelled = p.travelled ?? [];
   set('canopy-route-travelled', travelled, () => lineToGeoJSON(travelled));
   const traffic = p.traffic ?? [];
@@ -180,6 +186,8 @@ export function applyOverlays(m: MLMap, p: OverlayInputs) {
   set('canopy-origin', origin, () => pointsToGeoJSON(origin));
   const destination = p.destination ? [p.destination] : [];
   set('canopy-destination', destination, () => pointsToGeoJSON(destination));
+  const selectedPin = p.selectedPin ?? null;
+  set('canopy-pin', selectedPin, () => pinToGeoJSON(selectedPin));
   const resolvedLoc = resolveLocation(p.location, p.locationAccuracy);
   const locationKey = resolvedLoc ? [resolvedLoc.pos, resolvedLoc.accuracy] : [];
   set('canopy-location', locationKey, () => locationToGeoJSON(p.location, p.locationAccuracy));
@@ -236,6 +244,44 @@ export function locationToGeoJSON(
     });
   }
   return { type: 'FeatureCollection', features };
+}
+
+/**
+ * GeoJSON for alternative routes, carrying each route's array `index` so map
+ * clicks can identify which alternative was selected.
+ */
+export function alternateRoutesToGeoJSON(
+  routes: LatLng[][] | null | undefined,
+): GeoJSON.FeatureCollection {
+  if (!routes || routes.length === 0) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const features: GeoJSON.Feature[] = [];
+  for (let index = 0; index < routes.length; index++) {
+    const coords = routes[index];
+    if (!coords || coords.length < 2) continue;
+    features.push({
+      type: 'Feature',
+      properties: { index },
+      geometry: { type: 'LineString', coordinates: coords },
+    });
+  }
+  return { type: 'FeatureCollection', features };
+}
+
+/** GeoJSON for a tapped or dropped map pin. */
+export function pinToGeoJSON(pin: LatLng | null | undefined): GeoJSON.FeatureCollection {
+  if (!pin) return { type: 'FeatureCollection', features: [] };
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'Point', coordinates: pin },
+      },
+    ],
+  };
 }
 
 /**

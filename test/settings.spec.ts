@@ -24,6 +24,7 @@ import {
   readRecents, pushRecent, clearRecents,
   readAvoidances, writeAvoidances,
   readAudioMode, writeAudioMode, nextAudioMode,
+  readOobeDone, writeOobeDone,
   validateEndpoint, isEndpointUsable,
   type Store,
 } from '../src/settings';
@@ -332,5 +333,54 @@ describe('audio mode', () => {
     s.setItem(SETTINGS_KEYS.audioMode, 'loud');
     expect(readAudioMode(s)).toBe('on');
     expect(readAudioMode(null)).toBe('on');
+  });
+});
+
+describe('first-run OOBE persistence', () => {
+  it('defaults to false and round-trips true/false under canopy.oobe.done', () => {
+    const s = memStore();
+    expect(SETTINGS_KEYS.oobeDone).toBe('canopy.oobe.done');
+    expect(readOobeDone(s)).toBe(false);
+
+    writeOobeDone(true, s);
+    expect(s.data.get('canopy.oobe.done')).toBe('1');
+    expect(readOobeDone(s)).toBe(true);
+
+    writeOobeDone(false, s);
+    expect(s.data.has('canopy.oobe.done')).toBe(false);
+    expect(readOobeDone(s)).toBe(false);
+  });
+
+  it('returns false for null store or unexpected values', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.oobeDone, 'nope');
+    expect(readOobeDone(s)).toBe(false);
+    expect(readOobeDone(null)).toBe(false);
+    expect(() => writeOobeDone(true, null)).not.toThrow();
+  });
+
+  it('returns true automatically when navigator.webdriver is true', () => {
+    const s = memStore();
+    const hadNav = 'navigator' in globalThis;
+    const origNav = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { ...(origNav ?? {}), webdriver: true },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(readOobeDone(s)).toBe(true);
+      expect(readOobeDone(null)).toBe(true);
+    } finally {
+      if (hadNav) {
+        Object.defineProperty(globalThis, 'navigator', {
+          value: origNav,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
+    }
   });
 });

@@ -21,7 +21,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PackService, type BuildSummary, type DownloadProgress } from './service';
 import { PackServerForm, PackServerList, PackServerPicker } from './PackSetup';
 import { usePackServers } from './packservers';
-import { importBundle } from './bundle';
+import { importBundle, type BundleProgress } from './bundle';
 import { formatBytes } from './download';
 import { describeError } from '../errors';
 import { ink, type as T, DP } from '../theme';
@@ -38,7 +38,7 @@ export default function ImportPackView(props: {
   const [builds, setBuilds] = useState<BuildSummary[] | null>(null);
   const [listing, setListing] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
-  const [installing, setInstalling] = useState<{ id: string; phase: 'download' | 'install'; dl: DownloadProgress | null } | null>(null);
+  const [installing, setInstalling] = useState<{ id: string; phase: 'download' | 'install'; dl: DownloadProgress | null; bundle: BundleProgress | null } | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const [retrieveId, setRetrieveId] = useState('');
   const controller = useRef<AbortController | null>(null);
@@ -70,19 +70,24 @@ export default function ImportPackView(props: {
     const ctrl = new AbortController(); controller.current = ctrl;
     props.onBusyChange?.(() => ctrl.abort());
     setInstallError(null);
-    setInstalling({ id, phase: 'download', dl: null });
+    setInstalling({ id, phase: 'download', dl: null, bundle: null });
     try {
       const service = new PackService({ url: server.url, apiKey: server.apiKey });
       const blob = await service.download(id, {
         signal: ctrl.signal,
         onProgress: (dl) => setInstalling((cur) => (cur ? { ...cur, dl } : cur)),
       });
-      setInstalling((cur) => (cur ? { ...cur, phase: 'install' } : cur));
-      props.onInstalled(await importBundle(blob));
+      if (ctrl.signal.aborted) return;
+      setInstalling((cur) => (cur ? { ...cur, phase: 'install', bundle: { stage: 'Opening bundle…', pct: 0 } } : cur));
+      const region = await importBundle(blob, (bundle) => {
+        setInstalling((cur) => (cur ? { ...cur, bundle } : cur));
+      });
+      if (ctrl.signal.aborted) return;
+      props.onInstalled(region);
     } catch (e) {
-      setInstalling(null);
       setInstallError(ctrl.signal.aborted ? 'Cancelled.' : describeError(e));
     } finally {
+      setInstalling(null);
       controller.current = null;
       props.onBusyChange?.(null);
     }
@@ -208,7 +213,7 @@ function ageLabel(sec: number): string {
  * the progressbar and `aria-hidden` text.
  */
 function InstallCard(props: {
-  installing: { id: string; phase: 'download' | 'install'; dl: DownloadProgress | null };
+  installing: { id: string; phase: 'download' | 'install'; dl: DownloadProgress | null; bundle: BundleProgress | null };
   serverName: string;
   onCancel: () => void;
 }) {
@@ -217,11 +222,15 @@ function InstallCard(props: {
     const id = requestAnimationFrame(() => setReady(true));
     return () => cancelAnimationFrame(id);
   }, []);
-  const { phase, dl } = props.installing;
-  const pct = phase === 'install' ? null : dl?.fraction ?? null;
-  const stage = phase === 'install' ? 'Installing the pack on this device' : `Downloading from ${props.serverName}`;
+  const { phase, dl, bundle } = props.installing;
+  const pct = phase === 'install'
+    ? (bundle ? bundle.pct / 100 : null)
+    : dl?.fraction ?? null;
+  const stage = phase === 'install'
+    ? (bundle?.stage ?? 'Installing the pack on this device')
+    : `Downloading from ${props.serverName}`;
   const detail = phase === 'install'
-    ? 'Verifying and mounting'
+    ? (bundle ? `${Math.round(bundle.pct)}%` : 'Verifying and mounting')
     : dl && dl.total !== null
       ? `about ${Math.round((dl.fraction ?? 0) * 100)}% · ${formatBytes(dl.received)} of ~${formatBytes(dl.total)}`
       : dl ? `${formatBytes(dl.received)} downloaded` : 'Starting';
@@ -247,7 +256,7 @@ function InstallCard(props: {
         />
       </div>
       <div className="region-actions">
-        <button className="pill-btn ghost" onClick={props.onCancel}>Cancel</button>
+        <button className="pill-btn ghost" disabled={phase === 'install'} onClick={props.onCancel}>Cancel</button>
       </div>
     </div>
   );

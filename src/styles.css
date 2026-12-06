@@ -2901,7 +2901,7 @@ button.chip.ok { background: rgba(255, 180, 84, 0.18); color: var(--accent, #FFB
 
 /* Home screen with a file dragged over it. The highlight is inset rather than a
    border so the layout does not shift under the pointer mid-drag. */
-.home-root { position: relative; height: 100%; }
+.home-root { position: relative; height: 100%; pointer-events: none; }
 .home-root.dropping { box-shadow: inset 0 0 0 4px var(--accent, #FFB454); }
 /*
  * Must sit above every layer it is meant to dim: the app bar (z 30) and the
@@ -3699,3 +3699,223 @@ ul.result-list > li { margin: 0; }
     right: auto;
   }
 }
+
+/* --------------------- map-first home floating chrome --------------------- */
+
+.home-top {
+  position: absolute;
+  top: calc(var(--inset-top) + 12px);
+  left: calc(var(--inset-left) + 12px);
+  right: calc(var(--inset-right) + 12px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 25;
+  pointer-events: none;
+}
+
+.home-top-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.home-top-row > * { pointer-events: auto; }
+
+.home-search-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 50px;
+  padding: 0 16px;
+  gap: 10px;
+}
+
+.home-corner-btn {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 auto;
+}
+
+.home-chips {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0;
+  pointer-events: none;
+}
+.home-chips::-webkit-scrollbar { display: none; }
+
+.home-chip {
+  pointer-events: auto;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: var(--r-pill, 9999px);
+  background: var(--surface-card, #262019);
+  color: var(--ink-primary, #F7F0E1);
+  box-shadow: var(--shadow-1, 0 1px 2px rgba(0,0,0,0.32), 0 1px 3px rgba(0,0,0,0.24));
+  font: 500 14px/1 var(--roboto);
+  white-space: nowrap;
+  transition: background 120ms ease;
+}
+.home-chip:hover { background: var(--surface-hover, #413629); }
+.home-chip:active { background: var(--surface-active, #524334); }
+.home-chip.unset { background: var(--surface-deep, #171208); color: var(--ink-secondary, #DED2BE); }
+.home-chip.unset:hover { background: var(--surface-raised, #322A21); }
+
+.home-map-ctrls {
+  position: absolute;
+  right: calc(var(--inset-right) + 12px);
+  top: calc(var(--inset-top) + 124px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 24;
+  pointer-events: none;
+}
+.home-map-ctrls > * { pointer-events: auto; }
+
+.home-tray {
+  position: absolute;
+  left: calc(var(--inset-left) + 12px);
+  right: calc(var(--inset-right) + 12px);
+  bottom: calc(var(--inset-bottom) + var(--attrib-h, 22px) + 12px);
+  max-width: 540px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 25;
+  pointer-events: none;
+}
+.home-tray > * { pointer-events: auto; }
+
+/* --------------------- lane guidance & speed HUD --------------------- */
+
+.lane-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: var(--r-md, 12px);
+  background: var(--surface-deep, #171208);
+  box-shadow: var(--shadow-1, 0 1px 2px rgba(0,0,0,0.32), 0 1px 3px rgba(0,0,0,0.24));
+  align-self: flex-start;
+  pointer-events: auto;
+}
+
+.lane-cell {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-sm, 8px);
+  font: 700 18px/1 var(--roboto);
+  color: var(--ink-tertiary, #BCAA8F);
+  opacity: 0.55;
+}
+.lane-cell.active {
+  background: var(--surface-raised, #322A21);
+  color: var(--accent, #FFB454);
+  opacity: 1;
+}
+
+.speed-hud {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 4px;
+}
+
+.speed-limit {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 5px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #F7F0E1;
+  color: #171208;
+  border: 3px solid #D93025;
+  font: 700 14px/1 var(--roboto);
+  font-variant-numeric: tabular-nums;
+}
+
+.speed-now {
+  font: 700 18px/1 var(--roboto);
+  color: var(--ink-primary, #F7F0E1);
+  font-variant-numeric: tabular-nums;
+}
+.speed-now small {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-tertiary, #BCAA8F);
+}
+.speed-now.over { color: #F87171; }
+
+/* --------------------- preview modes, stops, alternates --------------------- */
+
+.preview-endpoints {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.preview-from-to {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.preview-modes,
+.preview-alts,
+.preview-stops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mode-pill {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--r-pill, 9999px);
+  background: var(--surface-raised, #322A21);
+  color: var(--ink-secondary, #DED2BE);
+  font: 500 14px/1 var(--roboto);
+  transition: background 120ms ease;
+}
+.mode-pill:hover { background: var(--surface-hover, #413629); }
+.mode-pill.on {
+  background: var(--accent, #FFB454);
+  color: var(--ink-on-accent, #2A1D07);
+}
+
+.stop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 12px;
+  border-radius: var(--r-pill, 9999px);
+  background: var(--surface-raised, #322A21);
+  color: var(--ink-primary, #F7F0E1);
+  font: 400 13px/1 var(--roboto);
+}
+
+.stop-chip-rm {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--ink-secondary, #DED2BE);
+  font-size: 16px;
+}
+.stop-chip-rm:hover { background: var(--surface-hover, #413629); }

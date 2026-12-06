@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { buildValhallaRequestBody, routeOnValhalla, valhallaStatus, RoutingError, VALHALLA_ENDPOINT } from '../src/nav/valhalla';
+import { buildValhallaRequestBody, parseValhallaTrip, routeOnValhalla, speedLimitAt, valhallaStatus, RoutingError, VALHALLA_ENDPOINT } from '../src/nav/valhalla';
 import { decodePolyline, formatDuration, type LatLng } from '../src/geo';
 
 /** Precision-6 polyline encoder (Google's algorithm). */
@@ -181,7 +181,7 @@ describe('routeOnValhalla — request', () => {
     const body = lastBody();
     expect(body.shape_format).toBe('polyline6');
     expect(body.filters).toEqual({
-      attributes: ['edge.surface', 'edge.access'],
+      attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
       exclude_polygons: [],
     });
     expect(body.costing_options).toEqual({
@@ -192,7 +192,7 @@ describe('routeOnValhalla — request', () => {
   it('wires route avoidances into costing_options.auto and preserves defaults when omitted or false', () => {
     const base = buildValhallaRequestBody({ from: FROM, to: TO }, 'km');
     expect(base.filters).toEqual({
-      attributes: ['edge.surface', 'edge.access'],
+      attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
       exclude_polygons: [],
     });
     expect(base.costing_options).toEqual({
@@ -264,6 +264,53 @@ describe('routeOnValhalla — request', () => {
     respond(TRIP_JSON);
     await routeOnValhalla({ from: FROM, to: TO, avoid: [] });
     expect(lastBody().exclude_polygons).toBeUndefined();
+  });
+
+  it('inserts waypoints between origin and destination with type break', () => {
+    const wp1: LatLng = [-83.0462, 42.3311];
+    const wp2: LatLng = [-83.0455, 42.3302];
+    const body = buildValhallaRequestBody(
+      { from: FROM, to: TO, waypoints: [wp1, wp2] },
+      'km',
+    );
+    expect(body.locations).toEqual([
+      { lat: FROM[1], lon: FROM[0], type: 'break' },
+      { lat: wp1[1], lon: wp1[0], type: 'break' },
+      { lat: wp2[1], lon: wp2[0], type: 'break' },
+      { lat: TO[1], lon: TO[0], type: 'break' },
+    ]);
+  });
+
+  it('omits costing_options.auto for pedestrian and bicycle modes', () => {
+    const bike = buildValhallaRequestBody(
+      { from: FROM, to: TO, costing: 'bicycle', avoidTolls: true, avoidHighways: true },
+      'km',
+    );
+    expect(bike.costing).toBe('bicycle');
+    expect(bike.costing_options).toBeUndefined();
+
+    const walk = buildValhallaRequestBody(
+      { from: FROM, to: TO, costing: 'pedestrian', avoidFerries: true },
+      'km',
+    );
+    expect(walk.costing).toBe('pedestrian');
+    expect(walk.costing_options).toBeUndefined();
+  });
+
+  it('includes alternates only when positive, finite, and without waypoints', () => {
+    expect(buildValhallaRequestBody({ from: FROM, to: TO, alternates: 2 }, 'km').alternates).toBe(2);
+    expect(buildValhallaRequestBody({ from: FROM, to: TO, alternates: 2.9 }, 'km').alternates).toBe(2);
+    expect(buildValhallaRequestBody({ from: FROM, to: TO, alternates: 0.5 }, 'km').alternates).toBeUndefined();
+    expect(buildValhallaRequestBody({ from: FROM, to: TO, alternates: 0 }, 'km').alternates).toBeUndefined();
+    expect(buildValhallaRequestBody({ from: FROM, to: TO, alternates: Number.NaN }, 'km').alternates).toBeUndefined();
+    expect(buildValhallaRequestBody({ from: FROM, to: TO, alternates: Number.POSITIVE_INFINITY }, 'km').alternates).toBeUndefined();
+    expect(buildValhallaRequestBody({ from: FROM, to: TO }, 'km').alternates).toBeUndefined();
+    expect(
+      buildValhallaRequestBody({ from: FROM, to: TO, waypoints: [[-83.046, 42.331]], alternates: 2 }, 'km').alternates,
+    ).toBeUndefined();
+    expect(
+      buildValhallaRequestBody({ from: FROM, to: TO, waypoints: [], alternates: 2 }, 'km').alternates,
+    ).toBe(2);
   });
 });
 
@@ -348,16 +395,20 @@ describe('routeOnValhalla — response parsing', () => {
     expect(route.geometry).toHaveLength(decodePolyline(LEG_SHAPE, 6).length);
   });
 
-  it('normalises summary.length to metres for both unit systems', async () => {
+  it('normalises summary.length to metres for both unit systems using resolved units', async () => {
     // A km response and a miles response must both land in metres, or the
     // distance shown to the driver depends on which provider answered.
     respond(TRIP_JSON);
     const km = await routeOnValhalla({ from: FROM, to: TO, units: 'km' });
-    respond(TRIP_JSON);
+    respond({ ...TRIP_JSON, trip: { ...TRIP_JSON.trip, units: 'miles' } });
     const mi = await routeOnValhalla({ from: FROM, to: TO, units: 'miles' });
+    // Even if km was requested, a server replying in miles must be converted as miles.
+    respond({ ...TRIP_JSON, trip: { ...TRIP_JSON.trip, units: 'miles' } });
+    const serverMiles = await routeOnValhalla({ from: FROM, to: TO, units: 'km' });
     // the fixture's summary says 0.42; 0.42 km = 420 m, 0.42 mi = 675.9 m
     expect(km.summary.length).toBeCloseTo(420, 6);
     expect(mi.summary.length).toBeCloseTo(0.42 * 1609.344, 6);
+    expect(serverMiles.summary.length).toBeCloseTo(0.42 * 1609.344, 6);
   });
 
   it('concatenates every leg into route.geometry', async () => {
@@ -371,9 +422,88 @@ describe('routeOnValhalla — response parsing', () => {
     respond({ trip: { ...TRIP_JSON.trip, legs: [TRIP_JSON.trip.legs[0], leg2] } });
     const route = await routeOnValhalla({ from: FROM, to: TO });
     expect(route.legs).toHaveLength(2);
-    expect(route.maneuvers).toEqual(route.legs[0].maneuvers);
+    expect(route.maneuvers).toHaveLength(4);
+    expect(route.maneuvers.slice(0, 3)).toEqual(route.legs[0].maneuvers);
+    expect(route.maneuvers[3]).toEqual({
+      ...leg2.maneuvers[0],
+      begin_shape_index: 7,
+      end_shape_index: 8,
+    });
     // every coordinate of every leg reaches the drawn route
     expect(route.geometry.some((p) => p[0] === -83.03 || p[0] === -83.04)).toBe(true);
+  });
+
+  it('flattens maneuvers across multi-leg waypoint routes with deduplicated break offsets', async () => {
+    // Leg 0 has 7 points (indices 0..6), ending at [-83.045, 42.3295].
+    // Leg 1 starts at [-83.045, 42.3295] (shared break -> offset 6) and has 3 points (indices 6..8).
+    // Leg 2 starts at [-83.035, 42.325] (shared break -> offset 8) and has 2 points (indices 8..9).
+    const leg1Pts: LatLng[] = [
+      [-83.045, 42.3295],
+      [-83.04, 42.327],
+      [-83.035, 42.325],
+    ];
+    const leg2Pts: LatLng[] = [
+      [-83.035, 42.325],
+      [-83.03, 42.322],
+    ];
+    const leg1 = {
+      maneuvers: [
+        { type: 1, instruction: 'Continue on Woodward Ave.', begin_shape_index: 0, end_shape_index: 1, length: 0.5, time: 30 },
+        { type: 2, instruction: 'Turn right onto Jefferson Ave.', begin_shape_index: 1, end_shape_index: 2, length: 0.4, time: 25 },
+      ],
+      summary: LEG_SUMMARY,
+      shape: encode6(leg1Pts),
+    };
+    const leg2 = {
+      maneuvers: [
+        { type: 1, instruction: 'Head east toward destination.', begin_shape_index: 0, end_shape_index: 1, length: 0.3, time: 20 },
+        { type: 4, instruction: 'You have arrived at your final destination.', begin_shape_index: 1, end_shape_index: 1, length: 0, time: 0 },
+      ],
+      summary: LEG_SUMMARY,
+      shape: encode6(leg2Pts),
+    };
+
+    respond({ trip: { ...TRIP_JSON.trip, legs: [TRIP_JSON.trip.legs[0], leg1, leg2] } });
+    const route = await routeOnValhalla({
+      from: FROM,
+      to: [-83.03, 42.322],
+      waypoints: [[-83.045, 42.3295], [-83.035, 42.325]],
+    });
+
+    // Total stitched points: 7 + (3 - 1) + (2 - 1) = 10 points (indices 0..9)
+    expect(route.geometry).toHaveLength(10);
+    // Total maneuvers: 3 + 2 + 2 = 7
+    expect(route.maneuvers).toHaveLength(7);
+
+    // Leg 0 maneuvers keep indices 0..6
+    expect(route.maneuvers[0].begin_shape_index).toBe(0);
+    expect(route.maneuvers[0].end_shape_index).toBe(4);
+    expect(route.maneuvers[2].begin_shape_index).toBe(6);
+    expect(route.maneuvers[2].end_shape_index).toBe(6);
+
+    // Leg 1 maneuvers are offset by 6 (shared break point)
+    expect(route.maneuvers[3].instruction).toBe('Continue on Woodward Ave.');
+    expect(route.maneuvers[3].begin_shape_index).toBe(6);
+    expect(route.maneuvers[3].end_shape_index).toBe(7);
+    expect(route.geometry[route.maneuvers[3].begin_shape_index]).toEqual(leg1Pts[0]);
+    expect(route.geometry[route.maneuvers[3].end_shape_index]).toEqual(leg1Pts[1]);
+
+    expect(route.maneuvers[4].instruction).toBe('Turn right onto Jefferson Ave.');
+    expect(route.maneuvers[4].begin_shape_index).toBe(7);
+    expect(route.maneuvers[4].end_shape_index).toBe(8);
+    expect(route.geometry[route.maneuvers[4].end_shape_index]).toEqual(leg1Pts[2]);
+
+    // Leg 2 maneuvers are offset by 8 (shared break point)
+    expect(route.maneuvers[5].instruction).toBe('Head east toward destination.');
+    expect(route.maneuvers[5].begin_shape_index).toBe(8);
+    expect(route.maneuvers[5].end_shape_index).toBe(9);
+    expect(route.geometry[route.maneuvers[5].begin_shape_index]).toEqual(leg2Pts[0]);
+    expect(route.geometry[route.maneuvers[5].end_shape_index]).toEqual(leg2Pts[1]);
+
+    expect(route.maneuvers[6].instruction).toBe('You have arrived at your final destination.');
+    expect(route.maneuvers[6].begin_shape_index).toBe(9);
+    expect(route.maneuvers[6].end_shape_index).toBe(9);
+    expect(route.geometry[route.maneuvers[6].end_shape_index]).toEqual(leg2Pts[1]);
   });
 
   it('joins consecutive legs without inventing or losing coordinates', async () => {
@@ -412,6 +542,51 @@ describe('routeOnValhalla — response parsing', () => {
     );
     expect(route.geometry.at(-2)).toEqual([-83.04, 42.32]);
     expect(route.geometry.at(-1)).toEqual([-83.03, 42.31]);
+  });
+});
+
+describe('speedLimitAt & maneuver speedLimitKph', () => {
+  it('attaches speedLimitKph from maneuver speed_limit and resolves via speedLimitAt', () => {
+    const json = structuredClone(TRIP_JSON) as any;
+    json.trip.legs[0].maneuvers[0].speed_limit = 50;
+    json.trip.legs[0].maneuvers[1].speed_limit = 80;
+    const route = parseValhallaTrip(json, 'km');
+
+    expect(route.maneuvers[0].speedLimitKph).toBe(50);
+    expect(route.maneuvers[1].speedLimitKph).toBe(80);
+    expect(route.maneuvers[2].speedLimitKph).toBeUndefined();
+
+    expect(speedLimitAt(route, 0)).toBe(50);
+    expect(speedLimitAt(route, 3)).toBe(50);
+    expect(speedLimitAt(route, 5)).toBe(80);
+    expect(speedLimitAt(route, 6)).toBe(80);
+    expect(speedLimitAt(route, -1)).toBeUndefined();
+    expect(speedLimitAt(route, 99)).toBeUndefined();
+  });
+
+  it('prefers leg edge speed_limit when present and converts miles to km/h', () => {
+    const json = structuredClone(TRIP_JSON) as any;
+    json.trip.units = 'miles';
+    json.trip.legs[0].edges = [
+      { begin_shape_index: 0, end_shape_index: 2, speed_limit: 30 },
+      { begin_shape_index: 3, end_shape_index: 6, speed_limit: 50 },
+    ];
+    const route = parseValhallaTrip(json, 'miles');
+
+    expect(speedLimitAt(route, 1)).toBe(Math.round(30 * 1.609344));
+    expect(speedLimitAt(route, 4)).toBe(Math.round(50 * 1.609344));
+  });
+
+  it('returns undefined gracefully when speed limit data is absent or zero', () => {
+    const route = parseValhallaTrip(TRIP_JSON, 'km');
+    expect(speedLimitAt(route, 0)).toBeUndefined();
+    expect(speedLimitAt(route, 4)).toBeUndefined();
+
+    const zeroJson = structuredClone(TRIP_JSON) as any;
+    zeroJson.trip.legs[0].maneuvers[0].speed_limit = 0;
+    const zeroRoute = parseValhallaTrip(zeroJson, 'km');
+    expect(zeroRoute.maneuvers[0].speedLimitKph).toBeUndefined();
+    expect(speedLimitAt(zeroRoute, 0)).toBeUndefined();
   });
 });
 

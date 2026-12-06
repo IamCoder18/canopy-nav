@@ -9,18 +9,19 @@ import {
   mergeHits, highlightRanges,
   type RankedHit, type HitSource,
 } from './search/results';
-import { searchPlaces, type Place } from './nav/geocode';
+import { searchPlaces, reverseGeocode, type Place } from './nav/geocode';
+import { reverseGeocodeOffline } from './search/reverse';
+import { parseGeoUri } from './nav/geoUri';
 import {
   resolveRoute, isOnline, watchConnectivity, PROVIDERS, localToRoute,
   NoRouteError, type ProviderId, type EngineAttempt,
 } from './nav/providers';
 import {
-  DEFAULT_SELECTION, planRoute, engineStatuses, probeEngine, describeProvenance,
-  describeAttempt, hasManeuvers, ANY_ONLINE, ANY_ONLINE_LABEL,
-  type EngineSelection, type EngineId, type EngineProbe,
+  DEFAULT_SELECTION, planRoute, describeProvenance,
+  type EngineSelection, type EngineId,
 } from './nav/engines';
-import type { Route, ValhallaManeuver } from './nav/valhalla';
-import { maneuverIcon, isMajorManeuver, shieldOf, exitToOf, spokenInstructionOf, type LegStep } from './nav/maneuver';
+import { speedLimitAt, type Route, type ValhallaManeuver, type Costing } from './nav/valhalla';
+import { maneuverIcon, isMajorManeuver, shieldOf, exitToOf, spokenInstructionOf, parseLanes, type LegStep } from './nav/maneuver';
 import {
   describeTraffic, routeWithTraffic, type TrafficLevel,
 } from './nav/traffic';
@@ -32,25 +33,21 @@ import {
 import { RequestGate, isSuperseded } from './nav/requests';
 import { getLocalValhalla } from './nav/valhalla-local';
 import { stepsEmptyReason } from './nav/steps';
-import { inferSteps, summariseTrace, type GuidanceTraceEntry } from './nav/guidance';
-import {
-  startSimulator, stopSimulator, simulatorInstalled, currentSimulator,
-  onSimulatorChange, simulatorState, progressFraction,
-} from './nav/simulate';
-import type { SimulatorState } from './nav/simulator';
+import { inferSteps } from './nav/guidance';
 import { observeChromeHeights } from './nav/chrome';
 import {
   formatDistance, formatDuration, formatClock, lineLength, headingAlong,
   snapAlong, snapToPolyline, vertexAt, haversineM, type LatLng,
 } from './geo';
 import { placeOnRoute, startPosition, type RoutePosition } from './nav/progress';
-import { ink, accentNight, semantic, applyThemeTokens, type as T, DP, ICON, SEP } from './theme';
-import { useLocation, type LocationMode, type Fix } from './nav/location';
+import { ink, applyThemeTokens, type as T, DP, ICON, SEP } from './theme';
+import { useLocation, type LocationMode } from './nav/location';
 import {
   readSelection, writeSelection, readUnits, writeUnits,
-  readApiKey, writeApiKey, readEndpoint, writeEndpoint, validateEndpoint,
+  readApiKey, writeApiKey, readEndpoint, writeEndpoint,
   readPlaces, writePlace, readRecents, pushRecent, clearRecents,
   readAvoidances, writeAvoidances, readAudioMode, writeAudioMode, nextAudioMode,
+  readOobeDone, writeOobeDone,
   type PlaceSlot, type SavedPlace, type RecentSearch, type StoredAvoidances, type AudioMode,
 } from './settings';
 import { describeError } from './errors';
@@ -64,7 +61,7 @@ import {
 } from './regions/store';
 import {
   ManeuverIcon, IconSearch, IconBack, IconClose, IconMute, IconSound, IconOverview,
-  IconLayers, IconTraffic, IconSettings, IconHome, IconGoto, IconChevronRight,
+  IconLayers, IconSettings, IconHome, IconGoto, IconChevronRight,
   IconFile, IconLocate, IconCar, IconRefresh,
   IconInfo, IconPin, IconCheck, IconCompass, IconPlus, IconMinus, IconMessage,
   IconWarning, IconClock, SearchTypeIcon,
@@ -88,9 +85,27 @@ const ENGINE_IDS: readonly string[] = [...PROVIDERS.map((p) => p.id as string), 
  */
 const MapView = lazy(() => import('./map/MapView'));
 const RegionsScreen = lazy(() => import('./regions/RegionsScreen'));
-const PackServiceSettings = lazy(() => import('./regions/PackServiceSettings'));
 const CreatePackFlow = lazy(() => import('./regions/CreatePackFlow'));
 const ImportPackView = lazy(() => import('./regions/ImportPackView'));
+const OobeFlow = lazy(() => import('./ui/OobeFlow'));
+const PlaceSheet = lazy(() => import('./ui/PlaceSheet'));
+const EnginesScreen = lazy(() => import('./ui/EnginesScreen'));
+const SettingsScreen = lazy(() => import('./ui/SettingsScreen'));
+
+interface CanopyWindow extends Window {
+  CanopyNative?: { setKeepScreenOn?: (on: boolean) => void };
+  __canopyBack?: () => boolean;
+  __canopyPendingUrl?: string;
+}
+
+const SCROLL_SEL = '.screen-body,.panel-body,.home-search,.settings-body,.search-body,.search-results,.steps-body,.regions-body,.import-body,.banner-stack,.nav-panel,[data-scroll]';
+
+function resetScroll() {
+  if (typeof window !== 'undefined') window.scrollTo(0, 0);
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll<HTMLElement>(SCROLL_SEL).forEach((el) => { el.scrollTop = 0; });
+  }
+}
 
 type Screen = 'home' | 'search' | 'preview' | 'navigating' | 'steps' | 'settings' | 'import' | 'regions' | 'engines';
 
@@ -338,8 +353,30 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   const [destination, setDestination] = useState<{ pos: LatLng; label: string } | null>(null);
   const [origin, setOrigin] = useState<LatLng | null>(null);
   const [route, setRoute] = useState<Route | null>(null);
+  const [travelMode, setTravelMode] = useState<Costing>('auto');
+  const [waypoints, setWaypoints] = useState<{ pos: LatLng; label: string }[]>([]);
+  const [customOrigin, setCustomOrigin] = useState<{ pos: LatLng; label: string } | null>(null);
+  const [selectedAlt, setSelectedAlt] = useState(0);
+  const [addingStop, setAddingStop] = useState(false);
+  const addingStopRef = useRef(false);
+  useEffect(() => { addingStopRef.current = addingStop; }, [addingStop]);
+  const [oobeOpen, setOobeOpen] = useState(() => !readOobeDone());
+  const oobeOpenRef = useRef(oobeOpen);
+  useEffect(() => { oobeOpenRef.current = oobeOpen; }, [oobeOpen]);
+  const [selectedPin, setSelectedPin] = useState<LatLng | null>(null);
+  const selectedPinRef = useRef<LatLng | null>(null);
+  useEffect(() => { selectedPinRef.current = selectedPin; }, [selectedPin]);
+  const [pinPlace, setPinPlace] = useState<{ label: string; detail?: string; category?: string } | null>(null);
+  const [pinLoading, setPinLoading] = useState(false);
+  const pinReqSeq = useRef(0);
+  const allRoutes = useMemo(() => (route ? [route, ...(route.alternates ?? [])] : []), [route]);
+  const activeRoute = allRoutes[selectedAlt] ?? route;
+  const alternateGeometries = useMemo<LatLng[][] | null>(() => {
+    if (allRoutes.length <= 1) return null;
+    return allRoutes.filter((_, i) => i !== selectedAlt).map((r) => r.geometry);
+  }, [allRoutes, selectedAlt]);
   const routeRef = useRef<Route | null>(null);
-  useEffect(() => { routeRef.current = route; }, [route]);
+  useEffect(() => { routeRef.current = activeRoute; }, [activeRoute]);
   const [routeError, setRouteError] = useState<string | null>(null);
   const [routing, setRouting] = useState(false);
   const routingRef = useRef(false);
@@ -354,7 +391,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * them — Exit navigation, restoring the flat presentation. Every other focus
    * keeps the angle the map is already at.
    */
-  const [focus, setFocus] = useState<{ center: LatLng; zoom: number; bearing?: number; pitch?: number } | null>(null);
+  const [focus, setFocus] = useState<{ center: LatLng; zoom: number; bearing?: number; pitch?: number; nonce?: number } | null>(null);
   const [fitNonce, setFitNonce] = useState(0);
   const [audioMode, setAudioMode] = useState<AudioMode>(() => readAudioMode());
   const [recents, setRecents] = useState<RecentSearch[]>(() => readRecents());
@@ -566,14 +603,23 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const returnFocus = useRef<{ screen: Screen; el: HTMLElement | null } | null>(null);
 
+  const clearPin = useCallback(() => {
+    pinReqSeq.current += 1;
+    setSelectedPin(null);
+    setPinLoading(false);
+  }, []);
+
   /** Navigates to a screen, remembering where focus came from. */
   const go = useCallback((next: Screen) => {
+    if (screenRef.current === 'home' && next !== 'home') {
+      clearPin();
+    }
     returnFocus.current = {
       screen: screenRef.current,
       el: (document.activeElement as HTMLElement | null) ?? null,
     };
     setScreen(next);
-  }, []);
+  }, [clearPin]);
 
   const previousScreen = useRef<Screen | null>(null);
   useEffect(() => {
@@ -605,6 +651,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     // was the static string "Canopy Nav" for the life of the process, so nine
     // screens were nine identical entries.
     document.title = `${SCREEN_NAMES[screen]} · Canopy Nav`;
+    resetScroll();
   }, [screen]);
 
   /* ------------------------ layers and traffic ------------------------ */
@@ -822,8 +869,8 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   const layerName = layer === 'traffic' ? 'Traffic' : 'Default';
 
   const trafficSpans = useMemo<TrafficOverlay[]>(
-    () => (layer === 'traffic' && trafficReady && route ? congestionSpans(route) : []),
-    [layer, trafficReady, route],
+    () => (layer === 'traffic' && trafficReady && activeRoute ? congestionSpans(activeRoute) : []),
+    [layer, trafficReady, activeRoute],
   );
 
 
@@ -908,6 +955,15 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           el?.blur();
           return;
         }
+        if (screenRef.current === 'home' && selectedPinRef.current) {
+          clearPin();
+          return;
+        }
+        if (screenRef.current === 'home' && oobeOpenRef.current) {
+          writeOobeDone(true);
+          setOobeOpen(false);
+          return;
+        }
         setTripMenuOpen(false);
         setLayersOpen(false);
         setReportOpen(false);
@@ -920,7 +976,13 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           // Escape deliberately does nothing here. There is an explicit Exit
           // control for it, and the exit path asks.
           if (s === 'navigating') return null;
-          if (s === 'search') setPlacePending(null);
+          if (s === 'search') {
+            setPlacePending(null);
+            if (addingStopRef.current) {
+              setAddingStop(false);
+              return routeRef.current ? 'preview' : 'home';
+            }
+          }
           if (s === 'preview' && routingRef.current) {
             routeGate.current?.cancel();
             setRouting(false);
@@ -950,6 +1012,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       // total failure of the app's one primary input, introduced by a comment
       // arguing for the behaviour.
       if (typing) return;
+      if (oobeOpenRef.current) return;
 
       // Cycle audio mode (on -> alerts -> muted -> on). Bare `m` is only safe
       // once nothing is focused on a text field; above that point the guard
@@ -987,9 +1050,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-    // `go` has `[]` deps of its own, so it is referentially stable and listing it
-    // documents the dependency without re-registering the listener.
-  }, [go]);
+    // `go` and `clearPin` have stable deps, so listing them documents the
+    // dependency without re-registering the listener.
+  }, [go, clearPin]);
 
   /* ------------------- restore cached regions on start ------------------- */
   // Parsing a province takes tens of seconds, so previously imported regions
@@ -1066,9 +1129,16 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
 
   const onFile = useCallback(async (file: File) => {
     if (/\.tar\.gz$/i.test(file.name)) {
-      setImportError(null); setProgress({ stage: 'Verifying bundle', pct: 0 });
-      try { const r = await (await import('./regions/bundle')).importBundle(file); setDataset(r.dataset); setFocus({ center: [(r.bbox[0]+r.bbox[2])/2,(r.bbox[1]+r.bbox[3])/2],zoom: 12 }); showToast(`${r.name} installed — Valhalla routing, real search and offline tiles.`); go('home'); }
-      catch (e) { setImportError(describeError(e)); }
+      setImportError(null);
+      setProgress({ stage: 'Opening bundle…', pct: 0 });
+      await new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+      try {
+        const r = await (await import('./regions/bundle')).importBundle(file, (p) => setProgress(p));
+        setDataset(r.dataset);
+        setFocus({ center: [(r.bbox[0] + r.bbox[2]) / 2, (r.bbox[1] + r.bbox[3]) / 2], zoom: 12 });
+        showToast(`${r.name} installed — Valhalla routing, real search and offline tiles.`);
+        go('home');
+      } catch (e) { setImportError(describeError(e)); }
       finally { setProgress(null); }
       return;
     }
@@ -1106,18 +1176,27 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
 
   /* ---------------------------- routing --------------------------- */
 
-  const doRoute = useCallback(async (dest: { pos: LatLng; label: string }) => {
+  const doRoute = useCallback(async (
+    dest: { pos: LatLng; label: string },
+    opts?: {
+      mode?: Costing;
+      stops?: { pos: LatLng; label: string }[];
+      fromOverride?: { pos: LatLng; label: string } | null;
+      autoStart?: boolean;
+    },
+  ) => {
     setDestination(dest);
     setRouteError(null);
     setRouting(true);
     setDegraded([]);
     setReports([]);
-    const from = origin ?? location;
-    const packBacked = regionLib.packsCover(from,dest.pos);
-    const requestedPlan = planRoute(selection,{ endpoint,apiKey,packBacked });
+    const costing = opts?.mode ?? travelMode;
+    const stops = opts?.stops ?? waypoints;
+    const fromObj = opts?.fromOverride !== undefined ? opts.fromOverride : customOrigin;
+    const from = fromObj?.pos ?? origin ?? location;
+    const packBacked = regionLib.packsCover(from, dest.pos);
+    const requestedPlan = planRoute(selection, { endpoint, apiKey, packBacked });
     const t0 = Date.now();
-    // Takes the gate before the first await, so a second search supersedes this
-    // one from the moment it starts rather than from the moment it finishes.
     const gate = routeGate.current!;
     const { token, signal } = gate.begin();
     try {
@@ -1125,8 +1204,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
         {
           from,
           to: dest.pos,
-          // `provider` is only the head of the plan; it is kept in the request so
-          // the shape stays valid for callers that predate plans.
+          waypoints: stops.length ? stops.map((w) => w.pos) : undefined,
+          costing,
+          alternates: stops.length === 0 ? 2 : 0,
           provider: requestedPlan[0] ?? 'local',
           plan: requestedPlan,
           strict: !selection.allowFallback,
@@ -1137,13 +1217,12 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           avoidFerries: avoidances.avoidFerries,
         },
         regionLib.bestFor(from)?.dataset ?? dataset,
-        { apiKey, endpoint, packBacked, packWarning: regionLib.packWarning(from,dest.pos) },
+        { apiKey, endpoint, packBacked, packWarning: regionLib.packWarning(from, dest.pos) },
         signal,
         getLocalValhalla(),
       );
-      // Throws `SupersededError` if a newer search has started, so none of the
-      // writes below can happen for an answer nobody asked for any more.
       gate.assertLive(token);
+      setSelectedAlt(0);
       setRoute(outcome.route);
       setDegraded(outcome.degraded.map((d) => `${d.provider}: ${d.reason}`));
       setProvenance({
@@ -1155,25 +1234,22 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       });
       beginRouteProgress(outcome.route.geometry);
       resetTraffic({ from, to: dest.pos });
-      go('preview');
-      setFitNonce((n) => n + 1);
+      if (opts?.autoStart) {
+        setFollow(true);
+        go('navigating');
+      } else {
+        go('preview');
+        setFitNonce((n) => n + 1);
+      }
     } catch (e) {
-      // An abandoned request reports nothing. Its error would otherwise land in
-      // the red card above Start, blaming an engine for a route the app is no
-      // longer trying to compute — and if a newer request is still running, its
-      // `finally` is what clears the spinner, not this one.
       if (isSuperseded(e) || gate.isStale(token)) return;
-      // Single-dataset routing can't span extracts. With several regions
-      // downloaded the library merges them and routes across the seam.
       const rawOnly = !packBacked;
       const multi = selection.allowFallback && rawOnly && regions.length > 1 ? regionLib.route(from, dest.pos) : null;
       if (multi) {
         const next = localToRoute(multi.result, valhallaUnits);
+        setSelectedAlt(0);
         setRoute(next);
         setDegraded([`Region library: ${multi.regions.map((id) => regionLib.get(id)?.name ?? id).join(' → ')}`]);
-        // This route came from the region library, not from any engine on the
-        // plan, so it needs a trace of its own. Without this the status pill
-        // would keep naming whichever engine last answered a *different* route.
         setProvenance({
           used: 'local',
           fellBack: true,
@@ -1200,42 +1276,26 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
         });
         beginRouteProgress(next.geometry);
         resetTraffic({ from, to: dest.pos });
-        go('preview');
-        setFitNonce((n) => n + 1);
+        if (opts?.autoStart) {
+          setFollow(true);
+          go('navigating');
+        } else {
+          go('preview');
+          setFitNonce((n) => n + 1);
+        }
       } else {
-        // A cross-region merge is synchronous, so the gate is re-checked rather
-        // than assumed: the download it depends on may have started while the
-        // provider chain was failing.
         gate.assertLive(token);
+        setSelectedAlt(0);
         setRoute(null);
-        // `route()` is nullable for three unrelated reasons — no region covers
-        // the pair, no path exists, or the merge did not fit in memory — and the
-        // caller cannot tell them apart from the null. Only the third is
-        // actionable, so it is the one the library records: telling a driver
-        // "no route" when the truth is "this device cannot compute this route"
-        // is how a reachable destination becomes an unreachable one.
-        //
-        // `(e as Error).message` was here, and it throws *inside the catch block*
-        // when the rejection value is a string, a bare object, or null — which
-        // `fetch` does produce. The throw escapes the catch, so the `finally`
-        // never runs, `routing` stays `true` forever, the preview spins
-        // indefinitely, and the only trace is one unhandled rejection that the
-        // error boundary logs. `describeError` is the coercion already used in
-        // `regions/store.ts` for exactly this reason.
         setRouteError(regionLib.lastRefusal ?? describeError(e));
         resetTraffic(null);
         go('preview');
-        // Clear the trace: leaving the previous route's provenance on screen
-        // would attribute a failure to whichever engine served the last success.
         setProvenance(null);
       }
     } finally {
-      // Only the live request clears the spinner. Without this, the first of two
-      // overlapping searches finished while the second was still running and the
-      // UI showed "ready" over an unanswered request.
       if (!gate.isStale(token)) setRouting(false);
     }
-  }, [dataset, origin, location, selection, valhallaUnits, apiKey, endpoint, avoidances, regions.length, resetTraffic, go]);
+  }, [dataset, origin, customOrigin, location, travelMode, waypoints, selection, valhallaUnits, apiKey, endpoint, avoidances, regions.length, resetTraffic, go]);
 
   /* ------------------------- guidance model ----------------------- */
 
@@ -1285,9 +1345,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * fetch-time fix.
    */
   const resyncRoutePos = () => {
-    if (!route) return;
-    routePos.current = placeOnRoute(route.geometry, location, routePos.current, offRouteThreshold(fix.speed));
-    setProgressAlong((prev) => Math.max(prev, routeProgress(route.geometry, vertexAt(route.geometry, routePos.current.along))));
+    if (!activeRoute) return;
+    routePos.current = placeOnRoute(activeRoute.geometry, location, routePos.current, offRouteThreshold(fix.speed));
+    setProgressAlong((prev) => Math.max(prev, routeProgress(activeRoute.geometry, vertexAt(activeRoute.geometry, routePos.current.along))));
   };
 
   /**
@@ -1306,10 +1366,10 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * there.
    */
   const guidance = useMemo(() => {
-    if (!route || route.engine === 'osm-local') return null;
-    const geometry = route.geometry;
+    if (!activeRoute || activeRoute.engine === 'osm-local') return null;
+    const geometry = activeRoute.geometry;
     if (geometry.length < 2) return null;
-    const legs = route.maneuvers;
+    const legs = activeRoute.maneuvers;
     const totalM = lineLength(geometry);
 
     // Which maneuver are we past?
@@ -1387,13 +1447,13 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     }));
 
     return { active, next, distToNext, remainingM, totalM, steps, travelled };
-  }, [route, progressAlong, units]);
+  }, [activeRoute, progressAlong, units]);
 
   /* --------------------- local-engine guidance -------------------- */
 
   const localGuidance = useMemo(() => {
-    if (!route || route.engine !== 'osm-local' || !dataset) return null;
-    const geometry = route.geometry;
+    if (!activeRoute || activeRoute.engine !== 'osm-local' || !dataset) return null;
+    const geometry = activeRoute.geometry;
     if (geometry.length < 2) return null;
     const idx = Math.floor(progressAlong * (geometry.length - 1));
     const snap = snapToPolyline(location, geometry);
@@ -1478,11 +1538,11 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       guidance: inferred,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, dataset, progressAlong, location]);
+  }, [activeRoute, dataset, progressAlong, location]);
 
   /* -------------------- position-driven progress -------------------- */
 
-  const navActive = screen === 'navigating' && route !== null;
+  const navActive = screen === 'navigating' && activeRoute !== null;
 
   /**
    * Where the follow camera points, re-read on every fix.
@@ -1512,21 +1572,17 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * smoothing needs the fix stream's clock, which is the policy's business.
    */
   const followCam = useMemo(() => {
-    if (!navActive || !follow || !route || route.geometry.length < 2) return null;
-    const cameraAlong = snapAlong(location, route.geometry).along;
+    if (!navActive || !follow || !activeRoute || activeRoute.geometry.length < 2) return null;
+    const cameraAlong = snapAlong(location, activeRoute.geometry).along;
     return {
       center: location,
-      bearing: headingAlong(route.geometry, cameraAlong),
-      // 55° is the navigation tilt: enough that the map reads as "the road
-      // ahead" rather than "a diagram", shallow enough that the horizon stays
-      // well inside the banner-free part of the viewport at 412px tall. Google's
-      // own navigation camera sits in this range.
+      bearing: headingAlong(activeRoute.geometry, cameraAlong),
       pitch: 55,
       speed: fix.speed,
-      route: route.geometry,
+      route: activeRoute.geometry,
       along: cameraAlong,
     };
-  }, [navActive, follow, route, location, fix.speed]);
+  }, [navActive, follow, activeRoute, location, fix.speed]);
 
   /**
    * Advance "already driven" from where the car actually is.
@@ -1560,18 +1616,13 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * failed attempt restores nothing because nothing was removed.
    */
   useEffect(() => {
-    if (!navActive || !route) {
+    if (!navActive || !activeRoute) {
       rerouteState.current = resetReroute();
       setRerouteNotice(null);
-      // Ending the trip abandons any reroute in flight. The state reset above was
-      // already doing half of this — clearing `busy`, the tracker and the baseline
-      // — and leaving the request running meant its answer landed on a screen with
-      // no trip: a route installed on the preview, and `finishReroute` writing
-      // `status: 'failed'` and its banner over the reset.
       rerouteGate.current?.cancel();
       return;
     }
-    const geometry = route.geometry;
+    const geometry = activeRoute.geometry;
     // A stale position is not evidence of a deviation. `watchPosition` keeps its
     // last value when signal drops, so without this a frozen fix re-confirms
     // after every settle window and the app requests a new route every 30 s for
@@ -1609,6 +1660,8 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           {
             from: origin,
             to: trip.pos,
+            waypoints: waypoints.length ? waypoints.map((w) => w.pos) : undefined,
+            costing: travelMode,
             provider: requestedPlan[0] ?? 'local',
             plan: requestedPlan,
             strict: !selection.allowFallback,
@@ -1630,6 +1683,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
         ok = true;
         // Only now is the old route replaced, and it is replaced wholesale so
         // guidance, steps and ETA all come from the engine that answered.
+        setSelectedAlt(0);
         setRoute(outcome.route);
         setProvenance({
           used: outcome.used,
@@ -1679,11 +1733,11 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navActive, route, location]);
+  }, [navActive, activeRoute, location]);
 
   useEffect(() => {
-    if (!navActive || !route) return;
-    const geometry = route.geometry;
+    if (!navActive || !activeRoute) return;
+    const geometry = activeRoute.geometry;
     if (geometry.length < 2) {
       positionDrives.current = false;
       return;
@@ -1706,7 +1760,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     routePos.current = placeOnRoute(geometry, location, routePos.current, offRouteThreshold(fix.speed));
     setProgressAlong((prev) => Math.max(prev, routeProgress(geometry, vertexAt(geometry, routePos.current.along))));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navActive, route, location]);
+  }, [navActive, activeRoute, location]);
 
   /**
    * Fallback tick, for when there is no usable position.
@@ -1716,19 +1770,132 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * being tracked from its own position.
    */
   useEffect(() => {
-    if (!navActive || !route) return;
+    if (!navActive || !activeRoute) return;
     const id = setInterval(() => {
       if (positionDrives.current) return;
       setProgressAlong((p) => {
-        // Advance in proportion to route duration, so a 5-minute and a
-        // 2-hour trip both animate at a believable pace.
-        const total = route.summary.time || 1;
+        const total = activeRoute.summary.time || 1;
         const next = p + 1 / total;
         return next >= 1 ? 0 : next;
       });
     }, 1000);
     return () => clearInterval(id);
-  }, [navActive, route]);
+  }, [navActive, activeRoute]);
+
+  /* -------- Android WakeLock, Hardware Back, geo: URI & Pin Drop -------- */
+
+  useEffect(() => {
+    (window as CanopyWindow).CanopyNative?.setKeepScreenOn?.(navActive);
+    return () => { (window as CanopyWindow).CanopyNative?.setKeepScreenOn?.(false); };
+  }, [navActive]);
+
+  const dropPin = useCallback((pos: LatLng, presetLabel?: string) => {
+    const seq = ++pinReqSeq.current;
+    setSelectedPin(pos);
+    const gaz = regionLib.bestFor(pos)?.dataset.gaz ?? dataset?.gaz ?? [];
+    const off = reverseGeocodeOffline(pos, gaz);
+    setPinPlace(
+      presetLabel
+        ? { label: presetLabel, detail: off?.detail, category: off?.category }
+        : off
+          ? { label: off.label, detail: off.detail, category: off.category }
+          : null,
+    );
+    if (!online) {
+      setPinLoading(false);
+      return;
+    }
+    setPinLoading(true);
+    void reverseGeocode(pos)
+      .then((res) => {
+        if (seq !== pinReqSeq.current || !res[0]) return;
+        const p = res[0];
+        setPinPlace({
+          label: presetLabel || p.name || p.displayName.split(',')[0],
+          detail: p.displayName,
+          category: p.type || p.category,
+        });
+      })
+      .catch(() => { /* keep offline / coords fallback */ })
+      .finally(() => {
+        if (seq === pinReqSeq.current) setPinLoading(false);
+      });
+  }, [dataset, online]);
+
+  const handleOpenUrl = useCallback((raw: string) => {
+    const parsed = parseGeoUri(raw);
+    if (!parsed) return;
+    if (parsed.pos) {
+      setFocus({ center: parsed.pos, zoom: 15, nonce: Date.now() });
+      go('home');
+      dropPin(parsed.pos, parsed.label ?? parsed.query);
+    } else if (parsed.query) {
+      setPendingInitialQuery(parsed.query);
+      setSearchFrom('home');
+      go('search');
+    }
+  }, [go, dropPin]);
+
+  useEffect(() => {
+    const w = window as CanopyWindow;
+    if (w.__canopyPendingUrl) {
+      const url = w.__canopyPendingUrl;
+      delete w.__canopyPendingUrl;
+      handleOpenUrl(url);
+    }
+    const onOpen = (e: Event) => {
+      delete w.__canopyPendingUrl;
+      const detail = (e as CustomEvent<string>).detail;
+      if (typeof detail === 'string') handleOpenUrl(detail);
+    };
+    window.addEventListener('canopy:openurl', onOpen);
+    return () => window.removeEventListener('canopy:openurl', onOpen);
+  }, [handleOpenUrl]);
+
+  useEffect(() => {
+    const w = window as CanopyWindow;
+    w.__canopyBack = () => {
+      if (screenRef.current === 'home' && selectedPinRef.current) { clearPin(); return true; }
+      if (screenRef.current === 'home' && oobeOpenRef.current) { writeOobeDone(true); setOobeOpen(false); return true; }
+      if (tripMenuOpenRef.current || layersOpenRef.current || reportOpenRef.current) {
+        setTripMenuOpen(false);
+        setLayersOpen(false);
+        setReportOpen(false);
+        return true;
+      }
+      const s = screenRef.current;
+      if (s === 'navigating') return true;
+      if (s === 'home') return false;
+      if (s === 'search') {
+        setPlacePending(null);
+        if (addingStopRef.current) {
+          setAddingStop(false);
+          go(routeRef.current ? 'preview' : 'home');
+          return true;
+        }
+      }
+      if (s === 'preview' && routingRef.current) {
+        routeGate.current?.cancel();
+        setRouting(false);
+      }
+      const target = (s === 'search' || s === 'preview') && searchFromRef.current === 'nav'
+        ? (routeRef.current ? 'navigating' : 'home')
+        : (BACK_FROM[s] ?? 'home');
+      go(target);
+      return true;
+    };
+    return () => { delete w.__canopyBack; };
+  }, [go, clearPin]);
+
+  const selectAlternateByMapIdx = useCallback((altIdx: number) => {
+    const indices = allRoutes.map((_, i) => i).filter((i) => i !== selectedAlt);
+    const nextIdx = indices[altIdx];
+    if (nextIdx !== undefined) {
+      setSelectedAlt(nextIdx);
+      const nextR = allRoutes[nextIdx];
+      if (nextR) beginRouteProgress(nextR.geometry);
+    }
+  }, [allRoutes, selectedAlt]);
 
   /* ----------------------------- render --------------------------- */
 
@@ -1767,16 +1934,16 @@ const banner = rerouteNotice ?? routeError ?? null;
    *     on every render instead of no markers.
    */
   const maneuverPoints = useMemo<LatLng[]>(() => {
-    if (route?.engine !== 'valhalla' || route.geometry.length === 0) return [];
+    if (!activeRoute || (activeRoute.engine !== 'valhalla' && activeRoute.engine !== 'valhalla-local') || activeRoute.geometry.length === 0) return [];
     const out: LatLng[] = [];
-    for (const m of route.maneuvers) {
+    for (const m of activeRoute.maneuvers) {
       const i = m.begin_shape_index;
       if (!Number.isFinite(i)) continue;
-      const pt = route.geometry[Math.min(Math.max(0, i), route.geometry.length - 1)];
+      const pt = activeRoute.geometry[Math.min(Math.max(0, i), activeRoute.geometry.length - 1)];
       if (pt && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) out.push(pt);
     }
     return out;
-  }, [route]);
+  }, [activeRoute]);
 
   return (
     /*
@@ -1834,11 +2001,16 @@ const banner = rerouteNotice ?? routeError ?? null;
       <MapView
         dataset={dataset}
         useTiles={online}
-        route={route?.geometry ?? null}
+        route={activeRoute?.geometry ?? null}
+        alternateRoutes={screen === 'preview' ? alternateGeometries : null}
+        onSelectAlternate={screen === 'preview' ? selectAlternateByMapIdx : undefined}
         travelled={guidance?.travelled ?? localGuidance?.travelled ?? null}
         traffic={trafficSpans}
-        origin={origin ?? location}
+        origin={customOrigin?.pos ?? origin ?? location}
         destination={destination?.pos ?? null}
+        selectedPin={screen === 'home' ? selectedPin : null}
+        onMapClick={screen === 'home' && !oobeOpen ? (p) => dropPin(p) : undefined}
+        onMapLongPress={screen === 'home' && !oobeOpen ? (p) => dropPin(p) : undefined}
         location={location}
         locationAccuracy={fix?.accuracy ?? null}
         maneuverPoints={maneuverPoints}
@@ -1865,10 +2037,10 @@ const banner = rerouteNotice ?? routeError ?? null;
         {toast ? <div className="toast">{toast}</div> : null}
       </div>
 
-      {screen === 'navigating' && route && (
+      {screen === 'navigating' && activeRoute && (
         <NavOverlay
           headingRef={headingRef}
-          route={route}
+          route={activeRoute}
           guidance={guidance}
           localGuidance={localGuidance}
           rerouteNotice={rerouteNotice}
@@ -1896,7 +2068,7 @@ const banner = rerouteNotice ?? routeError ?? null;
             setFollow(false);
             sendMapCmd('flat');
             go('home');
-            beginRouteProgress(route.geometry);
+            beginRouteProgress(activeRoute.geometry);
           }}
           onOverview={() => {
             // Overview and following are opposite answers to "whose camera is
@@ -1963,7 +2135,42 @@ const banner = rerouteNotice ?? routeError ?? null;
 
       {screen === 'preview' && (
         <PreviewCard
-          route={route}
+          route={activeRoute}
+          allRoutes={allRoutes}
+          selectedAlt={selectedAlt}
+          onSelectAlt={(i) => {
+            setSelectedAlt(i);
+            const nextR = allRoutes[i];
+            if (nextR) beginRouteProgress(nextR.geometry);
+          }}
+          travelMode={travelMode}
+          onChangeMode={(mode) => {
+            setTravelMode(mode);
+            if (destination) void doRoute(destination, { mode });
+          }}
+          originLabel={customOrigin?.label ?? 'Current location'}
+          waypoints={waypoints}
+          onSwapEnds={() => {
+            if (!destination) return;
+            const prevFrom = customOrigin ?? { pos: location, label: 'Current location' };
+            const nextFrom = destination;
+            const nextTo = prevFrom;
+            const nextStops = [...waypoints].reverse();
+            setCustomOrigin(nextFrom);
+            setWaypoints(nextStops);
+            void doRoute(nextTo, { fromOverride: nextFrom, stops: nextStops });
+          }}
+          onAddStop={() => {
+            setAddingStop(true);
+            setPendingInitialQuery('');
+            setSearchFrom('home');
+            go('search');
+          }}
+          onRemoveStop={(idx) => {
+            const next = waypoints.filter((_, i) => i !== idx);
+            setWaypoints(next);
+            if (destination) void doRoute(destination, { stops: next });
+          }}
           destination={destination}
           units={units}
           routing={routing}
@@ -1979,7 +2186,6 @@ const banner = rerouteNotice ?? routeError ?? null;
             showToast(msg);
           }}
           onGo={() => {
-            // A trip begins with the camera on the driver's side.
             resyncRoutePos();
             setFollow(true);
             go('navigating');
@@ -1989,7 +2195,7 @@ const banner = rerouteNotice ?? routeError ?? null;
               routeGate.current?.cancel();
               setRouting(false);
             }
-            go(searchFrom === 'nav' && route ? 'navigating' : 'home');
+            go(searchFrom === 'nav' && activeRoute ? 'navigating' : 'home');
           }}
           onProvider={() => go('settings')}
         />
@@ -2010,24 +2216,40 @@ const banner = rerouteNotice ?? routeError ?? null;
           degraded={degraded[0] ?? null}
           onDismissError={() => setImportError(null)}
           onDismissWarn={() => setImportWarn(null)}
-          route={route}
+          onDismissDegraded={() => setDegraded([])}
+          route={activeRoute}
           onImport={() => go('import')}
           onImportFile={onFile}
           onRegions={() => go('regions')}
           onSearch={() => { setSearchFrom('home'); go('search'); }}
           onContinue={() => {
-            if (!route) return;
+            if (!activeRoute) return;
             resyncRoutePos();
             setFollow(true);
             go('navigating');
           }}
           onSettings={() => go('settings')}
-          onRoute={(pos, label) => doRoute({ pos, label })}
+          onRoute={(pos, label) => {
+            setCustomOrigin(null);
+            setWaypoints([]);
+            setSelectedAlt(0);
+            void doRoute({ pos, label }, { fromOverride: null, stops: [] });
+          }}
           places={places}
           headingRef={headingRef}
+          bearing={mapBearing}
+          onNorth={() => sendMapCmd('north')}
+          onLocate={() => setFocus({ center: location, zoom: 15, nonce: Date.now() })}
+          layer={layer}
+          layers={layers}
+          layersOpen={layersOpen}
+          trafficChecking={traffic.status === 'probing'}
+          canCheckTraffic={activeRoute?.engine === 'valhalla' && traffic.status !== 'probing'}
+          onToggleLayers={() => setLayersOpen((o) => !o)}
+          onPickLayer={(id) => { setLayer(id); setLayersOpen(false); }}
+          onCloseLayers={() => setLayersOpen(false)}
+          onCheckTraffic={() => { void probeTraffic(); }}
           onPickPlace={(slot) => {
-            // Tapping an unset tile opens search with the slot named, so the
-            // driver knows what picking a result is *for*.
             setPlacePending(slot);
             setPendingInitialQuery('');
             setSearchFrom('home');
@@ -2043,10 +2265,104 @@ const banner = rerouteNotice ?? routeError ?? null;
             setImportWarn(msg);
             showToast(msg);
           }}
-          onClear={() => { setRoute(null); setDestination(null); setOrigin(null); setReports([]); resetTraffic(null); }}
+          onClear={() => {
+            setRoute(null);
+            setDestination(null);
+            setOrigin(null);
+            setCustomOrigin(null);
+            setWaypoints([]);
+            setSelectedAlt(0);
+            setReports([]);
+            resetTraffic(null);
+          }}
           destination={destination}
           units={units}
         />
+      )}
+
+      {screen === 'home' && selectedPin && !oobeOpen && (
+        <Suspense fallback={null}>
+          <PlaceSheet
+            pin={selectedPin}
+            loading={pinLoading}
+            place={pinPlace}
+            distanceM={haversineM(location[0], location[1], selectedPin[0], selectedPin[1])}
+            units={units}
+            hasActiveRoute={!!activeRoute}
+            onDirections={() => {
+              const pos = selectedPin;
+              const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
+              clearPin();
+              setCustomOrigin(null);
+              setWaypoints([]);
+              setSelectedAlt(0);
+              void doRoute({ pos, label }, { fromOverride: null, stops: [] });
+            }}
+            onStart={() => {
+              const pos = selectedPin;
+              const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
+              clearPin();
+              setCustomOrigin(null);
+              setWaypoints([]);
+              setSelectedAlt(0);
+              void doRoute({ pos, label }, { fromOverride: null, stops: [], autoStart: true });
+            }}
+            onAddStop={() => {
+              const pos = selectedPin;
+              const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
+              const nextStops = [...waypoints, { pos, label }];
+              setWaypoints(nextStops);
+              clearPin();
+              if (destination) void doRoute(destination, { stops: nextStops });
+            }}
+            onSaveHome={() => {
+              const pos = selectedPin;
+              const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
+              savePlace('home', { pos, label });
+              showToast(`Saved "${label}" as Home.`);
+              clearPin();
+            }}
+            onSaveWork={() => {
+              const pos = selectedPin;
+              const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
+              savePlace('work', { pos, label });
+              showToast(`Saved "${label}" as Work.`);
+              clearPin();
+            }}
+            onClose={clearPin}
+          />
+        </Suspense>
+      )}
+
+      {screen === 'home' && oobeOpen && (
+        <Suspense fallback={null}>
+          <OobeFlow
+            units={units}
+            onChangeUnits={setUnits}
+            places={places}
+            locationStatus={locationError ?? (locationMode === 'device' ? 'Device GPS active' : locationMode === 'browser' ? 'Browser location active' : 'Using map center')}
+            onRequestLocation={() => {
+              if (typeof navigator !== 'undefined' && navigator.geolocation) {
+                navigator.geolocation.getCurrentPosition(
+                  (pos) => setFocus({ center: [pos.coords.longitude, pos.coords.latitude], zoom: 15, nonce: Date.now() }),
+                  () => undefined,
+                );
+              }
+            }}
+            onOpenImport={() => { writeOobeDone(true); setOobeOpen(false); go('import'); }}
+            onOpenRegions={() => { writeOobeDone(true); setOobeOpen(false); go('regions'); }}
+            onTestVoice={() => {
+              void (async () => {
+                const { installSpeechHost } = await import('./audio/host');
+                const host = installSpeechHost();
+                await host.resume();
+                speak({ text: 'Voice guidance is ready.', key: `oobe:${Date.now()}`, priority: 'assertive', emotion: 'calm' });
+              })();
+            }}
+            onComplete={() => { writeOobeDone(true); setOobeOpen(false); }}
+            onSkip={() => { writeOobeDone(true); setOobeOpen(false); }}
+          />
+        </Suspense>
       )}
 
       {screen === 'search' && (
@@ -2067,26 +2383,48 @@ const banner = rerouteNotice ?? routeError ?? null;
           initialQuery={pendingInitialQuery}
           headingRef={headingRef}
           onInitialQueryConsumed={() => setPendingInitialQuery('')}
-          pickHint={placePending ? `Saved as ${placePending === 'home' ? 'Home' : 'Work'} once you pick a destination` : null}
+          pickHint={addingStop
+            ? 'Choose a stop to add to your route'
+            : placePending ? `Saved as ${placePending === 'home' ? 'Home' : 'Work'} once you pick a destination` : null}
           onPick={(pos, label) => {
-            // Choosing a destination while a slot is pending saves it, so the
-            // unset tile becomes set in the one flow a driver already knows.
+            if (addingStop) {
+              const nextStops = [...waypoints, { pos, label }];
+              setWaypoints(nextStops);
+              setAddingStop(false);
+              if (destination) {
+                go('preview');
+                void doRoute(destination, { stops: nextStops });
+              } else {
+                go('home');
+              }
+              return;
+            }
             if (placePending) {
               const slotName = placePending === 'home' ? 'Home' : 'Work';
               savePlace(placePending, { pos, label });
               const msg = `Saved "${label}" as ${slotName}.`;
               setImportWarn(msg);
               showToast(msg);
-              go(searchFrom === 'nav' && route ? 'navigating' : 'home');
+              go(searchFrom === 'nav' && activeRoute ? 'navigating' : 'home');
               return;
             }
             recordRecent(pos, label);
-            // Transition straight to preview so the routing progress bar is
-            // visible immediately instead of flashing home/navigating.
+            setCustomOrigin(null);
+            setWaypoints([]);
+            setSelectedAlt(0);
             go('preview');
-            doRoute({ pos, label });
+            void doRoute({ pos, label }, { fromOverride: null, stops: [] });
           }}
-          onBack={() => { setPlacePending(null); go(searchFrom === 'nav' && route ? 'navigating' : 'home'); }}
+          onBack={() => {
+            const wasAddingStop = addingStop;
+            setPlacePending(null);
+            setAddingStop(false);
+            if (wasAddingStop && activeRoute) {
+              go('preview');
+              return;
+            }
+            go(searchFrom === 'nav' && activeRoute ? 'navigating' : 'home');
+          }}
         />
       )}
 
@@ -2103,6 +2441,7 @@ const banner = rerouteNotice ?? routeError ?? null;
       )}
 
       {screen === 'settings' && (
+        <Suspense fallback={null}>
         <SettingsScreen
           selection={selection}
           setSelection={setSelection}
@@ -2122,15 +2461,17 @@ const banner = rerouteNotice ?? routeError ?? null;
           headingRef={headingRef}
           simAppFix={fix}
           guidanceTrace={localGuidance?.guidance.trace}
-          simRoute={route?.geometry ?? null}
+          simRoute={activeRoute?.geometry ?? null}
           onBack={() => go('home')}
           onImport={() => go('import')}
           onRegions={() => go('regions')}
           onEngines={() => go('engines')}
         />
+        </Suspense>
       )}
 
       {screen === 'engines' && (
+        <Suspense fallback={null}>
         <EnginesScreen
           selection={selection}
           setSelection={setSelection}
@@ -2146,6 +2487,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           headingRef={headingRef}
           onBack={() => go('settings')}
         />
+        </Suspense>
       )}
 
       {screen === 'import' && (
@@ -2156,6 +2498,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           headingRef={headingRef}
           onDismissError={() => setImportError(null)}
           onDismissWarn={() => setImportWarn(null)}
+          onDismissDegraded={() => setDegraded([])}
           onFile={onFile}
           onInstalled={(r) => {
             // A pack installed through the pack flow lands exactly where the
@@ -2221,7 +2564,6 @@ const banner = rerouteNotice ?? routeError ?? null;
 /* ---------------------------- HomeScreen ---------------------------- */
 
 interface HomeProps {
-  /** True while previously saved regions are rehydrated from storage. */
   restoring: boolean;
   dataset: OsmDataset | null;
   regionCount: number;
@@ -2230,37 +2572,30 @@ interface HomeProps {
   locationMode: LocationMode;
   locationError: string | null;
   progress: BuildProgress | null;
-  /**
-   * Saved Home and Work, or `undefined` where the driver has not set one.
-   *
-   * These tiles used to point at two fixed coordinates in the English Channel.
-   * A tile labelled "Home" that navigates somewhere nobody lives is worse than
-   * no tile: it reads as a broken feature rather than as an unset one, and on an
-   * offline extract it produced a plausible-looking "No route found" for a trip
-   * to nowhere.
-   */
   places: Partial<Record<PlaceSlot, SavedPlace>>;
-  /** This screen's heading, focused on arrival. */
   headingRef?: React.Ref<HTMLHeadingElement>;
+  bearing: number;
+  onNorth: () => void;
+  onLocate: () => void;
+  layer: LayerId;
+  layers: LayerOption[];
+  layersOpen: boolean;
+  trafficChecking: boolean;
+  canCheckTraffic: boolean;
+  onToggleLayers: () => void;
+  onPickLayer: (id: LayerId) => void;
+  onCloseLayers: () => void;
+  onCheckTraffic: () => void;
   onPickPlace: (slot: PlaceSlot) => void;
   onSetPlace: (slot: PlaceSlot) => void;
   error: string | null;
-  /** Non-fatal: the import succeeded, with a caveat worth reading. */
   warn?: string | null;
-  /** The last route came from a fallback engine, and this names which. */
   degraded?: string | null;
   onDismissError?: () => void;
   onDismissWarn?: () => void;
+  onDismissDegraded?: () => void;
   route: Route | null;
   onImport: () => void;
-  /**
-   * Import straight from a drop or file choice on this screen.
-   *
-   * Unused before: `ImportScreen` has its own picker, so the two routes to the
-   * same work both existed. Rather than leave a dead prop, the home screen now
-   * accepts a dropped file directly -- a drag onto the home screen is the most
-   * natural gesture available there, and it needs no navigation.
-   */
   onImportFile: (f: File) => void;
   onRegions: () => void;
   onSearch: () => void;
@@ -2268,291 +2603,205 @@ interface HomeProps {
   onSettings: () => void;
   onRoute: (pos: LatLng, label: string) => void;
   onClear: () => void;
-  /** Named so the launcher can say where resuming would take you. */
   destination?: { pos: LatLng; label: string } | null;
-  /** The user's unit choice, so this screen does not hard-code one. */
   units: 'metric' | 'imperial';
 }
 
 function HomeScreen(p: HomeProps) {
-  // Drop an .osm straight onto the home screen. `dragover` must be prevented or
-  // the browser navigates to the file instead of handing it over.
   const [dropping, setDropping] = useState(false);
-  const onDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDropping(false);
-    const f = e.dataTransfer.files?.[0];
-    if (f) p.onImportFile(f);
-  };
+  const { onImportFile } = p;
+
+  // `.home-root` is pointer-events: none so the map underneath is 100%
+  // interactive, so drag-and-drop import listens on window instead.
+  useEffect(() => {
+    const onOver = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      setDropping(true);
+    };
+    const onLeave = (e: DragEvent) => { if (!e.relatedTarget) setDropping(false); };
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      setDropping(false);
+      const f = e.dataTransfer?.files?.[0];
+      if (f) onImportFile(f);
+    };
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [onImportFile]);
+
+  const hasTray = !!(p.route || p.progress || p.error || p.warn || p.degraded || p.locationError || (p.dataset && !p.progress));
 
   return (
-    <div
-      className={`home-root ${dropping ? 'dropping' : ''}`}
-      onDragOver={(e) => { e.preventDefault(); setDropping(true); }}
-      onDragLeave={(e) => {
-        // Only clear when the pointer actually left the subtree, or moving over
-        // a child flickers the highlight off.
-        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropping(false);
-      }}
-      onDrop={onDrop}
-    >
+    <div className={`home-root ${dropping ? 'dropping' : ''}`}>
+      <div className="visually-hidden">
+        <h1 ref={p.headingRef} tabIndex={-1} className="brand-title">
+          Canopy<span className="brand-tail"> Nav</span>
+        </h1>
+      </div>
+
       {p.restoring && (
         <div className="restoring-bar" role="status">
           <span style={T.sub3}>Restoring saved maps…</span>
         </div>
       )}
-      <div className="top-app-bar">
-        <div className="brand">
-          <IconCar size={40} />
-          <div className="brand-text">
-            {/* The document had no heading on any screen, so a screen-reader user
-                navigating by heading found nothing to move between. This is the
-                launcher's `<h1>`; the other screens use their own app-bar title.
-                `aria-level` is not needed — a real `<h1>` is the point. */}
-            <h1 ref={p.headingRef} tabIndex={-1} className="brand-title" style={T.body3m}>
-              {/*
-                "Canopy Nav" needs 151px at body3; at 412px the bar can spare
-                about 127 once the car glyph, the gaps, the status pill and the
-                76dp settings button have their share — so it ellipsised to
-                "Canopy …" and the pill to "Onl…". Two truncated labels on the
-                app's first screen, neither saying anything.
 
-                The wordmark's short form is the fix. Real brands have one, and it
-                costs nothing: a single `<h1>` whose tail is hidden at narrow
-                widths, so the accessible name is "Canopy" exactly when the
-                pixels say "Canopy". Two spans of the full name would have put it
-                in the accessibility tree twice.
-              */}
-              Canopy<span className="brand-tail"> Nav</span>
-            </h1>
-            {/*
-              The map summary, hidden below 600px. It is a duplicate of the first
-              card on this screen, and at 412px it and the status pill and the
-              settings button left the app's own name 92px — which rendered as
-              "Can…" above "No m…". See the narrow-screen block at the end of
-              `styles.css`.
-            */}
-            <div className="brand-summary" style={{ ...T.sub3, color: ink.secondary }}>
-              {p.dataset
-                // Pluralised on the count, not assumed. It read "1 routable ways"
-                // for a single-way extract, which is the sort of small wrongness
-                // that makes a status line stop being believed.
-                ? `${p.dataset.counts.routable.toLocaleString()} routable way${p.dataset.counts.routable === 1 ? '' : 's'}${SEP}${p.regionCount} region${p.regionCount === 1 ? '' : 's'}`
-                : 'No map loaded'}
-            </div>
-          </div>
+      <div className="home-top">
+        <div className="home-top-row" role="search">
+          <button className="search-field home-search-pill" onClick={p.onSearch}>
+            <IconSearch size={ICON.secondary} color={ink.secondary} />
+            <span style={{ ...T.body3, color: ink.secondary }}>Where to?</span>
+          </button>
+          <StatusPill
+            online={p.online}
+            provenance={p.provenance}
+            locationMode={p.locationMode}
+            locationError={p.locationError}
+          />
+          <button className="round-btn home-corner-btn" onClick={p.onSettings} aria-label="Settings">
+            <IconSettings size={ICON.secondary} />
+          </button>
         </div>
-        <div className="spacer" />
-        <StatusPill
-          online={p.online}
-          provenance={p.provenance}
-          locationMode={p.locationMode}
-          locationError={p.locationError}
-        />
-        <button className="icon-btn" onClick={p.onSettings} aria-label="Settings">
-          <IconSettings size={ICON.primary} />
-        </button>
-      </div>
 
-      <div className="home-search" role="search">
-        <button className="search-field" onClick={p.onSearch}>
-          <IconSearch size={ICON.primary} color={ink.secondary} />
-          <span style={{ ...T.body1, color: ink.secondary }}>Where to?</span>
-        </button>
-
-        <div className="quick-grid">
-          <QuickTile label="Search" icon={<IconSearch size={ICON.primary} />} onClick={p.onSearch} />
-          {/*
-            Home and Work route to the driver's own saved destination, or ask
-            for one. Long-press is not discoverable and there is no room for a
-            second control on a 76dp tile, so the tile routes when it can and
-            *says* when it cannot: the hint is on the tile, the accessible name
-            repeats it, and the tap opens search with the slot named.
-          */}
-          <QuickTile
-            label={p.places.home?.label ?? 'Home'}
-            icon={<IconHome size={ICON.primary} />}
-            hint={p.places.home ? undefined : 'Not set'}
+        <div className="home-chips">
+          <button
+            className={`home-chip ${p.places.home ? '' : 'unset'}`}
             onClick={() => {
               const home = p.places.home;
               if (home) p.onRoute(home.pos, home.label);
               else p.onPickPlace('home');
             }}
-          />
-          <QuickTile
-            label={p.places.work?.label ?? 'Work'}
-            icon={<IconGoto size={ICON.primary} />}
-            hint={p.places.work ? undefined : 'Not set'}
+          >
+            <IconHome size={18} />
+            <span>{p.places.home?.label ?? 'Home'}</span>
+          </button>
+          <button
+            className={`home-chip ${p.places.work ? '' : 'unset'}`}
             onClick={() => {
               const work = p.places.work;
               if (work) p.onRoute(work.pos, work.label);
               else p.onPickPlace('work');
             }}
-          />
-          <QuickTile label="Regions" icon={<IconLayers size={ICON.primary} />} onClick={p.onRegions} />
-          {/* Label stays short: five tiles share the row at head-unit widths and
-              "Import .osm" truncates. The hint card below names the format. */}
-          <QuickTile label="Import" icon={<IconFile size={ICON.primary} />} onClick={p.onImport} />
+          >
+            <IconGoto size={18} />
+            <span>{p.places.work?.label ?? 'Work'}</span>
+          </button>
+          <button className="home-chip" onClick={p.onRegions}>
+            <IconLayers size={18} />
+            <span>Regions</span>
+          </button>
+          <button className="home-chip" onClick={p.onImport}>
+            <IconFile size={18} />
+            <span>Import</span>
+          </button>
         </div>
+      </div>
 
-        {p.route && (
-          // A row of two, not a single button: "Continue" navigates, "Clear"
-          // discards. Wrapping a button inside a button is invalid, and the
-          // alternative — clearing elsewhere — meant a destination, once set,
-          // could never be dropped for the life of the session.
-          <div className="continue-row">
-            <button className="continue-card" onClick={p.onContinue}>
-              <div className="continue-left">
-                <div style={T.body3m}>Continue navigation</div>
-                <div style={{ ...T.sub3, color: ink.secondary }}>
-                  {/*
-                    The destination first, then the duration and distance.
+      <div className="home-map-ctrls">
+        {Math.abs(p.bearing) > 1 && (
+          <button className="round-btn" onClick={p.onNorth} aria-label="Reset map north">
+            <span className="compass-needle" style={{ transform: `rotate(${-p.bearing}deg)` }}>
+              <IconCompass size={ICON.secondary} />
+            </span>
+          </button>
+        )}
+        <button className="round-btn" onClick={p.onLocate} aria-label="My location">
+          <IconLocate size={ICON.secondary} />
+        </button>
+        <button
+          className={`round-btn ${p.layersOpen || p.layer === 'traffic' ? 'on' : ''}`}
+          onClick={p.onToggleLayers}
+          aria-label="Map layers"
+          aria-expanded={p.layersOpen}
+        >
+          <IconLayers size={ICON.secondary} />
+        </button>
+      </div>
 
-                    It used to lead with a duration and hard-code `'metric'`, so a
-                    user who had chosen imperial units saw "102 km" here and "63 mi"
-                    in the navigation screen at the same moment. And "Continue
-                    navigation" with no destination is not actionable — resuming a
-                    trip to somewhere unnamed is how you end up in the wrong city.
-                  */}
-                  {p.destination?.label ?? 'a saved route'}
-                  {p.route.summary
-                    ? ` · ${formatDuration(p.route.summary.time)} · ${formatDistance(p.route.summary.length, p.units)}`
-                    : ''}
+      {p.layersOpen && (
+        <NavPanel
+          layer={p.layer}
+          options={p.layers}
+          onPick={p.onPickLayer}
+          onClose={p.onCloseLayers}
+          onCheckTraffic={p.onCheckTraffic}
+          checking={p.trafficChecking}
+          canCheckTraffic={p.canCheckTraffic}
+        />
+      )}
+
+      {hasTray && (
+        <div className="home-tray">
+          {p.route && (
+            <div className="continue-row">
+              <button className="continue-card" onClick={p.onContinue}>
+                <div className="continue-left">
+                  <div style={T.body3m}>Continue navigation</div>
+                  <div style={{ ...T.sub3, color: ink.secondary }}>
+                    {p.destination?.label ?? 'a saved route'}
+                    {p.route.summary
+                      ? ` · ${formatDuration(p.route.summary.time)} · ${formatDistance(p.route.summary.length, p.units)}`
+                      : ''}
+                  </div>
+                </div>
+                <IconChevronRight size={ICON.primary} />
+              </button>
+              <button
+                className="secondary-btn"
+                onClick={p.onClear}
+                aria-label="Clear the current route and destination"
+              >
+                Clear route
+              </button>
+            </div>
+          )}
+
+          {p.progress && <ProgressCard progress={p.progress} />}
+          {p.error && (
+            <ImportMessage tone="error" message={p.error} onDismiss={() => p.onDismissError?.()} />
+          )}
+          {p.warn && (
+            <ImportMessage tone="warn" message={p.warn} onDismiss={() => p.onDismissWarn?.()} />
+          )}
+          {p.degraded && !p.error && (
+            <ImportMessage tone="warn" message={p.degraded} onDismiss={() => p.onDismissDegraded?.()} />
+          )}
+          {p.locationError && (
+            <div className="hint-card warn location-card" role="status">
+              <IconInfo size={ICON.secondary} />
+              <div>
+                <div style={T.body3m}>Position unavailable</div>
+                <div style={{ ...T.sub3, color: ink.onWarn, marginTop: DP.P1 }}>
+                  {p.locationError}
                 </div>
               </div>
-              <IconChevronRight size={ICON.primary} />
-            </button>
-            <button
-              className="secondary-btn"
-              onClick={p.onClear}
-              aria-label="Clear the current route and destination"
-            >
-              Clear route
-            </button>
-          </div>
-        )}
-
-        {p.progress && <ProgressCard progress={p.progress} />}
-        {p.error && (
-          <ImportMessage
-            tone="error"
-            message={p.error}
-            onDismiss={() => p.onDismissError?.()}
-          />
-        )}
-        {p.warn && (
-          <ImportMessage
-            tone="warn"
-            message={p.warn}
-            onDismiss={() => p.onDismissWarn?.()}
-          />
-        )}
-        {/*
-          * The route came from a fallback engine. Not an error — a warning — and
-          * it says which engine answered rather than only that one did not,
-          * because "your route exists" and "your route came from somewhere else"
-          * are different facts and the driver may only care that it works.
-        */}
-        {p.degraded && !p.error && (
-          <ImportMessage
-            tone="warn"
-            message={p.degraded}
-            onDismiss={() => p.onDismissWarn?.()}
-          />
-        )}
-        {/*
-          * A location problem, in full.
-          *
-          * This was only ever reported by the app bar's status pill, which at
-          * 412px had ~140px to hold "Online" and "User denied Geolocation" at
-          * once — so it rendered as `O Use…`. Two half-words, neither of which
-          * says anything, and the one fact the driver needs ("your position is
-          * not real") was the part that got cut.
-          *
-          * A full-width card can hold the whole sentence, and it is dismissible,
-          * which the pill is not. Below 600px the pill drops this line entirely —
-          * see the narrow-screen block at the end of `styles.css` — so if the card
-          * did not exist the information would be gone rather than truncated.
-          */}
-        {p.locationError && (
-          <div className="hint-card warn location-card" role="status">
-            <IconInfo size={ICON.secondary} />
-            <div>
-              {/*
-                A heading and a sentence, not two sentences.
-
-                Both lines were `body3m`/`sub3` at the same size and weight, so the
-                only thing separating "Position unavailable" from the explanation
-                was the wrapping. On a card whose whole job is to be read quickly
-                while something is wrong, the reader has to work out which line is
-                the problem — so the title is the type token for a title, and the
-                body drops to `sub3` at secondary ink.
-              */}
-              <div style={T.body3m}>Position unavailable</div>
-              <div style={{ ...T.sub3, color: ink.onWarn, marginTop: DP.P1 }}>
-                {p.locationError}. Routing will start from the map's centre until
-                a real position arrives.
-              </div>
             </div>
-          </div>
-        )}
-        {!p.dataset && !p.progress && (
-          <div className="hint-card import-invite">
-            {/*
-              The launcher's call to action, laid out as one: an icon, one
-              sentence of why, the one command that matters. The label is
-              exactly `Import .osm or routing pack` — the browser gates select
-              it by that text — and it is the only element on this screen whose
-              text contains it.
-            */}
-            <div className="import-invite-head">
-              <IconFile size={ICON.primary} color={accentNight} />
-              <div style={T.body3m}>Import a map to route offline</div>
+          )}
+          {p.dataset && !p.progress && (
+            <div className="map-status" role="status">
+              <IconCheck size={ICON.secondary} />
+              <span>
+                <strong>
+                  {p.dataset.counts.routable.toLocaleString()} routable way{p.dataset.counts.routable === 1 ? '' : 's'}
+                </strong>
+                {p.regionCount > 1
+                  ? `${SEP}${p.regionCount} regions loaded`
+                  : `${SEP}ready to route offline`}
+              </span>
             </div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginBottom: DP.P3 }}>
-              Download an extract from Geofabrik —
-              <code>.osm.pbf</code> directly, or convert with
-              <code> osmium cat region.osm.pbf -o region.osm</code>. A Valhalla
-              routing pack (<code>.tar</code>) adds real turn-by-turn.
-            </div>
-            <button className="text-btn" onClick={p.onImport}>Import .osm or routing pack</button>
-          </div>
-        )}
-        {/*
-          What is loaded, for every width.
+          )}
+        </div>
+      )}
 
-          Hiding the app bar's summary line below 600px was the right call for the
-          *title* — it freed the space "Canopy Nav" needed — but that line was also
-          the launcher's only statement of map state, so at phone width a loaded
-          province and an empty app looked identical. That is worse than a
-          truncated label: the driver cannot tell whether the map they are about to
-          route on is there.
-
-          It was caught by `test/screens.mjs`, which asserts `/\d+ routable ways/`
-          against the launcher's text — a check that had been passing for the wrong
-          reason and suddenly went red. The feature it was guarding was fine; what
-          changed is that the state it was reading is no longer on screen, which is
-          exactly the sort of thing a suite is for.
-
-          The status is therefore stated here, where it fits, at every width.
-        */}
-        {p.dataset && !p.progress && (
-          <div className="map-status" role="status">
-            <IconCheck size={ICON.secondary} />
-            <span>
-              <strong>
-                {p.dataset.counts.routable.toLocaleString()} routable way{p.dataset.counts.routable === 1 ? '' : 's'}
-              </strong>
-              {p.regionCount > 1
-                ? `${SEP}${p.regionCount} regions loaded`
-                : `${SEP}ready to route offline`}
-            </span>
-          </div>
-        )}
-      </div>
       {dropping && (
         <div className="drop-hint" role="status">
-          <div style={T.body1m}>Drop the .osm extract to import it</div>
+          <div style={T.body1m}>Drop a map pack or .osm extract to import</div>
         </div>
       )}
     </div>
@@ -2639,52 +2888,6 @@ function StatusPill({
         </>
       )}
     </div>
-  );
-}
-
-/**
- * A launcher tile.
- *
- * `hint` marks a tile that is present but not yet usable, and it changes the
- * tile's *meaning* rather than just its appearance: the tile stops looking
- * finished. A tile that is silently inert is read as broken, whereas one that
- * admits it is unset is read as a thing to do — so the hint is drawn on the tile
- * and repeated in the accessible name, which is the only thing a screen reader
- * gets.
- */
-function QuickTile({
-  label,
-  icon,
-  onClick,
-  hint,
-}: {
-  label: string;
-  icon: React.ReactNode;
-  onClick: () => void;
-  hint?: string;
-}) {
-  return (
-    <button
-      className={`quick-tile ${hint ? 'unset' : ''}`}
-      onClick={onClick}
-      aria-label={hint ? `${label} — ${hint}` : label}
-    >
-      <span className="quick-icon">{icon}</span>
-      {/*
-        Label and hint in ONE element, not two siblings.
-        `.quick-tile > span:last-child` carries the AAOS single-line truncate —
-        `white-space: nowrap` plus `text-overflow: ellipsis` — so adding a hint
-        as a third child moved that rule onto the hint, and the *label* silently
-        lost its truncation while the hint inherited it. Worse, at two-up phone
-        width a row layout left 85px beside the icon and clipped "Search" to
-        "S…", "Regions" to "R…" and "Import" to "I…".
-        One text element, two lines, one set of rules.
-      */}
-      <span className="quick-label">
-        {label}
-        {hint && <span className="quick-hint">{hint}</span>}
-      </span>
-    </button>
   );
 }
 
@@ -3011,6 +3214,16 @@ function NavOverlay(props: {
     : localTurn?.verbalInstruction;
   const shield = nextManeuver ? shieldOf(nextManeuver) : localTurn?.shield;
   const exitTo = nextManeuver ? exitToOf(nextManeuver) : localTurn?.exitTo;
+  const lanes = useMemo(() => parseLanes(nextManeuver?.lanes), [nextManeuver]);
+  const shapeIndex = g ? Math.max(0, g.travelled.length - 1) : (lg?.idx ?? 0);
+  const limitKph = speedLimitAt(route, shapeIndex);
+  const limitVal = limitKph !== undefined
+    ? Math.round(units === 'imperial' ? limitKph * 0.621371 : limitKph)
+    : null;
+  const speedVal = typeof props.speedMps === 'number' && Number.isFinite(props.speedMps) && props.speedMps >= 0
+    ? Math.round(units === 'imperial' ? props.speedMps * 2.23694 : props.speedMps * 3.6)
+    : null;
+  const speedUnit = units === 'imperial' ? 'mph' : 'km/h';
 
   /**
    * The maneuver *after* next — Google Maps' "Then ←" chip under the banner.
@@ -3378,6 +3591,19 @@ function NavOverlay(props: {
         </div>
       </div>
       {/*
+        Lane guidance strip — shown directly below the maneuver banner when
+        the next maneuver includes turn-lane metadata.
+      */}
+      {!arriving && lanes.length > 0 && (
+        <div className="lane-strip" aria-label="Lane guidance">
+          {lanes.map((lane, idx) => (
+            <span key={idx} className={`lane-cell ${lane.active ? 'active' : ''}`}>
+              {laneArrow(lane.directions)}
+            </span>
+          ))}
+        </div>
+      )}
+      {/*
         The "Then" chip — the maneuver after next, as Google Maps draws it
         under the banner ("Then ←"). It is what tells a driver the turn they
         are making is followed by another one, which is the difference between
@@ -3518,6 +3744,20 @@ function NavOverlay(props: {
       */}
       {!sheetOpen && (
         <div className="nav-status" role="status">
+          {(speedVal !== null || limitVal !== null) && (
+            <span className="speed-hud">
+              {limitVal !== null && (
+                <span className="speed-limit" aria-label={`Speed limit ${limitVal} ${speedUnit}`}>
+                  {limitVal}
+                </span>
+              )}
+              {speedVal !== null && (
+                <span className={`speed-now ${limitVal !== null && speedVal > limitVal ? 'over' : ''}`}>
+                  {speedVal} <small>{speedUnit}</small>
+                </span>
+              )}
+            </span>
+          )}
           {!online && <span className="offline-chip">No signal</span>}
           {online && degraded && <span className="offline-chip warn">Local route</span>}
           <span style={T.body3m}>{props.layerName}</span>
@@ -3900,27 +4140,37 @@ function TripMenu(props: {
   );
 }
 
+function laneArrow(dirs: string[]): string {
+  const d = (dirs[0] ?? '').toLowerCase();
+  if (d.includes('sharp_left')) return '↰';
+  if (d.includes('slight_left')) return '↖';
+  if (d.includes('left')) return '←';
+  if (d.includes('sharp_right')) return '↱';
+  if (d.includes('slight_right')) return '↗';
+  if (d.includes('right')) return '→';
+  if (d.includes('reverse') || d.includes('uturn')) return '↶';
+  return '↑';
+}
+
 /* ---------------------------- PreviewCard --------------------------- */
 
 function PreviewCard(props: {
   route: Route | null;
+  allRoutes: Route[];
+  selectedAlt: number;
+  onSelectAlt: (i: number) => void;
+  travelMode: Costing;
+  onChangeMode: (mode: Costing) => void;
+  originLabel: string;
+  waypoints: { pos: LatLng; label: string }[];
+  onSwapEnds: () => void;
+  onAddStop: () => void;
+  onRemoveStop: (idx: number) => void;
   destination: { label: string } | null;
   units: 'metric' | 'imperial';
   routing: boolean;
   error: string | null;
-  /**
-   * The route worked, but something along the way did not — a preferred engine
-   * was unavailable and a fallback answered.
-   *
-   * This is *not* an error and must never be drawn as one. It used to be folded
-   * into the same `error` state as a real failure, so every fallback route —
-   * which is the common case, because the offline engine is the default and
-   * Valhalla is the fallback — put a red card directly above the **Start**
-   * button. The codebase already draws this distinction correctly on the import
-   * screen (`ImportMessage` has a `tone`), and `PreviewCard` threw it away.
-   */
   degraded?: string | null;
-  /** Offers to save this destination as a Home/Work slot. */
   places?: Partial<Record<PlaceSlot, SavedPlace>>;
   onSetPlace?: (slot: PlaceSlot) => void;
   headingRef?: React.Ref<HTMLHeadingElement>;
@@ -3928,7 +4178,12 @@ function PreviewCard(props: {
   onBack: () => void;
   onProvider: () => void;
 }) {
-  const { route, units, routing, error, degraded } = props;
+  const { route, allRoutes, selectedAlt, travelMode, waypoints, units, routing, error, degraded } = props;
+  const modes: { id: Costing; label: string }[] = [
+    { id: 'auto', label: 'Drive' },
+    { id: 'pedestrian', label: 'Walk' },
+    { id: 'bicycle', label: 'Bike' },
+  ];
   return (
     <div
       className="preview-root"
@@ -3937,25 +4192,59 @@ function PreviewCard(props: {
       aria-label="Route preview"
       aria-busy={routing}
     >
-      {/*
-        `aria-modal` was missing. Without it a dialog is advisory: assistive
-        technology is free to treat the rest of the page as available, and it is —
-        the launcher underneath is still mounted and still in the tab order, so
-        Tab walked straight out of the preview and into the home screen's five
-        tiles behind it. `aria-modal` is what makes the *intent* explicit; the
-        inertness behind it is real because only one screen is rendered at a time.
-
-        The heading is visually hidden because the preview card already says what
-        the route is — this exists so heading navigation lands somewhere and so
-        focus has an element to move to, since the card's only other control is
-        the floating Back.
-      */}
       <h1 ref={props.headingRef} tabIndex={-1} className="visually-hidden">Route preview</h1>
       <button className="floating-back" onClick={props.onBack} aria-label="Back">
         <IconBack size={ICON.primary} />
       </button>
 
       <div className="preview-card">
+        <div className="preview-endpoints">
+          <div className="preview-from-to">
+            <span style={{ ...T.sub3, color: ink.tertiary }}>From {props.originLabel}</span>
+            <div className="preview-dest" style={T.body1m}>{props.destination?.label ?? 'Destination'}</div>
+          </div>
+          {props.destination && (
+            <button type="button" className="pill-btn ghost" onClick={props.onSwapEnds} aria-label="Swap origin and destination">
+              ⇅ Swap
+            </button>
+          )}
+        </div>
+
+        <div className="preview-modes" role="group" aria-label="Travel mode">
+          {modes.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={`mode-pill ${travelMode === m.id ? 'on' : ''}`}
+              aria-pressed={travelMode === m.id}
+              onClick={() => props.onChangeMode(m.id)}
+            >
+              {m.label}
+            </button>
+          ))}
+          <button type="button" className="mode-pill" onClick={props.onAddStop}>
+            + Add stop
+          </button>
+        </div>
+
+        {waypoints.length > 0 && (
+          <div className="preview-stops">
+            {waypoints.map((w, i) => (
+              <span key={`${w.label}-${i}`} className="stop-chip">
+                <span>{w.label}</span>
+                <button
+                  type="button"
+                  className="stop-chip-rm"
+                  aria-label={`Remove stop ${w.label}`}
+                  onClick={() => props.onRemoveStop(i)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
         {routing && (
           <div
             className="bar"
@@ -3966,11 +4255,6 @@ function PreviewCard(props: {
             <div className="fill anim" />
           </div>
         )}
-        {/*
-          * `role="alert"` on the failure so it is announced, `role="status"` on
-          * the fallback so it is announced without interrupting — a warning the
-          * driver can still act on should not cut across whatever is being read.
-        */}
         {error && <div className="error-card" role="alert">{error}</div>}
         {!error && degraded && (
           <div className="error-card warn" role="status">
@@ -3979,12 +4263,23 @@ function PreviewCard(props: {
           </div>
         )}
 
-        {routing && props.destination && (
-          <div className="preview-dest" style={T.body1m}>{props.destination.label}</div>
-        )}
         {route && !routing && (
           <>
-            <div className="preview-dest" style={T.body1m}>{props.destination?.label ?? 'Destination'}</div>
+            {allRoutes.length > 1 && (
+              <div className="preview-alts" role="group" aria-label="Route alternatives">
+                {allRoutes.map((alt, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    className={`mode-pill ${selectedAlt === i ? 'on' : ''}`}
+                    aria-pressed={selectedAlt === i}
+                    onClick={() => props.onSelectAlt(i)}
+                  >
+                    Route {i + 1} · {formatDuration(alt.summary.time)}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="preview-rows" role="status">
               <PreviewRow label="Time" value={formatDuration(route.summary.time)} icon={<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>} />
               <PreviewRow label="Distance" value={formatDistance(route.summary.length, units)} />
@@ -3999,12 +4294,6 @@ function PreviewCard(props: {
                 }
               />
             </div>
-            {/*
-              * Saving a place is a secondary action, so it sits *below* the
-              * primary pair rather than competing with it — and it only appears
-              * where it means something: a route has a destination, and the
-              * destination is not already that slot.
-            */}
             {props.onSetPlace && (
               <div className="save-places">
                 {!props.places?.home && (
@@ -4847,753 +5136,7 @@ function StepsScreen({
 
 /* --------------------------- EnginesScreen -------------------------- */
 
-/**
- * The engine control and trace surface.
- *
- * Two jobs, deliberately on one screen. Choosing an engine is a setting, but the
- * consequence of that choice — which engine actually answered the last route, and
- * what became of the others — is a fact about a past event, and a driver
- * debugging "why was this route slow" needs both without navigating between them.
- */
-function EnginesScreen(props: {
-  selection: EngineSelection;
-  setSelection: (s: EngineSelection) => void;
-  online: boolean;
-  hasMap: boolean;
-  /** At least one routing pack is installed — the pack engine's readiness fact. */
-  hasPacks: boolean;
-  apiKey: string; setApiKey: (v: string) => void;
-  endpoint: string; setEndpoint: (v: string) => void;
-  provenance: RouteProvenance | null;
-  /**
-   * A storage refusal for the settings written *here*.
-   *
-   * The API key and endpoint are saved on every change, and a refusal used to
-   * surface only on the Settings screen — where the driver is not, having just
-   * typed the key on this one. It is the same message in both places, because
-   * it is the same failure.
-   */
-  storageNotice?: string | null;
-  /** This screen's heading, focused on arrival. */
-  headingRef?: React.Ref<HTMLHeadingElement>;
-  onBack: () => void;
-}) {
-  const statuses = engineStatuses(
-    { endpoint: props.endpoint, apiKey: props.apiKey },
-    props.hasMap,
-    props.hasPacks,
-  );
-  const [probes, setProbes] = useState<Record<string, EngineProbe>>({});
-  const [probing, setProbing] = useState<string | null>(null);
-  /** The key is masked until asked for, and cleared in one deliberate tap. */
-  const [showKey, setShowKey] = useState(false);
-  /**
-   * Endpoint validation runs *after* the field is left, not on every keystroke.
-   *
-   * Live validation on a URL field reports "not a valid URL" for every
-   * intermediate state of typing one — `h`, `ht`, `http`, `http:/` — so the
-   * field scolds the driver from the first character. The address is checked
-   * when it is finished with, which is also when it is read.
-   */
-  const [endpointTouched, setEndpointTouched] = useState(false);
-
-  /**
-   * Run one probe and record its verdict.
-   *
-   * `finally` clears the spinner: the probe path is written never to throw, but
-   * a spinner that depends on that promise settling is one unforeseen error
-   * away from a row stuck on "Testing…" forever.
-   */
-  const test = async (id: EngineId) => {
-    setProbing(id);
-    try {
-      // Probes are deliberately not cached: a stale "reachable" is worse than no
-      // answer at all when the question is "is it up right now".
-      const r = await probeEngine(id, { endpoint: props.endpoint, apiKey: props.apiKey }, props.hasMap, props.hasPacks);
-      setProbes((p) => ({ ...p, [id]: r }));
-    } finally {
-      setProbing(null);
-    }
-  };
-
-  const chosen = props.selection.preferred;
-  const servedNow = props.provenance?.used;
-  /** The chosen engine's own readiness, for the summary line above the list. */
-  const chosenStatus = statuses.find((s) => s.id === chosen) ?? statuses[0];
-  const readyNow = chosenStatus.ready;
-  /**
-   * The sentence the summary card leads with: not "which button is pressed" but
-   * "what happens when you ask for a route", which is the question the selection
-   * is the answer to.
-   */
-  const summaryLine = !readyNow
-    ? `${chosenStatus.reason} — ${
-        props.selection.allowFallback
-          ? 'another engine will answer instead.'
-          : 'routing will fail until that is fixed.'
-      }`
-    : props.selection.allowFallback
-      ? 'If it cannot answer, another engine is tried in order, and the route is labelled with whichever one actually served it.'
-      : 'If it cannot answer, the request fails — no other engine will be substituted.';
-  /** `null` when the address is fine, or empty, or not the one being edited. */
-  const endpointProblem =
-    chosen === 'valhalla-custom' || chosen === ANY_ONLINE ? validateEndpoint(props.endpoint) : null;
-
-  return (
-    <div className="search-root">
-      <div className="top-app-bar">
-        <button className="icon-btn" onClick={props.onBack} aria-label="Back"><IconBack size={ICON.primary} /></button>
-        <h1 ref={props.headingRef} tabIndex={-1} className="screen-title" style={{ ...T.body1m, marginLeft: DP.P2 }}>Engines</h1>
-      </div>
-
-        <div className="settings-body">
-        {/*
-          What will actually happen, in one sentence, at the top.
-
-          The screen below is a set of controls; this is their consequence. It
-          was derivable only by reading the selection and the readiness list and
-          holding both in your head — and the two disagree whenever the chosen
-          engine is not ready, which is exactly when the answer matters.
-        */}
-        <div className="engine-summary" role="status">
-          <span className="engine-summary-dot" aria-hidden="true"
-            style={{ background: readyNow ? semantic.ok : semantic.danger }} />
-          <div>
-            <div style={T.body3m}>
-              {readyNow ? 'Routing with ' : 'Preferred: '}
-              {chosenStatus.label}
-              {!readyNow ? '' : props.selection.allowFallback ? '' : ' only'}
-            </div>
-            <div style={{ ...T.sub3, color: ink.secondary }}>
-              {summaryLine}
-            </div>
-          </div>
-        </div>
-
-        {/*
-          A storage refusal belongs where the write happened — see the prop.
-        */}
-        {props.storageNotice && (
-          <div className="hint-card warn" role="status" style={{ marginTop: DP.P2 }}>
-            {props.storageNotice}
-          </div>
-        )}
-
-        <div className="section-head" style={T.body3m}>Route with</div>
-        {/* A single-select list, exposed as such. It rendered buttons with a radio
-            circle drawn in CSS and state carried in `aria-pressed`, so a screen
-            reader heard a row of independent toggle-buttons rather than a group of
-            mutually exclusive options. */}
-        <div role="radiogroup" aria-label="Route with">
-        {statuses.map((s) => (
-          <button
-            key={s.id}
-            role="radio"
-            className={`provider-row ${chosen === s.id ? 'selected' : ''}`}
-            // An engine that cannot route must not be selectable. It was fully
-            // live — `disabled=false`, `cursor:pointer`, full opacity — so a row
-            // reading "Unavailable — no offline map loaded" could still be chosen
-            // and then fail every request. The activation is refused.
-            //
-            // With one exception, `s.fixable`: a row that is unready only
-            // because it is missing *this screen's* configuration — an API key,
-            // an endpoint — must be choosable, because choosing it is what
-            // reveals the fields that fix it. Without that exception the
-            // Simplerouting key was unreachable: the row was disabled until the
-            // key existed, and the key field existed only once the row was
-            // chosen.
-            //
-            // `aria-disabled`, not `disabled`. `disabled` would also solve that,
-            // and then throw away the row's whole purpose: it removes the control
-            // from the tab order, so the sentence explaining *why* the engine is
-            // unavailable — the only thing the row has to say — becomes
-            // unreachable by keyboard and inaudible to assistive technology. The
-            // screen read as "here are some engines, pick one", with the chosen
-            // one impossible to explore.
-            aria-disabled={!s.ready && !s.fixable}
-            aria-checked={chosen === s.id}
-            onClick={() => {
-              if (!s.ready && !s.fixable) return;
-              props.setSelection({ ...props.selection, preferred: s.id });
-            }}
-          >
-            <span className={`result-icon ${s.ready ? 'ok' : ''}`}>
-              {s.online ? <IconTraffic size={ICON.secondary} /> : <IconFile size={ICON.secondary} />}
-            </span>
-            <span className="result-text">
-              <span style={T.body3m}>{s.label}</span>
-              {/* State the verdict explicitly rather than leaving it to be
-                  inferred from the subtitle. "Ready" and the reason it is not are
-                  the two things a driver needs before choosing, and a subtitle
-                  that merely describes the engine answers neither. The verdict
-                  carries the colour and the reason carries the sentence. */}
-              <span style={{ ...T.sub3, color: s.ready ? semantic.ok : semantic.danger }}>
-                {s.ready ? `Ready — ${s.subtitle}` : `Unavailable — ${s.reason}`}
-              </span>
-              {servedNow === s.id && props.provenance && (
-                <span style={{ ...T.sub3, color: accentNight }}>served the current route</span>
-              )}
-            </span>
-            <span className={`radio ${chosen === s.id ? 'on' : ''}`} />
-          </button>
-        ))}
-        </div>
-
-        <div className="section-head" style={T.body3m}>If it cannot route</div>
-        <div className="seg" role="radiogroup" aria-label="If it cannot route">
-          <button
-            role="radio"
-            aria-checked={props.selection.allowFallback}
-            className={props.selection.allowFallback ? 'on' : ''}
-            onClick={() => props.setSelection({ ...props.selection, allowFallback: true })}
-          >
-            Use another engine
-          </button>
-          <button
-            role="radio"
-            aria-checked={!props.selection.allowFallback}
-            className={!props.selection.allowFallback ? 'on' : ''}
-            onClick={() => props.setSelection({ ...props.selection, allowFallback: false })}
-          >
-            Fail instead
-          </button>
-        </div>
-        <div className="hint-card" style={{ marginTop: DP.P2 }}>
-          <div style={{ ...T.sub3, color: ink.secondary }}>
-            {props.selection.allowFallback
-              ? 'Engines are tried in order and the first one that can route wins. The route is labelled with whichever engine actually answered.'
-              : 'Only the engine above may answer. If it cannot route, the request fails instead of quietly using another one.'}
-          </div>
-        </div>
-
-        {(chosen === 'valhalla-simplerouting' || chosen === ANY_ONLINE) && (
-          <div className="field">
-            <label htmlFor="api-key-input" style={{ ...T.sub2, color: ink.secondary }}>API key (Simplerouting.io)</label>
-            {/*
-              Masked by default. It was `type="text"`, so the secret sat in the
-              DOM in plain sight — readable in a screenshot, in a screen share,
-              and by anything inspecting the page — and a `password` field with
-              no way to look at it is how a key gets saved with a typo in it and
-              then fails at the first route. So: masked, but visible on request,
-              and removable in one tap rather than by selecting and deleting.
-              `autocomplete="off"` keeps it out of the browser's saved-password
-              list, which is not what this is.
-            */}
-            <div className="field-row">
-              <input
-                id="api-key-input"
-                type={showKey ? 'text' : 'password'}
-                value={props.apiKey}
-                onChange={(e) => props.setApiKey(e.target.value)}
-                placeholder="sk-…"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                aria-label="API key for Simplerouting.io"
-              />
-              <button
-                type="button"
-                className="pill-btn ghost"
-                onClick={() => setShowKey((s) => !s)}
-                aria-pressed={showKey}
-                aria-label={showKey ? 'Hide the API key' : 'Show the API key'}
-              >
-                {showKey ? 'Hide' : 'Show'}
-              </button>
-              <button
-                type="button"
-                className="pill-btn ghost"
-                onClick={() => props.setApiKey('')}
-                disabled={!props.apiKey}
-                aria-label="Remove the saved API key"
-              >
-                Remove
-              </button>
-            </div>
-            {/*
-              Whether the key is *saved*, not merely typed. The distinction is
-              real: a storage refusal happens silently to the value in the
-              field, and the only place that ever said so was a different
-              screen.
-            */}
-            <span style={{ ...T.sub3, color: props.apiKey ? semantic.ok : ink.tertiary }}>
-              {props.apiKey
-                ? 'Saved on this device. It is sent to Simplerouting.io and nowhere else.'
-                : 'Stored on this device only. It is sent to Simplerouting.io and nowhere else.'}
-            </span>
-          </div>
-        )}
-        {(chosen === 'valhalla-custom' || chosen === ANY_ONLINE) && (
-          <div className="field">
-            <label htmlFor="endpoint-input" style={{ ...T.sub2, color: ink.secondary }}>Custom endpoint</label>
-            <div className="field-row">
-              <input
-                id="endpoint-input"
-                value={props.endpoint}
-                onChange={(e) => props.setEndpoint(e.target.value)}
-                onBlur={() => setEndpointTouched(true)}
-                placeholder="http://192.168.1.10:8002"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                inputMode="url"
-                aria-label="Custom Valhalla endpoint URL"
-                aria-invalid={endpointTouched && endpointProblem ? true : undefined}
-                aria-describedby={endpointTouched && endpointProblem ? 'endpoint-error' : undefined}
-              />
-              <button
-                type="button"
-                className="pill-btn ghost"
-                onClick={() => props.setEndpoint('')}
-                disabled={!props.endpoint}
-                aria-label="Remove the custom endpoint"
-              >
-                Remove
-              </button>
-            </div>
-            {endpointTouched && endpointProblem && (
-              <span id="endpoint-error" role="alert" style={{ ...T.sub3, color: semantic.danger }}>
-                {endpointProblem}
-              </span>
-            )}
-            {endpointTouched && !endpointProblem && props.endpoint && (
-              <span style={{ ...T.sub3, color: semantic.ok }}>
-                Saved on this device.
-              </span>
-            )}
-          </div>
-        )}
-
-        <div className="section-head" style={T.body3m}>Last route request</div>
-        {props.provenance ? (
-          <div className="hint-card">
-            <div style={T.body3m}>
-              Answered by {describeProvenance(props.provenance.used, props.provenance.fellBack)}
-            </div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginBottom: DP.P2 }}>
-              {props.provenance.totalMs} ms total ·{' '}
-              {hasManeuvers(props.provenance.used)
-                ? 'turn-by-turn available'
-                : 'no turn-by-turn from this engine'}
-            </div>
-            {props.provenance.attempts.map((a) => (
-              <div key={a.engine} style={{ ...T.sub3, color: ink.secondary, marginBottom: DP.P1 / 2 }}>
-                <span
-                  style={{
-                    color: a.outcome === 'served'
-                      ? semantic.ok
-                      : a.outcome === 'not-tried'
-                        ? ink.secondary
-                        : a.outcome === 'skipped'
-                          ? ink.secondary
-                          : semantic.danger,
-                  }}
-                >
-                  {describeAttempt(a)}
-                </span>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="hint-card">
-            <div style={{ ...T.sub3, color: ink.secondary }}>
-              No route requested yet, so no engine has proven itself.
-            </div>
-          </div>
-        )}
-
-        <div className="section-head" style={T.body3m}>Test engines</div>
-        {/*
-          Each engine gets a *named* test control and its own live result.
-
-          It was one bare "Test" button per row — six buttons with the same
-          accessible name, differing only in position, which is unusable with a
-          screen reader and indistinguishable in a voice-control list. And the
-          result was a plain span, so the answer arrived silently.
-        */}
-        {statuses.map((s) => {
-          const probe = probes[s.id];
-          return (
-            <div key={s.id} className="test-row">
-              <span className="test-name" style={T.body3}>{s.label}</span>
-              <span
-                className="test-result"
-                role="status"
-                style={{
-                  ...T.sub3,
-                  color: !probe ? ink.tertiary : probe.ok ? semantic.ok : semantic.danger,
-                }}
-              >
-                {!probe
-                  ? 'Not tested yet'
-                  : `${probe.detail}${probe.ms != null ? ` — ${probe.ms} ms` : ''}`}
-              </span>
-              <button
-                className="pill-btn"
-                onClick={() => test(s.id)}
-                disabled={probing === s.id}
-                aria-label={`Test ${s.label}`}
-                aria-busy={probing === s.id}
-              >
-                {probing === s.id ? 'Testing…' : 'Test'}
-              </button>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 /* --------------------------- SettingsScreen ------------------------- */
-
-function SettingsScreen(props: {
-  selection: EngineSelection; setSelection: (s: EngineSelection) => void;
-  online: boolean;
-  dataset: OsmDataset | null;
-  regionCount: number;
-  apiKey: string; setApiKey: (v: string) => void;
-  endpoint: string; setEndpoint: (v: string) => void;
-  units: 'metric' | 'imperial'; setUnits: (u: 'metric' | 'imperial') => void;
-  avoidances: StoredAvoidances; setAvoidances: (a: StoredAvoidances) => void;
-  provenance: RouteProvenance | null;
-  /** Set when the browser refused to persist a setting. */
-  storageNotice?: string | null;
-  onBack: () => void; onImport: () => void; onRegions: () => void;
-  onEngines: () => void;
-  /** This screen's heading, focused on arrival. */
-  headingRef?: React.Ref<HTMLHeadingElement>;
-  /**
-   * The position the **app** last received, so the panel can show it.
-   *
-   * Not a convenience. The first two versions of the simulator's browser check tried to prove
-   * delivery by watching the navigation screen's distance readout move, and had to navigate
-   * back and forth through three screens to do it -- brittle, and twice wrong for reasons
-   * that had nothing to do with the simulator (`progressAlong` is monotonic, and
-   * `placeOnRoute` ignores a position further off route than the threshold, both by design).
-   *
-   * A driver whose simulator "is not working" needs to know whether the simulator is producing
-   * positions or the app is discarding them, and this is the line that tells them which.
-   */
-  simAppFix?: Fix | null;
-  /**
-   * The offline guidance, with the trace of how it was derived. `null` when the route came
-   * from an engine that supplied its own maneuvers, because then there is nothing inferred
-   * and nothing to trace.
-   */
-  guidanceTrace?: GuidanceTraceEntry[];
-  /**
-   * The route the simulator should drive, or `null` when there is none.
-   *
-   * `null` rather than an empty array: a simulator pointed at nothing would emit a position
-   * the app tries to route to, and the resulting failure would look like a product bug.
-   */
-  simRoute?: LatLng[] | null;
-}) {
-  /**
-   * Simulator state, held here rather than in the simulator module.
-   *
-   * A debug control that owns its own state would not re-render when the car moves, so the
-   * number on screen would be the one it started at. This is the whole of the reason the
-   * panel needs a subscription.
-   */
-  const [, setSimTick] = useState(0);
-  const [simState, setSimState] = useState<SimulatorState | null>(simulatorState());
-  useEffect(() => onSimulatorChange((s) => { setSimState(s); setSimTick((n) => n + 1); }), []);
-  const simRunning = simulatorInstalled();
-  /**
-   * Whether the app has received a position *since this panel was opened*.
-   *
-   * `useLocation` cannot answer this — its `fix` is always populated, with a simulated
-   * placeholder — so the panel does the comparison itself and holds the mount time in a ref
-   * that does not move on re-render.
-   */
-  const simMountedAt = useRef(Date.now());
-  const [, forceSimRender] = useState(0);
-  useEffect(() => {
-    if (!simRunning) return;
-    const id = setInterval(() => forceSimRender((n) => n + 1), 500);
-    return () => clearInterval(id);
-  }, [simRunning]);
-  const simReceivedFix = !!props.simAppFix && props.simAppFix.ts >= simMountedAt.current;
-  /**
-   * The route to drive, or `null` when there is nothing to drive.
-   *
-   * `null` for an **empty** geometry too, not just an absent one. The guard used to be
-   * `=== null`, so a route with `geometry: []` rendered a working-looking "Start" button that
-   * started nothing — `startSimulator` returns `null` for a route under two points and the
-   * button reads "Start" forever. §4.6's shape, in a debug control.
-   *
-   * `simRoute[0]!` is reached by the teleport button, which is the same case, so the guard
-   * is the only thing standing between it and a crash.
-   */
-  const simRoute = (props.simRoute ?? []).length >= 2 ? props.simRoute! : null;
-
-  /**
-   * The route, in a ref the panel refreshes on every render.
-   *
-   * The simulator asks for the route on every fix, and a closure built at click time keeps
-   * serving that render's array for the rest of the session — so a reroute replaced
-   * `route.geometry` and the simulator went on driving the old one while the app followed the
-   * new one. A ref is the only thing that is current without being rebuilt.
-   */
-  const simRouteRef = useRef(simRoute);
-  simRouteRef.current = simRoute;
-  const simFrac = simRoute && simState ? progressFraction(simState, simRoute) : 0;
-  const simEmitted = simState?.emitted ?? 0;
-  const simActive = simState?.active ?? [];
-  const serving = props.provenance
-    ? describeProvenance(props.provenance.used, props.provenance.fellBack)
-    : null;
-  return (
-    <div className="search-root">
-      <div className="top-app-bar">
-        <button className="icon-btn" onClick={props.onBack} aria-label="Back"><IconBack size={ICON.primary} /></button>
-        <h1 ref={props.headingRef} tabIndex={-1} className="screen-title" style={{ ...T.body1m, marginLeft: DP.P2 }}>Settings</h1>
-      </div>
-
-      <div className="settings-body">
-        {props.storageNotice && (
-          // Only rendered when storage actually refused. A permanent warning
-          // about settings not persisting would be noise in the normal case,
-          // and a silent one would be a lie in the private-window case.
-          <div className="hint-card warn" role="status">{props.storageNotice}</div>
-        )}
-        <div className="section-head" style={T.body3m}>Routing</div>
-        {/*
-          A *row that navigates*, not a card.
-
-          This has always been a button and it read as a heading, because
-          everything about it was static text: no chevron, no hover, nothing that
-          distinguishes it from the read-only "Offline map" card directly below it
-          which is a `<div>`. The subtitle says "choose an engine", so a driver
-          reasonably reads it as a label and never taps it.
-
-          A chevron and a hover state are the two cues Google Maps uses on every
-          row that opens something, and they cost one element and one rule. The
-          `result-tail` cluster is reused so the chevron sits on the row's right
-          padding rather than wherever the text happens to end.
-        */}
-        <button className="hint-card settings-row" onClick={props.onEngines} style={{ textAlign: 'left', width: '100%' }}>
-          <span className="settings-row-text">
-            <span style={T.body3m}>
-              {props.selection.preferred === ANY_ONLINE
-                ? ANY_ONLINE_LABEL
-                : PROVIDERS.find((p) => p.id === props.selection.preferred)?.label ?? 'Engine'}
-            </span>
-            <span style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
-              {serving
-                ? `Last route answered by ${serving}`
-                : 'No route requested yet — choose an engine'}
-            </span>
-            <span style={{ ...T.sub3, color: ink.secondary }}>
-              {props.selection.allowFallback
-                ? 'May substitute another engine if this one cannot route'
-                : 'Fails rather than substituting'}
-            </span>
-          </span>
-          <span className="result-tail">
-            <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
-          </span>
-        </button>
-
-        <div className="choice-row" style={{ marginTop: DP.P2 }} role="group" aria-label="Route avoidances">
-          {([
-            ['avoidTolls', 'Avoid tolls'],
-            ['avoidHighways', 'Avoid highways'],
-            ['avoidFerries', 'Avoid ferries'],
-          ] as const).map(([key, label]) => {
-            const on = props.avoidances[key];
-            return (
-              <button
-                key={key}
-                type="button"
-                className={`choice ${on ? 'on' : ''}`}
-                aria-pressed={on}
-                onClick={() => props.setAvoidances({ ...props.avoidances, [key]: !on })}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* ---------------------------- drive simulator ---------------------------- */}
-        {/*
-          A debug control, and the reason it is here rather than buried is that it has to be
-          findable by whoever is trying to reproduce a turn bug — §7 gap 6, where the
-          inference is measurably wrong. It replaces the position source and is off by
-          default; nothing about it is safe on a real road, so it is labelled as much.
-
-          `installSimulator` feeds `navigator.geolocation.watchPosition`, the same seam
-          Playwright's `setGeolocation` uses, so the positions travel the real
-          watchPosition -> offroute -> progress -> guidance chain. Nothing in the app is
-          stubbed, which is the only reason this can find reroute bugs at all.
-        */}
-        <div className="section-head" style={T.body3m}>Drive simulator (debug)</div>
-        <div className="hint-card">
-          <div style={T.body3m}>
-            Replaces the GPS with a car driving a chosen route, so a turn instruction can be
-            checked without going there. Off by default.
-          </div>
-          {simRoute === null ? (
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P2 }}>
-              No route to drive yet — plan one, or preview a route, then come back.
-            </div>
-          ) : (
-            <>
-              <div className="seg" style={{ marginTop: DP.P2 }}>
-                <button
-                  className={simRunning ? 'on' : ''}
-                  data-testid="sim-toggle"
-                  onClick={() => {
-                    if (simRunning) { stopSimulator(); return; }
-                    startSimulator({ route: simRoute, speed: 13, jitter: 2, seed: 1 },
-                      () => simRouteRef.current ?? []);
-                  }}
-                >
-                  {simRunning ? 'Driving' : 'Start'}
-                </button>
-              </div>
-              {simRunning && (
-                <div data-testid="sim-panel" style={{ marginTop: DP.P2 }}>
-                  <label style={{ ...T.sub3, display: 'block' }}>
-                    {`Position along the route: ${Math.round(simFrac * 100)}%`}
-                    <input
-                      type="range" min={0} max={1000} value={Math.round(simFrac * 1000)}
-                      data-testid="sim-scrub"
-                      onChange={(e) => currentSimulator()?.scrubTo(Number(e.target.value) / 1000)}
-                      style={{ width: '100%' }}
-                    />
-                  </label>
-                  <div style={{ display: 'flex', gap: DP.P1, flexWrap: 'wrap', marginTop: DP.P2 }}>
-                    <button className="pill-btn" data-testid="sim-offroute"
-                      onClick={() => currentSimulator()?.fault({ kind: 'off-route', metres: 120 })}>
-                      Wrong exit
-                    </button>
-                    <button className="pill-btn" data-testid="sim-freeze"
-                      onClick={() => currentSimulator()?.fault({ kind: 'freeze', ms: 15_000 })}>
-                      Lose the fix
-                    </button>
-                    <button className="pill-btn" data-testid="sim-stop"
-                      onClick={() => currentSimulator()?.fault({ kind: 'stop', ms: 10_000 })}>
-                      Stop at a light
-                    </button>
-                    <button className="pill-btn" data-testid="sim-teleport"
-                      onClick={() => currentSimulator()?.fault({
-                        kind: 'teleport',
-                        to: [simRoute[0]![0] + 0.5, simRoute[0]![1] + 0.5],
-                      })}>
-                      Wrong side of town
-                    </button>
-                  </div>
-                </div>
-              )}
-                  {/*
-            The fix the app last received — and *only* once it has received one.
-
-            `useLocation` types its `fix` as non-optional and seeds it with
-            `simulatedFix()`, so this was always truthy and the "no position" branch was
-            unreachable: with the simulator delivering nothing, the panel cheerfully reported
-            the Calgary placeholder at 0 km/h as though it had been received from somewhere.
-            An adversarial review found it, and it is exactly the failure this panel exists to
-            diagnose — it was reporting a receipt that had not happened.
-
-            So the claim is `fix.ts` newer than the panel mounted. A device fix that arrives
-            independently would also satisfy it, which is honest: the panel says what the app
-            has, not where it came from.
-          */}
-          <div data-testid="sim-app-fix" style={{ ...T.sub3, color: ink.secondary }}>
-            {simReceivedFix
-              ? `App received ${props.simAppFix!.pos[1].toFixed(4)}, `
-                + `${props.simAppFix!.pos[0].toFixed(4)} at `
-                + `${Math.round(props.simAppFix!.speed * 3.6)} km/h`
-              : 'App has received no position yet'}
-          </div>
-          <div data-testid="sim-state" style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P2 }}>
-            {`${simEmitted} fixes · ${Math.round(simFrac * 100)}% along · `}
-            {`${simActive.length} active fault${simActive.length === 1 ? '' : 's'}`}
-          </div>
-            </>
-          )}
-        </div>
-
-        {/* --------------------------- guidance trace --------------------------- */}
-        {/*
-          §15.5 item 38, and the thing §7 gap 6 has needed for four passes.
-
-          The offline engine supplies no maneuvers, so every turn this app shows is
-          *inferred* — and the inference missed three of seven real ones, invented one and
-          reversed a direction. That was diagnosable only by reimplementing it, because a
-          window it looked at and rejected left no record at all. A missing turn and a
-          spurious turn look identical in the output and are opposite defects.
-
-          So this lists every window, with the two bearings, the signed turn, what was
-          chosen, and for the rejected ones what the number was against. A reviewer asking
-          "why did it miss the roundabout" gets an answer rather than an argument.
-        */}
-        {props.guidanceTrace && (
-          <div className="hint-card" style={{ marginTop: DP.P2 }}>
-            <div style={T.body3m}>
-              {props.guidanceTrace.length > 0
-                ? `Guidance trace — ${summariseTrace(props.guidanceTrace)}`
-                : 'Guidance trace — this route is too short to read turns from'}
-            </div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
-              {props.guidanceTrace.length > 0
-                ? 'Every window the inference looked at, in route order. A window with no '
-                  + 'step is one it considered and rejected.'
-                : 'The inference samples every eighth point and needs eight either side, so '
-                  + 'a route with fewer than 17 points has no window at all. That is a '
-                  + 'different thing from looking and finding nothing, and the Steps screen '
-                  + 'tells the two apart.'}
-            </div>
-            <div data-testid="guidance-trace" style={{ ...T.sub3, marginTop: DP.P2, maxHeight: 220, overflowY: 'auto' }}>
-              {props.guidanceTrace.map((e) => (
-                <div key={e.index} style={{ display: 'flex', gap: DP.P2, paddingBottom: 2 }}>
-                  <span style={{ color: e.kind ? ink.primary : ink.tertiary, minWidth: 116 }}>
-                    {e.kind ?? '— no step —'}
-                  </span>
-                  <span style={{ color: ink.secondary, minWidth: 68 }}>
-                    {`${e.turn > 0 ? '+' : ''}${e.turn.toFixed(1)}°`}
-                  </span>
-                  <span style={{ color: ink.tertiary, flex: 1 }}>
-                    {e.reason ?? `index ${e.index} · ${formatDistance(e.legMetres, props.units)}`}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="section-head" style={T.body3m}>Units</div>
-        <div className="seg">
-          <button className={props.units === 'metric' ? 'on' : ''} onClick={() => props.setUnits('metric')}>Metric</button>
-          <button className={props.units === 'imperial' ? 'on' : ''} onClick={() => props.setUnits('imperial')}>Imperial</button>
-        </div>
-
-        <div className="section-head" style={T.body3m}>Offline map</div>
-        <div className="hint-card">
-          <div style={T.body3m}>
-            {props.dataset ? `${props.dataset.counts.ways.toLocaleString()} ways, ${props.dataset.gaz.length.toLocaleString()} places indexed` : 'No map loaded'}
-          </div>
-          <div style={{ ...T.sub3, color: ink.secondary, margin: `${DP.P1}px 0 ${DP.P3}px` }}>
-            {props.dataset
-              ? `Bounds ${props.dataset.bbox.map((v) => v.toFixed(3)).join(', ')}`
-              : 'Import a .osm extract to enable offline routing and search.'}
-          </div>
-          <div className="region-actions">
-            <button className="text-btn" onClick={props.onImport}>Import .osm or pack</button>
-            <button className="pill-btn" onClick={props.onRegions}>
-              Regions ({props.regionCount})
-            </button>
-          </div>
-        </div>
-        <Suspense fallback={null}><PackServiceSettings /></Suspense>
-      </div>
-    </div>
-  );
-}
 
 /* ---------------------------- ImportScreen -------------------------- */
 
@@ -5621,6 +5164,7 @@ function ImportScreen(props: {
   warn?: string | null;
   onDismissError?: () => void;
   onDismissWarn?: () => void;
+  onDismissDegraded?: () => void;
   onFile: (f: File) => void;
   /** A finished pack flow: land on the map with the region installed. */
   onInstalled: (r: Region) => void;
@@ -5658,7 +5202,10 @@ function ImportScreen(props: {
     if (typeof r === 'function') r(el);
     else if (r && typeof r === 'object') (r as React.MutableRefObject<HTMLHeadingElement | null>).current = el;
   };
-  useEffect(() => { focusQuietly(titleRef.current); }, [view]);
+  useEffect(() => {
+    focusQuietly(titleRef.current);
+    resetScroll();
+  }, [view]);
   /**
    * The last stage reported, kept after the report stops.
    *
@@ -5706,6 +5253,7 @@ function ImportScreen(props: {
       </div>
 
       <div className="settings-body">
+        {props.progress && <ProgressCard progress={props.progress} />}
         {leaveConfirm && (
           <div className="error-card warn" role="alert">
             <div>
@@ -5739,7 +5287,6 @@ function ImportScreen(props: {
         */}
         {view === 'hub' && (
           <>
-            {running && props.progress && <ImportRunCard progress={props.progress} pickedName={pickedName} />}
             <button
               type="button"
               className="continue-card"

@@ -71,7 +71,7 @@ await page.goto(BASE, { waitUntil: 'networkidle' });
 await page.waitForTimeout(2000);
 
 // Load a map so the launcher is in its everyday state.
-const importBtn = await page.$('button:has-text("Import .osm file")');
+const importBtn = await page.$('button.home-chip:has-text("Import")');
 if (importBtn) await importBtn.click();
 await page.waitForTimeout(400);
 const input = await page.$('input[type=file]');
@@ -251,7 +251,7 @@ if (reimport2) {
   );
   await page.waitForTimeout(1000);
 }
-await page.click('.quick-tile:has-text("Regions")');
+await page.click('button.home-chip:has-text("Regions")');
 await page.waitForTimeout(1200);
 const removeBtn = await page.$('button[aria-label^="Remove "]');
 if (removeBtn) {

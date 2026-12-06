@@ -18,18 +18,27 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { applyOverlays, accuracyCircleRing, locationToGeoJSON, type OverlayInputs } from '../src/map/overlays';
+import {
+  applyOverlays,
+  accuracyCircleRing,
+  alternateRoutesToGeoJSON,
+  locationToGeoJSON,
+  pinToGeoJSON,
+  type OverlayInputs,
+} from '../src/map/overlays';
 import type { Map as MLMap } from 'maplibre-gl';
 import { haversineM, type LatLng } from '../src/geo';
 
 const OVERLAY_IDS = [
   'canopy-route',
+  'canopy-route-alts',
   'canopy-route-travelled',
   'canopy-route-traffic',
   'canopy-maneuvers',
   'canopy-reports',
   'canopy-origin',
   'canopy-destination',
+  'canopy-pin',
   'canopy-location',
 ];
 
@@ -166,6 +175,88 @@ describe('applyOverlays skips unchanged data', () => {
     applyOverlays(map, props({ location: A, locationAccuracy: 60 }));
     expect(calls.get('canopy-location')).toBe(2);
     expect(calls.get('canopy-route')).toBe(1);
+  });
+
+  it('skips unchanged alternateRoutes and re-sends only canopy-route-alts on change', () => {
+    const { map, calls } = stubMap();
+    const alts: LatLng[][] = [[A, C], [A, B, C]];
+    applyOverlays(map, props({ route, alternateRoutes: alts }));
+    // Freshly allocated arrays with identical coordinates must not re-send.
+    applyOverlays(map, props({ route, alternateRoutes: [[[...A], [...C]], [[...A], [...B], [...C]]] }));
+    expect(calls.get('canopy-route-alts')).toBe(1);
+    expect(calls.get('canopy-route')).toBe(1);
+    // Changing an alternate route re-sends only canopy-route-alts.
+    applyOverlays(map, props({ route, alternateRoutes: [[B, C]] }));
+    expect(calls.get('canopy-route-alts')).toBe(2);
+    expect(calls.get('canopy-route')).toBe(1);
+    // Clearing alternates re-sends once, then skips repeated clears.
+    applyOverlays(map, props({ route, alternateRoutes: null }));
+    applyOverlays(map, props({ route, alternateRoutes: [] }));
+    expect(calls.get('canopy-route-alts')).toBe(3);
+  });
+
+  it('skips unchanged selectedPin and re-sends only canopy-pin on change', () => {
+    const { map, calls } = stubMap();
+    applyOverlays(map, props({ route, selectedPin: [12.5, 60.0] }));
+    applyOverlays(map, props({ route, selectedPin: [12.5, 60.0] }));
+    expect(calls.get('canopy-pin')).toBe(1);
+    expect(calls.get('canopy-route')).toBe(1);
+    applyOverlays(map, props({ route, selectedPin: [12.5012, 60.0009] }));
+    expect(calls.get('canopy-pin')).toBe(2);
+    expect(calls.get('canopy-route')).toBe(1);
+    applyOverlays(map, props({ route, selectedPin: null }));
+    applyOverlays(map, props({ route, selectedPin: null }));
+    expect(calls.get('canopy-pin')).toBe(3);
+  });
+});
+
+describe('alternateRoutesToGeoJSON', () => {
+  it('returns an empty FeatureCollection for null, undefined, or empty input', () => {
+    expect(alternateRoutesToGeoJSON(null)).toEqual({ type: 'FeatureCollection', features: [] });
+    expect(alternateRoutesToGeoJSON(undefined)).toEqual({ type: 'FeatureCollection', features: [] });
+    expect(alternateRoutesToGeoJSON([])).toEqual({ type: 'FeatureCollection', features: [] });
+  });
+
+  it('emits one LineString feature per route with its array index in properties', () => {
+    const fc = alternateRoutesToGeoJSON([[A, B], [A, C]]);
+    expect(fc.features).toHaveLength(2);
+    expect(fc.features[0]).toEqual({
+      type: 'Feature',
+      properties: { index: 0 },
+      geometry: { type: 'LineString', coordinates: [A, B] },
+    });
+    expect(fc.features[1]).toEqual({
+      type: 'Feature',
+      properties: { index: 1 },
+      geometry: { type: 'LineString', coordinates: [A, C] },
+    });
+  });
+
+  it('skips degenerate routes with fewer than 2 points while preserving original indices', () => {
+    const fc = alternateRoutesToGeoJSON([[A], [B, C]]);
+    expect(fc.features).toHaveLength(1);
+    expect(fc.features[0].properties).toEqual({ index: 1 });
+  });
+});
+
+describe('pinToGeoJSON', () => {
+  it('returns an empty FeatureCollection when no pin is selected', () => {
+    expect(pinToGeoJSON(null)).toEqual({ type: 'FeatureCollection', features: [] });
+    expect(pinToGeoJSON(undefined)).toEqual({ type: 'FeatureCollection', features: [] });
+  });
+
+  it('emits a single Point feature for the selected pin', () => {
+    const fc = pinToGeoJSON(B);
+    expect(fc).toEqual({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: {},
+          geometry: { type: 'Point', coordinates: B },
+        },
+      ],
+    });
   });
 });
 

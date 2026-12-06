@@ -175,7 +175,7 @@ try {
   await bundleE2e(browser, BASE, __dirname, check);
 
   console.log('\nimport');
-  await page.click('text=Import .osm or routing pack');
+  await page.click('button.home-chip:has-text("Import")');
   await page.waitForTimeout(600);
   // The import hub routes raw extracts behind their deprecated entry; this
   // section imports the raw fixture on purpose, so go through it.
@@ -851,7 +851,7 @@ console.log('\ndrive simulator');
   console.log('\nregions');
   await page.goto(BASE, { waitUntil: 'networkidle' });
   await page.waitForTimeout(2500);
-  const regionTile = await page.$('.quick-tile:has-text("Regions")');
+  const regionTile = await page.$('button.home-chip:has-text("Regions")');
   check('regions tile on home', !!regionTile);
   if (regionTile) {
     await regionTile.click();
@@ -947,7 +947,7 @@ console.log('\ndrive simulator');
   console.log('\ncatalogue probe');
   await page.goto(BASE, { waitUntil: 'networkidle' });
   await page.waitForTimeout(2500);
-  const regionTile2 = await page.$('.quick-tile:has-text("Regions")');
+  const regionTile2 = await page.$('button.home-chip:has-text("Regions")');
   if (regionTile2) {
     await regionTile2.click();
     // Wait for the probe to settle, rather than sleeping — and poll for the
@@ -1170,8 +1170,8 @@ console.log('\ndrive simulator');
     // machine the Regions screen may not be mounted yet and the *next* check would FAIL
     // naming the app -- §2.3's exact defect, and its own fix list says "every sleep became
     // a wait". Two sleeps sat eighteen lines above the comment saying so.
-    await guardPage.waitForSelector('.quick-tile:has-text("Regions")', { timeout: 20000 });
-    await guardPage.click('.quick-tile:has-text("Regions")');
+    await guardPage.waitForSelector('button.home-chip:has-text("Regions")', { timeout: 20000 });
+    await guardPage.click('button.home-chip:has-text("Regions")');
     await guardPage.waitForSelector('input[type=file]', { state: 'attached', timeout: 20000 });
     {
       const seen = await guardPage.evaluate(() => navigator.deviceMemory);
@@ -1415,7 +1415,7 @@ console.log('\ndrive simulator');
   {
     await page.goto(BASE, { waitUntil: 'networkidle' });
     await page.waitForTimeout(2000);
-    await page.click('.quick-tile:has-text("Regions")');
+    await page.click('button.home-chip:has-text("Regions")');
     // `state: 'attached'`, not the default `visible`. The file input is deliberately
     // `hidden` -- it exists for the button's programmatic click and for automation, and
     // §11.2 keeps the visible control the only tab stop. A `visible` wait therefore

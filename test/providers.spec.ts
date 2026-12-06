@@ -756,4 +756,71 @@ describe('resolveRoute — the two offline sources', () => {
       avoidFerries: true,
     }));
   });
+
+  it('forwards waypoints, costing, and alternates to both online Valhalla and local-valhalla', async () => {
+    const waypoints: LatLng[] = [[0.005, 0.001]];
+    respondOnline();
+    await resolveRoute(
+      {
+        from: FROM,
+        to: TO,
+        waypoints,
+        costing: 'pedestrian',
+        alternates: 2,
+        provider: 'valhalla-fossgis',
+        plan: ['valhalla-fossgis'],
+      },
+      null,
+      {},
+    );
+    const b = body();
+    expect(b.locations).toEqual([
+      { lat: FROM[1], lon: FROM[0], type: 'break' },
+      { lat: waypoints[0][1], lon: waypoints[0][0], type: 'break' },
+      { lat: TO[1], lon: TO[0], type: 'break' },
+    ]);
+    expect(b.costing).toBe('pedestrian');
+    // Valhalla only supports alternates on 2-location routes (without waypoints).
+    expect(b.alternates).toBeUndefined();
+    expect(b.costing_options).toBeUndefined();
+
+    // Without waypoints, alternates is forwarded to online Valhalla.
+    fetchMock.mockClear();
+    respondOnline();
+    await resolveRoute(
+      {
+        from: FROM,
+        to: TO,
+        costing: 'pedestrian',
+        alternates: 2,
+        provider: 'valhalla-fossgis',
+        plan: ['valhalla-fossgis'],
+      },
+      null,
+      {},
+    );
+    expect(body().alternates).toBe(2);
+
+    const localRoute = vi.fn(async () => packRoute());
+    await resolveRoute(
+      {
+        from: FROM,
+        to: TO,
+        waypoints,
+        costing: 'bicycle',
+        alternates: 1,
+        provider: 'local-valhalla',
+        plan: ['local-valhalla'],
+      },
+      null,
+      {},
+      undefined,
+      stubLocal({ route: localRoute }),
+    );
+    expect(localRoute).toHaveBeenCalledWith(expect.objectContaining({
+      waypoints,
+      costing: 'bicycle',
+      alternates: 1,
+    }));
+  });
 });

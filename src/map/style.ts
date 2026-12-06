@@ -365,6 +365,22 @@ export function navOverlays(): LayerDef[] {
       paint: { 'line-color': gmaps.routeTravelled, 'line-width': 3, 'line-dasharray': [2, 2] },
     },
 
+    // --- alternative routes (drawn below the primary route) ---
+    {
+      id: 'canopy-route-alts-casing',
+      type: 'line',
+      source: 'canopy-route-alts',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#2B3540', 'line-width': ROUTE_CASING_WIDTH, 'line-opacity': 0.8 },
+    },
+    {
+      id: 'canopy-route-alts-line',
+      type: 'line',
+      source: 'canopy-route-alts',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#6E8296', 'line-width': ROUTE_LINE_WIDTH, 'line-opacity': 0.85 },
+    },
+
     // --- route casing ---
     {
       id: 'canopy-route-casing',
@@ -487,6 +503,29 @@ export function navOverlays(): LayerDef[] {
         'circle-color': gmaps.originDot,
         'circle-stroke-color': NIGHT.land,
         'circle-stroke-width': 2,
+      },
+    },
+
+    // --- dropped / selected pin ---
+    {
+      id: 'canopy-pin-halo',
+      type: 'circle',
+      source: 'canopy-pin',
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 11, 14, 18, 18, 26],
+        'circle-color': gmaps.originDot,
+        'circle-opacity': 0.24,
+      },
+    },
+    {
+      id: 'canopy-pin',
+      type: 'circle',
+      source: 'canopy-pin',
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 6, 14, 9.5, 18, 13],
+        'circle-color': gmaps.originDot,
+        'circle-stroke-color': '#FFFFFF',
+        'circle-stroke-width': 2.5,
       },
     },
   ];
@@ -715,6 +754,7 @@ export const OSM_ATTRIBUTION =
 export function overlaySources(): Record<string, unknown> {
   return {
     'canopy-route': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
+    'canopy-route-alts': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
     'canopy-route-travelled': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
     // The tint is its own source so a stretch of road can carry a `level`
     // without every other feature having to pretend to be a road.
@@ -725,6 +765,7 @@ export function overlaySources(): Record<string, unknown> {
     'canopy-reports': { type: 'geojson', data: EMPTY },
     'canopy-origin': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
     'canopy-destination': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
+    'canopy-pin': { type: 'geojson', data: EMPTY },
     'canopy-location': { type: 'geojson', data: EMPTY },
     'canopy-avoid': { type: 'geojson', data: EMPTY },
     'canopy-osm': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },

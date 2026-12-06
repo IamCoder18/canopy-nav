@@ -56,6 +56,11 @@ export function isMajorManeuver(type: number): boolean {
   return MAJOR_TYPES.has(type);
 }
 
+export interface LaneGuidance {
+  directions: string[];
+  active: boolean;
+}
+
 export interface LegStep {
   icon: Kind;
   major: boolean;
@@ -72,6 +77,51 @@ export interface LegStep {
   /** Spoken pre-transition prompt from Valhalla, when provided. */
   verbalInstruction?: string;
   roundaboutExits?: number;
+  /** Turn-lane guidance for this maneuver, when provided. */
+  lanes?: LaneGuidance[];
+  /** Posted speed limit in km/h for this step, when provided. */
+  speedLimitKph?: number;
+}
+
+/**
+ * Normalize Valhalla / turn-by-turn lane arrays into `{ directions, active }[]`.
+ *
+ * Accepts either Valhalla's `directions` + `active` / `state` shape or
+ * OSRM/Mapbox-style `indications` + `valid` objects. Malformed or non-array
+ * inputs gracefully return an empty array.
+ */
+export function parseLanes(raw: unknown): LaneGuidance[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LaneGuidance[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawDirs = Array.isArray(obj.directions)
+      ? obj.directions
+      : Array.isArray(obj.indications)
+        ? obj.indications
+        : typeof obj.direction === 'string'
+          ? [obj.direction]
+          : null;
+    if (!rawDirs) continue;
+    const directions = rawDirs
+      .filter((d): d is string => typeof d === 'string')
+      .map((d) => d.trim())
+      .filter((d) => d.length > 0);
+    if (directions.length === 0) continue;
+
+    let active = false;
+    if (typeof obj.active === 'boolean') {
+      active = obj.active;
+    } else if (typeof obj.valid === 'boolean') {
+      active = obj.valid;
+    } else if (typeof obj.state === 'string') {
+      const s = obj.state.trim().toLowerCase();
+      active = s === 'active' || s === 'valid';
+    }
+    out.push({ directions, active });
+  }
+  return out;
 }
 
 /** Road-shield text (e.g. "I-95"), as Valhalla returns it. */

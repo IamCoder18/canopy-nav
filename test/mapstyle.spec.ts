@@ -143,6 +143,22 @@ describe('layer ordering', () => {
   it('background is first, so nothing is drawn under it', () => {
     expect(style.layers[0].id).toBe('bg');
   });
+
+  it('draws alternative routes below the primary route and the selected pin above routes', () => {
+    const ids = overlays().map((l) => l.id);
+    const altCasing = ids.indexOf('canopy-route-alts-casing');
+    const altLine = ids.indexOf('canopy-route-alts-line');
+    const routeCasing = ids.indexOf('canopy-route-casing');
+    const routeLine = ids.indexOf('canopy-route');
+    const pinHalo = ids.indexOf('canopy-pin-halo');
+    const pin = ids.indexOf('canopy-pin');
+    expect([altCasing, altLine, routeCasing, routeLine, pinHalo, pin].every((i) => i >= 0)).toBe(true);
+    expect(altCasing).toBeLessThan(altLine);
+    expect(altLine).toBeLessThan(routeCasing);
+    expect(routeCasing).toBeLessThan(routeLine);
+    expect(routeLine).toBeLessThan(pinHalo);
+    expect(pinHalo).toBeLessThan(pin);
+  });
 });
 
 /*

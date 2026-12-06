@@ -110,9 +110,13 @@ export const LOCAL_ENGINES: readonly ProviderId[] = ['local-valhalla', 'local'];
 export interface RouteRequest extends RouteAvoidances {
   from: LatLng;
   to: LatLng;
+  /** Optional intermediate stopovers inserted between `from` and `to`. */
+  waypoints?: LatLng[];
   costing?: Costing;
   units?: 'km' | 'miles';
   avoid?: LatLng[][];
+  /** Ask the provider for up to N genuinely distinct alternate paths. */
+  alternates?: number;
   provider: ProviderId;
   /**
    * Ordered engines to try, best first.
@@ -372,9 +376,11 @@ export async function resolveRoute(
             {
               from: req.from,
               to: req.to,
+              ...(req.waypoints !== undefined ? { waypoints: req.waypoints } : {}),
               costing: req.costing,
               units,
               avoid: req.avoid,
+              ...(req.alternates !== undefined ? { alternates: req.alternates } : {}),
               ...(req.avoidTolls !== undefined ? { avoidTolls: req.avoidTolls } : {}),
               ...(req.avoidHighways !== undefined ? { avoidHighways: req.avoidHighways } : {}),
               ...(req.avoidFerries !== undefined ? { avoidFerries: req.avoidFerries } : {}),
@@ -438,9 +444,11 @@ export async function resolveRoute(
           const route = await local.route({
             from: req.from,
             to: req.to,
+            ...(req.waypoints !== undefined ? { waypoints: req.waypoints } : {}),
             costing: req.costing,
             units,
             avoid: req.avoid,
+            ...(req.alternates !== undefined ? { alternates: req.alternates } : {}),
             ...(req.avoidTolls !== undefined ? { avoidTolls: req.avoidTolls } : {}),
             ...(req.avoidHighways !== undefined ? { avoidHighways: req.avoidHighways } : {}),
             ...(req.avoidFerries !== undefined ? { avoidFerries: req.avoidFerries } : {}),

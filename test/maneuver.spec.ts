@@ -4,6 +4,8 @@ import {
   exitToOf,
   spokenInstructionOf,
   shortInstruction,
+  parseLanes,
+  type LegStep,
 } from '../src/nav/maneuver';
 
 describe('shieldOf', () => {
@@ -67,5 +69,75 @@ describe('spokenInstructionOf', () => {
         verbal_pre_transition_instruction: '   ',
       }),
     ).toBe('Take exit 12.');
+  });
+});
+
+describe('parseLanes', () => {
+  it('normalizes Valhalla directions/active lane objects', () => {
+    expect(
+      parseLanes([
+        { directions: ['left'], active: true },
+        { directions: ['through', 'right'], active: false },
+      ]),
+    ).toEqual([
+      { directions: ['left'], active: true },
+      { directions: ['through', 'right'], active: false },
+    ]);
+  });
+
+  it('normalizes OSRM/Mapbox indications/valid and state-based lanes', () => {
+    expect(
+      parseLanes([
+        { indications: ['slight_left', 'through'], valid: true },
+        { indications: ['right'], valid: false },
+      ]),
+    ).toEqual([
+      { directions: ['slight_left', 'through'], active: true },
+      { directions: ['right'], active: false },
+    ]);
+
+    expect(
+      parseLanes([
+        { directions: ['straight'], state: 'active' },
+        { directions: ['right'], state: 'invalid' },
+        { direction: 'left', state: 'valid' },
+      ]),
+    ).toEqual([
+      { directions: ['straight'], active: true },
+      { directions: ['right'], active: false },
+      { directions: ['left'], active: true },
+    ]);
+  });
+
+  it('returns an empty array for non-arrays and skips malformed entries', () => {
+    expect(parseLanes(undefined)).toEqual([]);
+    expect(parseLanes(null)).toEqual([]);
+    expect(parseLanes('left')).toEqual([]);
+    expect(parseLanes({})).toEqual([]);
+    expect(
+      parseLanes([
+        null,
+        42,
+        {},
+        { directions: [] },
+        { directions: ['  ', 123] },
+        { directions: [' left '], active: true },
+      ]),
+    ).toEqual([{ directions: ['left'], active: true }]);
+  });
+
+  it('allows optional lanes and speedLimitKph on LegStep', () => {
+    const step: LegStep = {
+      icon: 'right',
+      major: false,
+      title: 'Turn right onto Main St',
+      distanceLabel: '200 m',
+      distanceMeters: 200,
+      shapeIndex: 2,
+      lanes: parseLanes([{ directions: ['right'], active: true }]),
+      speedLimitKph: 50,
+    };
+    expect(step.lanes).toEqual([{ directions: ['right'], active: true }]);
+    expect(step.speedLimitKph).toBe(50);
   });
 });

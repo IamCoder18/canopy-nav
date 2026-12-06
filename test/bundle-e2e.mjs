@@ -9,7 +9,7 @@ export async function bundleE2e(browser, base, testDir, check) {
   await page.route('**/*',(route) => new URL(route.request().url()).origin === new URL(base).origin ? route.continue() : route.abort());
   try {
     await page.goto(base,{waitUntil:'domcontentloaded'});
-    await page.getByText('Import .osm or routing pack',{exact:true}).first().click();
+    await page.locator('button.home-chip:has-text("Import")').first().click();
     // The import hub: a bundle is a pack, so it comes in through "Import a
     // pack" — the button (not the identically-titled heading above it).
     await page.getByRole('button',{name:'Import a pack'}).click();

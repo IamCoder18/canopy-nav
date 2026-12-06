@@ -37,6 +37,7 @@ export const SETTINGS_KEYS = {
   recents: `${PREFIX}recents`,
   avoidances: `${PREFIX}avoidances`,
   audioMode: `${PREFIX}audioMode`,
+  oobeDone: 'canopy.oobe.done',
 } as const;
 
 /** The fallback policy is part of the engine selection object. */
@@ -575,4 +576,25 @@ export function writeAudioMode(
   store: Store | null = defaultStore(),
 ): string | null {
   return persist(store, SETTINGS_KEYS.audioMode, value);
+}
+
+/* ----------------------------- first-run OOBE ---------------------------- */
+
+export function readOobeDone(store: Store | null = defaultStore()): boolean {
+  if (typeof navigator !== 'undefined' && navigator.webdriver === true) {
+    return true;
+  }
+  const raw = safeGet(store, SETTINGS_KEYS.oobeDone);
+  return raw === '1' || raw === 'true';
+}
+
+export function writeOobeDone(
+  done: boolean,
+  store: Store | null = defaultStore(),
+): void {
+  if (done) {
+    persist(store, SETTINGS_KEYS.oobeDone, '1');
+  } else {
+    clear(SETTINGS_KEYS.oobeDone, store);
+  }
 }

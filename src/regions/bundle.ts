@@ -6,6 +6,12 @@ import { savePack, deletePack } from './packstore';
 import { putArtifact, getArtifact, deleteArtifacts } from './artifactstore';
 import { bundleRecords, writeBundleRecord } from './bundlestore';
 
+export interface BundleProgress {
+  stage: string;
+  pct: number;
+}
+const yieldFrame = () => new Promise<void>((r) => setTimeout(r, 0));
+
 export interface BundleArtifact {
   name: string; role: 'routing' | 'search' | 'basemap'; format: string; bytes: number; sha256: string;
   'content-type': string; tiles?: number; entries?: number; minzoom?: number; maxzoom?: number;
@@ -44,23 +50,68 @@ export async function diskGate(manifest: BundleManifest): Promise<void> {
   // Artifacts are unpacked once; no retained compressed transport archive.
   if (quota != null && quota - (usage ?? 0) < needed) throw new Error(`Not enough storage for this bundle (${Math.ceil(needed / 1048576)} MB needed). Remove a region first.`);
 }
-export async function loadGazetteer(blob: Blob): Promise<GazEntry[]> {
+export async function loadGazetteer(blob: Blob, onProgress?: (loaded: number) => void): Promise<GazEntry[]> {
   const reader = blob.stream().pipeThrough(new DecompressionStream('gzip')).pipeThrough(new TextDecoderStream()).getReader();
   const entries: GazEntry[] = []; let pending = ''; const ids = new Set<string>();
+  let linesSinceReport = 0;
+  let linesSinceYield = 0;
   const line = (s: string) => {
     if (!s.trim()) return;
     const e = JSON.parse(s) as GazEntry & { type: string; id: string };
     if (!e || ['city','state','country','street'].some((k) => e[k as keyof GazEntry] != null && typeof e[k as keyof GazEntry] !== 'string')) throw new Error('Invalid gazetteer context');
     if (!/^(node|way|relation)\/-?\d+$/.test(e.id) || typeof e.name !== 'string' || !Number.isFinite(e.lat) || !Number.isFinite(e.lon) || Math.abs(e.lat) > 90 || Math.abs(e.lon) > 180 || typeof e.type !== 'string' || typeof e.osm !== 'string' || typeof e.importance !== 'number' || e.importance < 0 || e.importance > 1 || !Array.isArray(e.alt) || e.alt.some((a) => typeof a !== 'string') || (e.house != null && typeof e.house !== 'string')) throw new Error('Invalid gazetteer entry');
-    if (!ids.has(e.id)) { ids.add(e.id); entries.push({ ...e, cat: e.type === 'poi' ? e.osm.split('/')[1] : e.type === 'house' ? 'address' : e.type, rank: e.importance * 100 }); }
+    if (!ids.has(e.id)) {
+      ids.add(e.id);
+      entries.push({ ...e, cat: e.type === 'poi' ? e.osm.split('/')[1] : e.type === 'house' ? 'address' : e.type, rank: e.importance * 100 });
+      linesSinceReport++;
+      linesSinceYield++;
+    }
   };
-  try { for (;;) { const { value, done } = await reader.read(); if (done) break; pending += value; let at; while ((at = pending.indexOf('\n')) >= 0) { line(pending.slice(0,at)); pending = pending.slice(at + 1); } if (pending.length > 1024 * 1024) throw new Error('Gazetteer line is too large'); } line(pending); }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending += value;
+      let at;
+      while ((at = pending.indexOf('\n')) >= 0) {
+        line(pending.slice(0, at));
+        pending = pending.slice(at + 1);
+        if (onProgress && linesSinceReport >= 500) {
+          linesSinceReport = 0;
+          onProgress(entries.length);
+        }
+        if (linesSinceYield >= 4000) {
+          linesSinceYield = 0;
+          await yieldFrame();
+        }
+      }
+      if (pending.length > 1024 * 1024) throw new Error('Gazetteer line is too large');
+      if (onProgress && linesSinceReport > 0) {
+        linesSinceReport = 0;
+        onProgress(entries.length);
+      }
+    }
+    line(pending);
+    onProgress?.(entries.length);
+  }
   finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   return entries;
 }
 /** Strict streaming ustar reader: checksum, bounds, paths and duplicate checks.
  * At most one artifact is buffered for WebCrypto; no whole-bundle inflate. */
-export async function unpackBundle(blob: Blob): Promise<{ manifest: BundleManifest; artifacts: Map<string, Blob> }> {
+export async function unpackBundle(blob: Blob, onProgress?: (p: BundleProgress) => void): Promise<{ manifest: BundleManifest; artifacts: Map<string, Blob> }> {
+  let lastPct = -1;
+  let lastStage = '';
+  const emit = (stage: string, pct: number) => {
+    if (!onProgress) return;
+    const clamped = Math.max(lastPct, Math.min(100, Math.round(pct)));
+    if (clamped === lastPct && stage === lastStage) return;
+    lastPct = clamped;
+    lastStage = stage;
+    onProgress({ stage, pct: clamped });
+  };
+  emit('Opening bundle…', 0);
+  await yieldFrame();
   const reader = blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
   let chunk = new Uint8Array(0), offset = 0;
   async function take(n: number): Promise<Uint8Array> {
@@ -71,6 +122,8 @@ export async function unpackBundle(blob: Blob): Promise<{ manifest: BundleManife
     } return result;
   }
   const artifacts = new Map<string, Blob>(); let manifest: BundleManifest | null = null;
+  let totalBytes = 1;
+  let doneBytes = 0;
   const text = (b: Uint8Array) => new TextDecoder().decode(b).replace(/\0.*$/s, '');
   try {
     for (;;) {
@@ -82,14 +135,28 @@ export async function unpackBundle(blob: Blob): Promise<{ manifest: BundleManife
       if (name === 'manifest.json') {
         if (manifest || artifacts.size || size > 1024 * 1024) throw new Error('Manifest must be the first bundle entry');
         manifest = validateManifest(JSON.parse(new TextDecoder().decode(await take(size)))); await diskGate(manifest);
+        totalBytes = Math.max(1, manifest.artifacts.reduce((n, a) => n + a.bytes, 0));
       } else {
         const a = manifest?.artifacts.find((a) => a.name === name);
         if (!a || a.bytes !== size) throw new Error('Unexpected artifact or size mismatch');
-        const parts: ArrayBuffer[] = []; let left = size;
-        while (left) { const b = await take(Math.min(left,1024 * 1024)); parts.push(b.buffer as ArrayBuffer); left -= b.length; }
+        const stage = `Verifying ${name}…`;
+        const artifactStart = doneBytes;
+        emit(stage, 11 + (artifactStart / totalBytes) * 89);
+        await yieldFrame();
+        const parts: ArrayBuffer[] = []; let left = size; let readInArtifact = 0;
+        while (left) {
+          const b = await take(Math.min(left, 1024 * 1024));
+          parts.push(b.buffer as ArrayBuffer);
+          left -= b.length;
+          readInArtifact += b.length;
+          emit(stage, 11 + ((artifactStart + readInArtifact * 0.85) / totalBytes) * 89);
+        }
         const file = new Blob(parts);
+        parts.length = 0;
         const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].map((b) => b.toString(16).padStart(2,'0')).join('');
         if (hash !== a.sha256) throw new Error(`Checksum mismatch for ${name}`);
+        doneBytes += size;
+        emit(stage, 11 + (doneBytes / totalBytes) * 89);
         artifacts.set(name,file);
       }
       if (size % 512) await take(512 - size % 512);
@@ -98,18 +165,45 @@ export async function unpackBundle(blob: Blob): Promise<{ manifest: BundleManife
     if (chunk.subarray(offset).some((b) => b !== 0)) throw new Error('Trailing data in bundle');
     for (;;) { const r = await reader.read(); if (r.done) break; if (r.value.some((b) => b !== 0)) throw new Error('Trailing data in bundle'); }
     if (!manifest || artifacts.size !== 3) throw new Error('Incomplete bundle');
+    emit(lastStage || 'Verifying bundle…', 100);
     return { manifest, artifacts };
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 function metadata(m: BundleManifest, id: string, gaz: GazEntry[]): { meta: RegionMeta; dataset: OsmDataset } {
   return { meta: { id, name: m.region.name, code: 'service', bbox: m.region.bbox, counts: m.region.counts, bytes: m.artifacts.reduce((n,a) => n+a.bytes,0), loadedAt: Date.parse(m.build.created), gazetteerSize: gaz.length, buildId: m.build.id, inputHashes: m.inputs.map((i) => i.sha256) }, dataset: { gaz, bbox: m.region.bbox, counts: m.region.counts, roads: [], water: [], green: [], basemap: id, buildId: m.build.id } };
 }
-export async function importBundle(blob: Blob): Promise<Region> {
-  const { manifest: m, artifacts } = await unpackBundle(blob);
+export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) => void): Promise<Region> {
+  let lastPct = -1;
+  let lastStage = '';
+  const emit = (stage: string, pct: number) => {
+    if (!onProgress) return;
+    const clamped = Math.max(lastPct, Math.min(100, Math.round(pct)));
+    if (clamped === lastPct && stage === lastStage) return;
+    lastPct = clamped;
+    lastStage = stage;
+    onProgress({ stage, pct: clamped });
+  };
+  const { manifest: m, artifacts } = await unpackBundle(
+    blob,
+    onProgress ? (p) => emit(p.stage, p.pct * 0.45) : undefined,
+  );
   const { regionLib } = await import('./store');
   // Unique generation key: failed replacements cannot corrupt installed files.
   const id = `service-${m.build.id}-${crypto.randomUUID()}`;
-  const gaz = await loadGazetteer(artifacts.get('search.gazetteer.jsonl.gz')!);
+  emit('Loading search index…', 45);
+  await yieldFrame();
+  const expectedEntries = m.artifacts.find((a) => a.name === 'search.gazetteer.jsonl.gz')?.entries;
+  const gaz = await loadGazetteer(
+    artifacts.get('search.gazetteer.jsonl.gz')!,
+    onProgress
+      ? (loaded) => {
+          const frac = typeof expectedEntries === 'number' && Number.isFinite(expectedEntries) && expectedEntries > 0
+            ? Math.min(1, loaded / expectedEntries)
+            : loaded / (loaded + 5000);
+          emit('Loading search index…', 45 + frac * 20);
+        }
+      : undefined,
+  );
   const data = await artifacts.get('routing.valhalla.tar')!.arrayBuffer();
   const bytes = new Uint8Array(data);
   const tiles = parseTarIndex((into, at) => { const b = bytes.subarray(at,at+into.length); into.set(b); return b.length; },bytes.length).filter((e) => /^\d+\/(?:\d+\/)*\d+\.gph$/.test(e.name)).length;
@@ -117,14 +211,23 @@ export async function importBundle(blob: Blob): Promise<Region> {
   const map = new Uint8Array(await artifacts.get('map.pmtiles')!.slice(0,127).arrayBuffer());
   if (new TextDecoder().decode(map.subarray(0,7)) !== 'PMTiles' || map[7] !== 3 || map[99] !== 1) throw new Error('Unsupported map archive');
   const info = { bytes: data.byteLength, tiles, buildId: m.build.id, inputHashes: m.inputs.map((i) => i.sha256) };
+  emit('Saving offline map & pack…', 65);
+  await yieldFrame();
   try {
     await putArtifact(id,'search.gazetteer.jsonl.gz',artifacts.get('search.gazetteer.jsonl.gz')!);
+    emit('Saving offline map & pack…', 70);
     await putArtifact(id,'map.pmtiles',artifacts.get('map.pmtiles')!);
+    emit('Saving offline map & pack…', 77);
     await savePack(id,data,info);
+    emit('Mounting routing engine…', 85);
+    await yieldFrame();
     await getLocalValhalla().mount(id,data);
+    emit('Mounting routing engine…', 95);
     await writeBundleRecord({ id, manifest: m }, id);
     const { meta, dataset } = metadata(m,id,gaz);
-    const region = regionLib.add(meta,dataset); regionLib.setPack(id,info); return region;
+    const region = regionLib.add(meta,dataset); regionLib.setPack(id,info);
+    emit('Mounting routing engine…', 100);
+    return region;
   } catch (e) {
     await Promise.allSettled([getLocalValhalla().unmount(id),deleteArtifacts(id),deletePack(id),writeBundleRecord(null,id)]); throw e;
   }
