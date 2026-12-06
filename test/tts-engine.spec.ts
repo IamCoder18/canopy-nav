@@ -317,6 +317,18 @@ describe('priming', () => {
     await vi.waitFor(() => expect(engine.pendingPrimed).toBe(0), { timeout: 5000 });
   });
 
+  it('primes all clauses of a multi-clause prompt so speaking hits the cache for every clause', async () => {
+    const { engine, session } = makeEngine();
+    engine.prime([{ text: 'Turn left onto Main Street. Then arrive.', emotion: 'neutral' }]);
+    await vi.waitFor(() => expect(engine.cacheSize).toBe(2));
+    expect(session.runs).toBe(2);
+
+    const state = await speak(engine, { text: 'Turn left onto Main Street. Then arrive.', emotion: 'neutral' });
+    expect(state.ended).toBe(true);
+    // Both clauses were primed — zero live synthesis runs.
+    expect(session.runs).toBe(2);
+  });
+
   it('replaces its queue when the route changes', () => {
     const { engine } = makeEngine();
     engine.prime([{ text: 'Old route prompt.' }]);

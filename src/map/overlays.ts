@@ -10,7 +10,7 @@
  */
 
 import type { GeoJSONSource, Map as MLMap } from 'maplibre-gl';
-import type { LatLng } from '../geo';
+import { destinationPoint, type LatLng } from '../geo';
 import type { TrafficLevel } from '../nav/traffic';
 import type { OsmDataset } from '../osm/engine.worker';
 import {
@@ -27,6 +27,9 @@ export interface TrafficOverlay {
   /** The road coordinates this level applies to. */
   path: LatLng[];
 }
+
+/** A live position: either a plain `[lon, lat]` or a fix carrying horizontal accuracy in metres. */
+export type LocationInput = LatLng | { pos: LatLng; accuracy?: number | null } | null;
 
 /**
  * The overlay inputs `applyOverlays` reads.
@@ -46,7 +49,9 @@ export interface OverlayInputs {
   traffic?: TrafficOverlay[];
   origin: LatLng | null;
   destination: LatLng | null;
-  location: LatLng | null;
+  location: LocationInput;
+  /** Optional horizontal GPS accuracy in metres, for a true-scale accuracy ring. */
+  locationAccuracy?: number | null;
   /** Turn-by-turn points to dot along the route. */
   maneuverPoints: LatLng[];
   /** The driver's own reports, marked where they were made. */
@@ -175,8 +180,62 @@ export function applyOverlays(m: MLMap, p: OverlayInputs) {
   set('canopy-origin', origin, () => pointsToGeoJSON(origin));
   const destination = p.destination ? [p.destination] : [];
   set('canopy-destination', destination, () => pointsToGeoJSON(destination));
-  const location = p.location ? [p.location] : [];
-  set('canopy-location', location, () => pointsToGeoJSON(location));
+  const resolvedLoc = resolveLocation(p.location, p.locationAccuracy);
+  const locationKey = resolvedLoc ? [resolvedLoc.pos, resolvedLoc.accuracy] : [];
+  set('canopy-location', locationKey, () => locationToGeoJSON(p.location, p.locationAccuracy));
+}
+
+function resolveLocation(
+  loc: LocationInput,
+  accuracyProp?: number | null,
+): { pos: LatLng; accuracy: number | null } | null {
+  if (!loc) return null;
+  const pos = Array.isArray(loc) ? loc : loc.pos;
+  const rawAcc = Array.isArray(loc) ? accuracyProp : (loc.accuracy ?? accuracyProp);
+  const accuracy =
+    typeof rawAcc === 'number' && Number.isFinite(rawAcc) && rawAcc > 0 ? rawAcc : null;
+  return { pos, accuracy };
+}
+
+/** Closed geodesic circle ring around `center` with radius `radiusM` metres. */
+export function accuracyCircleRing(center: LatLng, radiusM: number, steps = 48): LatLng[] {
+  const ring: LatLng[] = [];
+  for (let i = 0; i < steps; i++) {
+    ring.push(destinationPoint(center, (i / steps) * 360, radiusM));
+  }
+  ring.push(ring[0]);
+  return ring;
+}
+
+/**
+ * GeoJSON for the live location puck and, when horizontal accuracy in metres is
+ * available, a true-scale geodesic accuracy polygon.
+ */
+export function locationToGeoJSON(
+  loc: LocationInput,
+  accuracyProp?: number | null,
+): GeoJSON.FeatureCollection {
+  const resolved = resolveLocation(loc, accuracyProp);
+  if (!resolved) return { type: 'FeatureCollection', features: [] };
+  const { pos, accuracy } = resolved;
+  const features: GeoJSON.Feature[] = [
+    {
+      type: 'Feature',
+      properties: accuracy !== null ? { accuracy } : {},
+      geometry: { type: 'Point', coordinates: pos },
+    },
+  ];
+  if (accuracy !== null) {
+    features.push({
+      type: 'Feature',
+      properties: { accuracy },
+      geometry: {
+        type: 'Polygon',
+        coordinates: [accuracyCircleRing(pos, accuracy)],
+      },
+    });
+  }
+  return { type: 'FeatureCollection', features };
 }
 
 /**

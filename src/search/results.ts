@@ -22,6 +22,45 @@ import { foldTokens, tokenForms } from './text';
 /** Where a result came from. Rendered as the row's badge. */
 export type HitSource = 'offline' | 'online' | 'saved';
 
+export interface CoordinateQuery {
+  lat: number;
+  lon: number;
+  label: string;
+}
+
+/**
+ * Parse a decimal `lat, lon` or `lat lon` coordinate query.
+ *
+ * Accepts standard decimal coordinates such as `51.0447, -114.0719` or
+ * `51.0447 -114.0719` (and comma-separated integer pairs such as `0, 0`),
+ * validating `-90 <= lat <= 90` and `-180 <= lon <= 180`. Plain unsigned
+ * space-separated integer pairs like `66 12` are rejected so highway/address
+ * number queries continue to search the gazetteer normally.
+ */
+export function parseCoordinateQuery(q: string): CoordinateQuery | null {
+  const trimmed = q.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(
+    /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*(,)\s*|\s+)([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/,
+  );
+  if (!m) return null;
+  const [, latStr, comma, lonStr] = m;
+  const hasDecimal = latStr.includes('.') || lonStr.includes('.');
+  const hasSign = /^[+-]/.test(latStr) || /^[+-]/.test(lonStr);
+  if (!comma && !hasDecimal && !hasSign) return null;
+  const rawLat = Number(latStr);
+  const rawLon = Number(lonStr);
+  if (!Number.isFinite(rawLat) || !Number.isFinite(rawLon)) return null;
+  if (rawLat < -90 || rawLat > 90 || rawLon < -180 || rawLon > 180) return null;
+  const lat = rawLat === 0 ? 0 : rawLat;
+  const lon = rawLon === 0 ? 0 : rawLon;
+  const fmt = (n: number) => {
+    const rounded = Number(n.toFixed(5));
+    return String(Object.is(rounded, -0) ? 0 : rounded);
+  };
+  return { lat, lon, label: `${fmt(lat)}, ${fmt(lon)}` };
+}
+
 export interface RankedHit {
   /** Stable OSM identity for real service entries; don't collapse every
    * same-named city/POI into one global label. Raw way dedupe stays legacy. */

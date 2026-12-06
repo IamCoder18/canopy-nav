@@ -599,7 +599,7 @@ describe('resolveRoute — the two offline sources', () => {
 
   function stubLocal(opts: {
     ready?: boolean;
-    route?: () => Promise<Route>;
+    route?: (req: Parameters<LocalValhallaClient['route']>[0]) => Promise<Route>;
     calls?: string[];
   } = {}): LocalValhallaClient {
     return {
@@ -607,9 +607,9 @@ describe('resolveRoute — the two offline sources', () => {
       regions: () => ['fixture'],
       mount: async () => { opts.calls?.push('mount'); },
       unmount: () => { opts.calls?.push('unmount'); },
-      route: async () => {
+      route: async (req) => {
         opts.calls?.push('route');
-        return opts.route ? opts.route() : packRoute();
+        return opts.route ? opts.route(req) : packRoute();
       },
       dispose: () => { opts.calls?.push('dispose'); },
     };
@@ -700,5 +700,60 @@ describe('resolveRoute — the two offline sources', () => {
     // The abort surfaces as the caller's own reason, not as a routing failure.
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toBe('superseded');
+  });
+
+  it('forwards route avoidances to both online Valhalla and local-valhalla', async () => {
+    respondOnline();
+    await resolveRoute(
+      {
+        from: FROM,
+        to: TO,
+        provider: 'valhalla-fossgis',
+        plan: ['valhalla-fossgis'],
+        avoidTolls: true,
+        avoidHighways: true,
+        avoidFerries: true,
+      },
+      null,
+      {},
+    );
+    expect(body().costing_options).toEqual({
+      auto: {
+        use_roads: 0.95,
+        use_tolls: 0,
+        ignore_closures: false,
+        use_highways: 0,
+        use_ferry: 0,
+      },
+    });
+
+    const localRoute = vi.fn(async () => ({
+      geometry: [FROM, TO],
+      legs: [],
+      maneuvers: [],
+      summary: { length: 1000, time: 60, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 0.01 },
+      units: 'km' as const,
+      engine: 'valhalla-local' as const,
+    }));
+    await resolveRoute(
+      {
+        from: FROM,
+        to: TO,
+        provider: 'local-valhalla',
+        plan: ['local-valhalla'],
+        avoidTolls: true,
+        avoidHighways: false,
+        avoidFerries: true,
+      },
+      null,
+      {},
+      undefined,
+      stubLocal({ route: localRoute }),
+    );
+    expect(localRoute).toHaveBeenCalledWith(expect.objectContaining({
+      avoidTolls: true,
+      avoidHighways: false,
+      avoidFerries: true,
+    }));
   });
 });

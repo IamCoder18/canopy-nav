@@ -34,6 +34,9 @@ export const SETTINGS_KEYS = {
   endpoint: `${PREFIX}endpoint`,
   places: `${PREFIX}places`,
   packService: `${PREFIX}packService`,
+  recents: `${PREFIX}recents`,
+  avoidances: `${PREFIX}avoidances`,
+  audioMode: `${PREFIX}audioMode`,
 } as const;
 
 /** The fallback policy is part of the engine selection object. */
@@ -456,4 +459,120 @@ export function writeActivePackServerId(id: string | null, store: Store | null =
 function clearThen(store: Store | null, key: string): null {
   clear(key, store);
   return null;
+}
+
+/* ---------------------------- recent searches ---------------------------- */
+
+export interface RecentSearch {
+  pos: [number, number];
+  label: string;
+  ts: number;
+}
+
+export const MAX_RECENTS = 8;
+
+export function readRecents(store: Store | null = defaultStore()): RecentSearch[] {
+  const raw = safeGet(store, SETTINGS_KEYS.recents);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: RecentSearch[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const r = entry as Partial<RecentSearch>;
+      if (!isFiniteLonLat(r.pos)) continue;
+      const label = String(r.label ?? '').slice(0, 80).trim();
+      if (!label) continue;
+      const ts = typeof r.ts === 'number' && Number.isFinite(r.ts) ? r.ts : 0;
+      out.push({ pos: r.pos, label, ts });
+      if (out.length >= MAX_RECENTS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function pushRecent(
+  item: { pos: [number, number]; label: string },
+  store: Store | null = defaultStore(),
+): string | null {
+  const label = item.label.slice(0, 80).trim();
+  if (!isFiniteLonLat(item.pos) || !label) return null;
+  const norm = label.toLowerCase();
+  const existing = readRecents(store).filter((r) =>
+    r.label.toLowerCase() !== norm
+    && !(Math.abs(r.pos[0] - item.pos[0]) < 1e-4 && Math.abs(r.pos[1] - item.pos[1]) < 1e-4),
+  );
+  const next: RecentSearch[] = [{ pos: item.pos, label, ts: Date.now() }, ...existing].slice(0, MAX_RECENTS);
+  return persist(store, SETTINGS_KEYS.recents, JSON.stringify(next));
+}
+
+export function clearRecents(store: Store | null = defaultStore()): void {
+  clear(SETTINGS_KEYS.recents, store);
+}
+
+/* ---------------------------- route avoidances --------------------------- */
+
+export interface StoredAvoidances {
+  avoidTolls: boolean;
+  avoidHighways: boolean;
+  avoidFerries: boolean;
+}
+
+export const DEFAULT_AVOIDANCES: StoredAvoidances = {
+  avoidTolls: false,
+  avoidHighways: false,
+  avoidFerries: false,
+};
+
+export function readAvoidances(store: Store | null = defaultStore()): StoredAvoidances {
+  const raw = safeGet(store, SETTINGS_KEYS.avoidances);
+  if (!raw) return { ...DEFAULT_AVOIDANCES };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_AVOIDANCES };
+    const o = parsed as Record<string, unknown>;
+    return {
+      avoidTolls: o.avoidTolls === true,
+      avoidHighways: o.avoidHighways === true,
+      avoidFerries: o.avoidFerries === true,
+    };
+  } catch {
+    return { ...DEFAULT_AVOIDANCES };
+  }
+}
+
+export function writeAvoidances(
+  value: StoredAvoidances,
+  store: Store | null = defaultStore(),
+): string | null {
+  return persist(store, SETTINGS_KEYS.avoidances, JSON.stringify({
+    avoidTolls: !!value.avoidTolls,
+    avoidHighways: !!value.avoidHighways,
+    avoidFerries: !!value.avoidFerries,
+  }));
+}
+
+/* ----------------------------- audio mode -------------------------------- */
+
+export type AudioMode = 'on' | 'alerts' | 'muted';
+
+export const DEFAULT_AUDIO_MODE: AudioMode = 'on';
+
+export function nextAudioMode(mode: AudioMode): AudioMode {
+  return mode === 'on' ? 'alerts' : mode === 'alerts' ? 'muted' : 'on';
+}
+
+export function readAudioMode(store: Store | null = defaultStore()): AudioMode {
+  const raw = safeGet(store, SETTINGS_KEYS.audioMode);
+  return raw === 'alerts' || raw === 'muted' ? raw : DEFAULT_AUDIO_MODE;
+}
+
+export function writeAudioMode(
+  value: AudioMode,
+  store: Store | null = defaultStore(),
+): string | null {
+  return persist(store, SETTINGS_KEYS.audioMode, value);
 }

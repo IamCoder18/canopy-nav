@@ -173,3 +173,39 @@ describe('interruption', () => {
     expect(ctx.resumeCalls).toBe(1);
   });
 });
+
+describe('level', () => {
+  it('returns 0 before an audio context exists', () => {
+    const sink = new WebAudioSink();
+    expect(sink.level()).toBe(0);
+  });
+
+  it('reuses a cached Float32Array across repeated calls and resizes only if fftSize changes', async () => {
+    const seenBuffers: Float32Array[] = [];
+    const analyser = {
+      fftSize: 512,
+      connect: (n: unknown) => n,
+      getFloatTimeDomainData: (a: Float32Array) => {
+        seenBuffers.push(a);
+        a.fill(0);
+        a[0] = -0.75;
+      },
+    };
+    const ctx = install();
+    ctx.createAnalyser = () => analyser;
+
+    const sink = new WebAudioSink();
+    await sink.resume();
+
+    expect(sink.level()).toBeCloseTo(0.75, 6);
+    expect(sink.level()).toBeCloseTo(0.75, 6);
+    expect(seenBuffers).toHaveLength(2);
+    expect(seenBuffers[0]).toBe(seenBuffers[1]);
+    expect(seenBuffers[0].length).toBe(512);
+
+    analyser.fftSize = 1024;
+    expect(sink.level()).toBeCloseTo(0.75, 6);
+    expect(seenBuffers[2]).not.toBe(seenBuffers[0]);
+    expect(seenBuffers[2].length).toBe(1024);
+  });
+});

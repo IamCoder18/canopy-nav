@@ -78,9 +78,13 @@ export interface LayerDef {
 }
 
 /** Remap a Liberty style's paint properties onto the night palette. */
-function remapPaint(layer: LayerDef): void {
-  const p = layer.paint ?? {};
+export function remapPaint(layer: LayerDef): void {
+  const p = (layer.paint ??= {});
   const fill: string = String(layer['source-layer'] ?? '');
+  // OpenFreeMap / OpenMapTiles puts all roads in `source-layer: 'transportation'`
+  // and encodes the road hierarchy in `layer.id` (e.g. `highway_motorway_inner`,
+  // `highway_major_inner`, `highway_minor`, `highway_motorway_casing`).
+  const roadKey = `${fill} ${layer.id}`;
 
   switch (layer.type) {
     case 'background':
@@ -100,14 +104,14 @@ function remapPaint(layer: LayerDef): void {
       break;
 
     case 'line': {
-      const isWater = /water|river|stream|canal/.test(fill);
+      const isWater = /water|river|stream|canal/i.test(roadKey);
       if (isWater) {
         p['line-color'] = NIGHT.water;
         break;
       }
       // Motorway / trunk keep a warm tan fill with an amber casing, so the road
       // hierarchy still reads at night without the glare of a light style.
-      if (/motorway|trunk/.test(fill)) {
+      if (/(?:motorway|trunk)(?![_-]link)/i.test(roadKey)) {
         p['line-color'] = NIGHT.motorway;
         p['line-opacity'] = 1;
         // The Liberty style still uses the legacy `{stops: […]}` form of a
@@ -120,14 +124,14 @@ function remapPaint(layer: LayerDef): void {
         }
         break;
       }
-      if (/primary|secondary|trunk_link/.test(fill)) {
+      if (/primary|secondary|major|trunk[_-]link|motorway[_-]link/i.test(roadKey)) {
         p['line-color'] = NIGHT.highway;
         p['line-opacity'] = 1;
         break;
       }
       // Everything else: a step lighter than the ground, with the casing layers
       // doing the separation.
-      if (/road|street|path|bridge|tunnel|service|railway|ferry/.test(fill)) {
+      if (/minor|road|street|path|bridge|tunnel|service|railway|ferry|residential|tertiary|unclassified|track|highway|transportation/i.test(roadKey)) {
         p['line-color'] = NIGHT.road;
         p['line-opacity'] = 1;
         break;
@@ -150,8 +154,16 @@ function remapPaint(layer: LayerDef): void {
 
   // Casing layers sit directly under their fill layer with the same id prefix.
   if (/casing/i.test(layer.id)) {
-    const isWater = /water|river/.test(fill);
-    p['line-color'] = isWater ? NIGHT.waterDeep : NIGHT.roadCasing;
+    const isWater = /water|river|stream|canal/i.test(roadKey);
+    if (isWater) {
+      p['line-color'] = NIGHT.waterDeep;
+    } else if (/(?:motorway|trunk)(?![_-]link)/i.test(roadKey)) {
+      p['line-color'] = NIGHT.motorwayCasing;
+    } else if (/primary|secondary|major|arterial|trunk[_-]link|motorway[_-]link/i.test(roadKey)) {
+      p['line-color'] = NIGHT.arterialCasing;
+    } else {
+      p['line-color'] = NIGHT.roadCasing;
+    }
     p['line-opacity'] = 0.9;
   }
 }
@@ -440,15 +452,24 @@ export function navOverlays(): LayerDef[] {
 
     // --- live location puck ---
     {
+      id: 'canopy-location-accuracy-ring',
+      type: 'fill',
+      source: 'canopy-location',
+      filter: ['==', ['geometry-type'], 'Polygon'],
+      paint: { 'fill-color': gmaps.accuracyCircle, 'fill-opacity': 0.14 },
+    },
+    {
       id: 'canopy-location-accuracy',
       type: 'circle',
       source: 'canopy-location',
+      filter: ['all', ['==', ['geometry-type'], 'Point'], ['!', ['has', 'accuracy']]],
       paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 12, 14, 40, 18, 90], 'circle-color': gmaps.accuracyCircle, 'circle-opacity': 0.14 },
     },
     {
       id: 'canopy-location',
       type: 'circle',
       source: 'canopy-location',
+      filter: ['==', ['geometry-type'], 'Point'],
       paint: { 'circle-radius': 7, 'circle-color': gmaps.originDot, 'circle-stroke-width': 3, 'circle-stroke-color': NIGHT.land },
     },
 

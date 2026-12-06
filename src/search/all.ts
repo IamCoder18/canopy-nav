@@ -17,7 +17,13 @@
  */
 
 import type { LatLng } from '../geo';
-import { scoreGazetteer, type GazEntry } from './gaz';
+import {
+  COORDINATE_SCORE,
+  coordinateGazEntry,
+  parseCoordinateQuery,
+  scoreGazetteer,
+  type GazEntry,
+} from './gaz';
 import type { RegionLibrary } from '../osm/regions';
 
 export interface RegionHit {
@@ -33,6 +39,17 @@ export function searchAll(
   near: LatLng,
   limit = 20,
 ): RegionHit[] {
+  const coord = parseCoordinateQuery(q);
+  if (coord) {
+    return limit > 0
+      ? [{
+          regionId: 'coordinates',
+          regionName: 'Coordinates',
+          score: COORDINATE_SCORE,
+          entry: coordinateGazEntry(coord),
+        }]
+      : [];
+  }
   const hits: RegionHit[] = [];
   for (const region of lib.all) {
     for (const h of scoreGazetteer(region.dataset.gaz, q, near, limit)) {

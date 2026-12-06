@@ -20,6 +20,7 @@ import {
   RoutingError,
   type Costing,
   type Route,
+  type RouteAvoidances,
 } from './valhalla';
 import { routeOnGraph, type OsmDataset, type RouteResult } from '../osm/engine.worker';
 import type { LocalValhallaClient } from './valhalla-local';
@@ -106,7 +107,7 @@ export const PROVIDERS: readonly Provider[] = [
 /** The offline sources, in preference order: the pack engine first. */
 export const LOCAL_ENGINES: readonly ProviderId[] = ['local-valhalla', 'local'];
 
-export interface RouteRequest {
+export interface RouteRequest extends RouteAvoidances {
   from: LatLng;
   to: LatLng;
   costing?: Costing;
@@ -368,7 +369,16 @@ export async function resolveRoute(
         const t0 = Date.now();
         try {
           const route = await routeOnValhalla(
-            { from: req.from, to: req.to, costing: req.costing, units, avoid: req.avoid },
+            {
+              from: req.from,
+              to: req.to,
+              costing: req.costing,
+              units,
+              avoid: req.avoid,
+              ...(req.avoidTolls !== undefined ? { avoidTolls: req.avoidTolls } : {}),
+              ...(req.avoidHighways !== undefined ? { avoidHighways: req.avoidHighways } : {}),
+              ...(req.avoidFerries !== undefined ? { avoidFerries: req.avoidFerries } : {}),
+            },
             endpoint,
             authHeaders(provider, providerState),
             signal,
@@ -431,6 +441,9 @@ export async function resolveRoute(
             costing: req.costing,
             units,
             avoid: req.avoid,
+            ...(req.avoidTolls !== undefined ? { avoidTolls: req.avoidTolls } : {}),
+            ...(req.avoidHighways !== undefined ? { avoidHighways: req.avoidHighways } : {}),
+            ...(req.avoidFerries !== undefined ? { avoidFerries: req.avoidFerries } : {}),
           });
           if (signal?.aborted) throw signal.reason;
           row.outcome = 'served';

@@ -49,12 +49,39 @@ export const ARRIVAL_PROMPT = 'You have arrived at your destination.';
  */
 export const NOW_M = 20;
 
+/** Target warning lead time (seconds) for the imminent "now" prompt at speed. */
+export const NOW_LEAD_SECONDS = 3.2;
+
+/** Upper bound (metres) on the speed-adaptive "now" threshold. */
+export const NOW_MAX_M = 120;
+
+/**
+ * Speed-adaptive imminent turn threshold, in metres.
+ *
+ * Returns `NOW_M` (20 m) when speed is unknown, zero, or low city speed, and
+ * scales smoothly at ~3.2 s of travel up to `NOW_MAX_M` (120 m) on highways so
+ * drivers still get ~3–3.5 s of warning before the junction.
+ */
+export function nowThresholdM(speedMps?: number): number {
+  if (typeof speedMps !== 'number' || !Number.isFinite(speedMps) || speedMps <= 0) {
+    return NOW_M;
+  }
+  return Math.min(NOW_MAX_M, Math.max(NOW_M, Math.round(speedMps * NOW_LEAD_SECONDS)));
+}
+
 export interface PromptState {
   /** The banner instruction, e.g. "Turn right onto Main Street". */
   instruction: string;
+  /**
+   * Valhalla's `verbal_pre_transition_instruction`, when available.
+   * Preferred for spoken text when non-empty; falls back to `instruction`.
+   */
+  verbalInstruction?: string;
   /** Distance to the maneuver, in metres. */
   metres: number;
   units: 'metric' | 'imperial';
+  /** Current vehicle speed in m/s, used to adapt the imminent "now" threshold. */
+  speedMps?: number;
   /** The trip is over. */
   arriving?: boolean;
   /**
@@ -64,6 +91,10 @@ export interface PromptState {
    */
   fresh?: boolean;
 }
+
+/** Leading distance phrase (e.g. "In 200 meters, ") already baked into a verbal instruction. */
+const LEADING_DISTANCE_RE =
+  /^in\s+\d+(?:\.\d+)?\s*(?:kilometers?|kilometres?|meters?|metres?|miles?|feet|km|mi|ft|m)\b\s*,?\s*/i;
 
 /**
  * The utterance for one guidance state.
@@ -76,21 +107,24 @@ export function promptFor(state: PromptState): Utterance {
   if (state.arriving) {
     return { text: ARRIVAL_PROMPT, key: 'arrived', priority: 'assertive', emotion: 'warm' };
   }
-  const band = announceBand(state.metres, state.units);
-  if (state.metres <= NOW_M) {
+  const rawSpoken = state.verbalInstruction?.replace(/\s+/g, ' ').trim() || state.instruction;
+  const spoken = rawSpoken.replace(LEADING_DISTANCE_RE, '') || rawSpoken;
+  const threshold = nowThresholdM(state.speedMps);
+  if (state.metres <= threshold) {
     // The turn itself. Keyed at the zero rung — its own announcement, not a
     // refresh of the distance one, so the driver hears it even though "In
     // 25 meters, turn right" was already said at the previous crossing.
     return {
-      text: state.instruction,
-      key: voiceKey(state.instruction, 0, state.units),
+      text: spoken,
+      key: voiceKey(spoken, 0, state.units),
       priority: 'assertive',
       emotion: 'urgent',
     };
   }
+  const band = announceBand(state.metres, state.units);
   return {
-    text: `In ${formatDistance(band, state.units)}, ${state.instruction}`,
-    key: voiceKey(state.instruction, band, state.units),
+    text: `In ${formatDistance(band, state.units)}, ${spoken}`,
+    key: voiceKey(spoken, band, state.units),
     priority: state.fresh ? 'assertive' : 'polite',
     emotion: state.fresh ? 'neutral' : 'calm',
   };
@@ -107,28 +141,31 @@ export function promptFor(state: PromptState): Utterance {
  */
 export function stepPrompts(state: {
   instruction: string;
+  verbalInstruction?: string;
   /** Distance from the previous maneuver to this one — the leg length. */
   legMeters: number;
   units: 'metric' | 'imperial';
   rungs: readonly number[];
+  speedMps?: number;
 }): Utterance[] {
-  const { instruction, legMeters, units, rungs } = state;
+  const { instruction, verbalInstruction, legMeters, units, rungs, speedMps } = state;
+  const threshold = nowThresholdM(speedMps);
   const out: Utterance[] = [];
 
   // What the driver hears when the step becomes the next one: the leg is
   // however long the approach is, and that is what the fresh announcement says.
-  const legBand = announceBand(Math.max(legMeters, NOW_M + 1), units);
-  out.push(promptFor({ instruction, metres: legBand, units, fresh: true }));
+  const legBand = announceBand(Math.max(legMeters, threshold + 1), units);
+  out.push(promptFor({ instruction, verbalInstruction, metres: legBand, units, speedMps, fresh: true }));
 
   // The rungs below it, in descending order of distance — the order they will
   // be crossed. The fresh announcement's own band is excluded: it was just
   // pushed above, and a duplicate is a duplicate even in a cache.
   for (const r of [...rungs].sort((a, b) => b - a)) {
-    if (r <= NOW_M || r >= legBand) continue;
-    out.push(promptFor({ instruction, metres: r, units }));
+    if (r <= threshold || r >= legBand) continue;
+    out.push(promptFor({ instruction, verbalInstruction, metres: r, units, speedMps }));
   }
 
   // And the turn itself.
-  out.push(promptFor({ instruction, metres: 0, units }));
+  out.push(promptFor({ instruction, verbalInstruction, metres: 0, units, speedMps }));
   return out;
 }

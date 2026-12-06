@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { promptFor, stepPrompts, ARRIVAL_PROMPT, NOW_M } from '../src/nav/prompts';
+import { promptFor, stepPrompts, nowThresholdM, ARRIVAL_PROMPT, NOW_M, NOW_MAX_M } from '../src/nav/prompts';
 import { ANNOUNCE_RUNGS } from '../src/nav/voice';
 
 describe('promptFor', () => {
@@ -120,6 +120,34 @@ describe('stepPrompts', () => {
     const prompts = stepPrompts({ instruction: 'Continue', legMeters: 3000, units: 'metric', rungs });
     for (const p of prompts) expect(p.emotion).toBeDefined();
   });
+
+  it('omits rungs at or below nowThresholdM(speedMps) and stays aligned with promptFor', () => {
+    const speedMps = 25;
+    const threshold = nowThresholdM(speedMps); // 80 m at 25 m/s
+    const legMeters = 800;
+    const prompts = stepPrompts({
+      instruction: 'Take exit 12',
+      legMeters,
+      units: 'metric',
+      rungs,
+      speedMps,
+    });
+
+    // Rungs <= threshold (e.g. 50 m, 25 m) must not be emitted as distance-prefixed prompts.
+    const keys = new Set(prompts.map((p) => p.key));
+    for (const r of rungs) {
+      if (r <= threshold) {
+        expect(keys.has(`Take exit 12@${r}`), `rung ${r} <= ${threshold} should be omitted`).toBe(false);
+      }
+    }
+
+    // Every distance on the approach must map to a primed key in stepPrompts.
+    for (const r of [...rungs, 0]) {
+      if (r > legMeters) continue;
+      const u = promptFor({ instruction: 'Take exit 12', metres: r, units: 'metric', speedMps });
+      expect(keys.has(u.key), `distance ${r} not primed at speed ${speedMps}`).toBe(true);
+    }
+  });
 });
 
 describe('NOW_M', () => {
@@ -130,5 +158,116 @@ describe('NOW_M', () => {
     const now = promptFor({ instruction: 'Turn left', metres: NOW_M, units: 'metric' });
     expect(just.text).toMatch(/^In /);
     expect(now.text).toBe('Turn left');
+  });
+});
+
+describe('nowThresholdM', () => {
+  it('returns NOW_M when speed is unknown, non-positive, or low city speed', () => {
+    expect(nowThresholdM()).toBe(NOW_M);
+    expect(nowThresholdM(undefined)).toBe(NOW_M);
+    expect(nowThresholdM(0)).toBe(NOW_M);
+    expect(nowThresholdM(-10)).toBe(NOW_M);
+    expect(nowThresholdM(Number.NaN)).toBe(NOW_M);
+    expect(nowThresholdM(5)).toBe(NOW_M);
+  });
+
+  it('scales smoothly at arterial and highway speeds and caps at NOW_MAX_M', () => {
+    const arterial = nowThresholdM(15); // 54 km/h -> ~48 m (3.2 s)
+    const highway = nowThresholdM(25); // 90 km/h -> ~80 m (3.2 s)
+    const motorway = nowThresholdM(30); // 108 km/h -> ~96 m (3.2 s)
+    expect(arterial).toBeGreaterThan(NOW_M);
+    expect(highway).toBeGreaterThan(arterial);
+    expect(motorway).toBeGreaterThan(highway);
+    // ~3 to 3.5 s of lead time at highway speed
+    expect(highway / 25).toBeGreaterThanOrEqual(3);
+    expect(highway / 25).toBeLessThanOrEqual(3.5);
+    expect(nowThresholdM(100)).toBe(NOW_MAX_M);
+  });
+
+  it('triggers the imminent prompt earlier at highway speed than when stopped', () => {
+    const slow = promptFor({ instruction: 'Take exit 12', metres: 75, units: 'metric', speedMps: 5 });
+    const fast = promptFor({ instruction: 'Take exit 12', metres: 75, units: 'metric', speedMps: 25 });
+    expect(slow.text).toMatch(/^In /);
+    expect(slow.emotion).toBe('calm');
+    expect(fast.text).toBe('Take exit 12');
+    expect(fast.emotion).toBe('urgent');
+    expect(fast.priority).toBe('assertive');
+  });
+});
+
+describe('verbalInstruction preference', () => {
+  it('prefers verbalInstruction over visual banner instruction when provided', () => {
+    const verbal = 'Turn right onto First Avenue Southwest.';
+    const u = promptFor({
+      instruction: 'Turn right onto 1st Ave SW',
+      verbalInstruction: verbal,
+      metres: 500,
+      units: 'metric',
+    });
+    expect(u.text).toBe(`In 500 m, ${verbal}`);
+    expect(u.key).toBe(`${verbal}@500`);
+
+    const now = promptFor({
+      instruction: 'Turn right onto 1st Ave SW',
+      verbalInstruction: verbal,
+      metres: 10,
+      units: 'metric',
+    });
+    expect(now.text).toBe(verbal);
+    expect(now.key).toBe(`${verbal}@0`);
+  });
+
+  it('falls back to instruction when verbalInstruction is blank', () => {
+    const u = promptFor({
+      instruction: 'Turn left',
+      verbalInstruction: '   ',
+      metres: 200,
+      units: 'metric',
+    });
+    expect(u.text).toBe('In 200 m, Turn left');
+  });
+
+  it('strips a leading distance prefix from verbalInstruction so "In ..." is never duplicated', () => {
+    const u = promptFor({
+      instruction: 'Turn right onto Main Street',
+      verbalInstruction: 'In 200 meters, turn right onto Main Street',
+      metres: 200,
+      units: 'metric',
+    });
+    expect(u.text).toBe('In 200 m, turn right onto Main Street');
+    expect(u.text).not.toMatch(/^In .*, In /i);
+
+    const imperial = promptFor({
+      instruction: 'Keep left',
+      verbalInstruction: 'In 0.5 miles, keep left',
+      metres: 500,
+      units: 'metric',
+    });
+    expect(imperial.text).toBe('In 500 m, keep left');
+
+    const now = promptFor({
+      instruction: 'Turn right onto Main Street',
+      verbalInstruction: 'In 200 meters, turn right onto Main Street',
+      metres: 10,
+      units: 'metric',
+    });
+    expect(now.text).toBe('turn right onto Main Street');
+  });
+
+  it('keeps stepPrompts and promptFor aligned when verbalInstruction is set', () => {
+    const rungs = ANNOUNCE_RUNGS.metric;
+    const verbal = 'Take exit 12 toward Banff.';
+    const prompts = stepPrompts({
+      instruction: 'Take exit 12',
+      verbalInstruction: verbal,
+      legMeters: 800,
+      units: 'metric',
+      rungs,
+    });
+    const keys = new Set(prompts.map((p) => p.key));
+    for (const r of [500, 200, 100, 50, 25, 0]) {
+      const u = promptFor({ instruction: 'Take exit 12', verbalInstruction: verbal, metres: r, units: 'metric' });
+      expect(keys.has(u.key)).toBe(true);
+    }
   });
 });

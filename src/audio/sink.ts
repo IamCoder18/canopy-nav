@@ -86,6 +86,7 @@ export class WebAudioSink implements SoundSink {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private levelBuf: Float32Array<ArrayBuffer> | null = null;
   private nextTime = 0;
   private active = new Map<LiveHandle, { source: AudioBufferSourceNode; gain: GainNode }>();
   private queued: { pcm: Float32Array; sampleRate: number; opts: PlayOptions; handle: LiveHandle; startAt: number }[] = [];
@@ -228,9 +229,12 @@ export class WebAudioSink implements SoundSink {
    */
   level(): number {
     if (!this.analyser) return 0;
-    const buf = new Float32Array(this.analyser.fftSize);
-    (this.analyser as AnalyserNode & { getFloatTimeDomainData(a: Float32Array): void }).getFloatTimeDomainData(buf);
-    return peakOf(buf);
+    const size = this.analyser.fftSize;
+    if (!this.levelBuf || this.levelBuf.length !== size) {
+      this.levelBuf = new Float32Array(size);
+    }
+    (this.analyser as AnalyserNode & { getFloatTimeDomainData(a: Float32Array): void }).getFloatTimeDomainData(this.levelBuf);
+    return peakOf(this.levelBuf);
   }
 }
 

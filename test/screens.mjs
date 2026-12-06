@@ -321,7 +321,8 @@ for (const vp of VIEWPORTS) {
         // present but disabled with the reason in its accessible name, so all
         // three of these are honest states rather than a missing control.
         const mute = await page.$(
-          'button[aria-label="Mute voice guidance"], button[aria-label="Unmute voice guidance"], ' +
+          'button[aria-label="Mute voice guidance"], button[aria-label="Voice guidance: alerts only"], ' +
+          'button[aria-label="Unmute voice guidance"], ' +
           'button[aria-label="Voice guidance unavailable on this device"]',
         );
         check('the voice control exists and states its state', !!mute,

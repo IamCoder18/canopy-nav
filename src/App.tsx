@@ -20,7 +20,7 @@ import {
   type EngineSelection, type EngineId, type EngineProbe,
 } from './nav/engines';
 import type { Route, ValhallaManeuver } from './nav/valhalla';
-import { maneuverIcon, isMajorManeuver, type LegStep } from './nav/maneuver';
+import { maneuverIcon, isMajorManeuver, shieldOf, exitToOf, spokenInstructionOf, type LegStep } from './nav/maneuver';
 import {
   describeTraffic, routeWithTraffic, type TrafficLevel,
 } from './nav/traffic';
@@ -49,7 +49,9 @@ import { useLocation, type LocationMode, type Fix } from './nav/location';
 import {
   readSelection, writeSelection, readUnits, writeUnits,
   readApiKey, writeApiKey, readEndpoint, writeEndpoint, validateEndpoint,
-  readPlaces, writePlace, type PlaceSlot, type SavedPlace,
+  readPlaces, writePlace, readRecents, pushRecent, clearRecents,
+  readAvoidances, writeAvoidances, readAudioMode, writeAudioMode, nextAudioMode,
+  type PlaceSlot, type SavedPlace, type RecentSearch, type StoredAvoidances, type AudioMode,
 } from './settings';
 import { describeError } from './errors';
 import { useTextScale } from './textscale';
@@ -336,8 +338,12 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   const [destination, setDestination] = useState<{ pos: LatLng; label: string } | null>(null);
   const [origin, setOrigin] = useState<LatLng | null>(null);
   const [route, setRoute] = useState<Route | null>(null);
+  const routeRef = useRef<Route | null>(null);
+  useEffect(() => { routeRef.current = route; }, [route]);
   const [routeError, setRouteError] = useState<string | null>(null);
   const [routing, setRouting] = useState(false);
+  const routingRef = useRef(false);
+  useEffect(() => { routingRef.current = routing; }, [routing]);
   const [degraded, setDegraded] = useState<string[]>([]);
 
   const [progressAlong, setProgressAlong] = useState(0);
@@ -350,7 +356,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const [focus, setFocus] = useState<{ center: LatLng; zoom: number; bearing?: number; pitch?: number } | null>(null);
   const [fitNonce, setFitNonce] = useState(0);
-  const [muted, setMuted] = useState(false);
+  const [audioMode, setAudioMode] = useState<AudioMode>(() => readAudioMode());
+  const [recents, setRecents] = useState<RecentSearch[]>(() => readRecents());
+  const [avoidances, setAvoidances] = useState<StoredAvoidances>(() => readAvoidances());
 
   /**
    * Whether the camera is following the car.
@@ -473,11 +481,21 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const [placePending, setPlacePending] = useState<PlaceSlot | null>(null);
 
-  const savePlace = useCallback((slot: PlaceSlot, value: SavedPlace) => {
+  const savePlace = useCallback((slot: PlaceSlot, value: SavedPlace | null) => {
     const problem = writePlace(slot, value);
     if (problem) { setSettingsNotice(problem); return; }
     setPlaces(readPlaces());
     setPlacePending(null);
+  }, []);
+
+  const recordRecent = useCallback((pos: LatLng, label: string) => {
+    pushRecent({ pos, label });
+    setRecents(readRecents());
+  }, []);
+
+  const onClearRecents = useCallback(() => {
+    clearRecents();
+    setRecents([]);
   }, []);
 
   /**
@@ -504,9 +522,11 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       writeUnits(units),
       writeApiKey(apiKey),
       writeEndpoint(endpoint),
+      writeAvoidances(avoidances),
+      writeAudioMode(audioMode),
     ].filter((p): p is string => p !== null);
     setSettingsNotice(problems.length ? problems[0] : null);
-  }, [selection.preferred, selection.allowFallback, units, apiKey, endpoint]);
+  }, [selection.preferred, selection.allowFallback, units, apiKey, endpoint, avoidances, audioMode]);
   // Valhalla expects km/miles; our formatters expect metric/imperial.
   const valhallaUnits: 'km' | 'miles' = units === 'imperial' ? 'miles' : 'km';
 
@@ -900,10 +920,18 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           // Escape deliberately does nothing here. There is an explicit Exit
           // control for it, and the exit path asks.
           if (s === 'navigating') return null;
-          // Search-along-route is a level *within* the trip: one level up is the
-          // trip, not the launcher. The static table cannot say that, because it
-          // is a property of how the screen was opened rather than of the screen.
-          if (s === 'search' && searchFromRef.current === 'nav') return 'navigating';
+          if (s === 'search') setPlacePending(null);
+          if (s === 'preview' && routingRef.current) {
+            routeGate.current?.cancel();
+            setRouting(false);
+          }
+          // Search-along-route (and its preview) is a level *within* the trip:
+          // one level up is the trip, not the launcher. The static table cannot
+          // say that, because it is a property of how the screen was opened
+          // rather than of the screen.
+          if ((s === 'search' || s === 'preview') && searchFromRef.current === 'nav') {
+            return routeRef.current ? 'navigating' : 'home';
+          }
           return BACK_FROM[s] ?? 'home';
         })();
         if (target) go(target);
@@ -923,11 +951,12 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       // arguing for the behaviour.
       if (typing) return;
 
-      // Mute. Bare `m` is only safe once nothing is focused on a text field;
-      // above that point the guard above has already returned.
+      // Cycle audio mode (on -> alerts -> muted -> on). Bare `m` is only safe
+      // once nothing is focused on a text field; above that point the guard
+      // above has already returned.
       if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
-        setMuted((m) => !m);
+        setAudioMode((m) => nextAudioMode(m));
         return;
       }
 
@@ -1082,6 +1111,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     setRouteError(null);
     setRouting(true);
     setDegraded([]);
+    setReports([]);
     const from = origin ?? location;
     const packBacked = regionLib.packsCover(from,dest.pos);
     const requestedPlan = planRoute(selection,{ endpoint,apiKey,packBacked });
@@ -1102,6 +1132,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           strict: !selection.allowFallback,
           units: valhallaUnits,
           avoid: [],
+          avoidTolls: avoidances.avoidTolls,
+          avoidHighways: avoidances.avoidHighways,
+          avoidFerries: avoidances.avoidFerries,
         },
         regionLib.bestFor(from)?.dataset ?? dataset,
         { apiKey, endpoint, packBacked, packWarning: regionLib.packWarning(from,dest.pos) },
@@ -1129,7 +1162,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       // the red card above Start, blaming an engine for a route the app is no
       // longer trying to compute — and if a newer request is still running, its
       // `finally` is what clears the spinner, not this one.
-      if (isSuperseded(e)) return;
+      if (isSuperseded(e) || gate.isStale(token)) return;
       // Single-dataset routing can't span extracts. With several regions
       // downloaded the library merges them and routes across the seam.
       const rawOnly = !packBacked;
@@ -1202,7 +1235,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       // UI showed "ready" over an unanswered request.
       if (!gate.isStale(token)) setRouting(false);
     }
-  }, [dataset, origin, location, selection, valhallaUnits, apiKey, endpoint, regions.length, resetTraffic, go]);
+  }, [dataset, origin, location, selection, valhallaUnits, apiKey, endpoint, avoidances, regions.length, resetTraffic, go]);
 
   /* ------------------------- guidance model ----------------------- */
 
@@ -1347,7 +1380,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
         lineLength(geometry.slice(m.begin_shape_index, m.end_shape_index + 1)), units),
       distanceMeters: lineLength(geometry.slice(m.begin_shape_index, m.end_shape_index + 1)),
       shapeIndex: m.begin_shape_index,
-      shield: m.sign?.exit_number_elements?.map((e) => e.text).join('') || undefined,
+      shield: shieldOf(m),
+      exitTo: exitToOf(m),
+      verbalInstruction: spokenInstructionOf(m),
       roundaboutExits: m.roundabout_exit_count,
     }));
 
@@ -1579,6 +1614,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
             strict: !selection.allowFallback,
             units: valhallaUnits,
             avoid: [],
+            avoidTolls: avoidances.avoidTolls,
+            avoidHighways: avoidances.avoidHighways,
+            avoidFerries: avoidances.avoidFerries,
           },
           regionLib.bestFor(origin)?.dataset ?? dataset,
           { apiKey, endpoint, packBacked, packWarning: regionLib.packWarning(origin,trip.pos) },
@@ -1613,7 +1651,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
         // that no longer exists — and `finishReroute(ok: false)` on freshly-reset
         // state resurrects `status: 'failed'` and its banner on a screen with no
         // trip, which is the specific defect the gate closes.
-        if (isSuperseded(e)) return;
+        if (isSuperseded(e) || gate.isStale(token)) return;
         // `describeError`, not `(e as Error).message`: a rejection value that is
         // not an `Error` makes that expression `undefined` — or a `TypeError`
         // thrown from inside the catch block, which skips the cleanup below.
@@ -1802,6 +1840,7 @@ const banner = rerouteNotice ?? routeError ?? null;
         origin={origin ?? location}
         destination={destination?.pos ?? null}
         location={location}
+        locationAccuracy={fix?.accuracy ?? null}
         maneuverPoints={maneuverPoints}
         reportPoints={reportPoints}
         viewCmd={mapCmd}
@@ -1834,9 +1873,10 @@ const banner = rerouteNotice ?? routeError ?? null;
           localGuidance={localGuidance}
           rerouteNotice={rerouteNotice}
           location={location}
+          speedMps={fix.speed}
           progressAlong={progressAlong}
           units={units}
-          muted={muted}
+          audioMode={audioMode}
           online={online}
           degraded={degraded.length > 0}
           locationMode={locationMode}
@@ -1848,7 +1888,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           trafficOn={layer === 'traffic'}
           trafficReady={trafficReady}
           trafficStale={trafficStale}
-          onMute={() => setMuted((m) => !m)}
+          onCycleAudio={() => setAudioMode((m) => nextAudioMode(m))}
           onExit={() => {
             // End of trip: the tilt and the forward view were the trip's. The
             // map is left where the driver last had it — `flat` changes only
@@ -1934,7 +1974,9 @@ const banner = rerouteNotice ?? routeError ?? null;
           onSetPlace={(slot) => {
             if (!destination) return;
             savePlace(slot, { pos: destination.pos, label: destination.label });
-            setImportWarn(`Saved "${destination.label}" as ${slot === 'home' ? 'Home' : 'Work'}.`);
+            const msg = `Saved "${destination.label}" as ${slot === 'home' ? 'Home' : 'Work'}.`;
+            setImportWarn(msg);
+            showToast(msg);
           }}
           onGo={() => {
             // A trip begins with the camera on the driver's side.
@@ -1942,7 +1984,13 @@ const banner = rerouteNotice ?? routeError ?? null;
             setFollow(true);
             go('navigating');
           }}
-          onBack={() => go(searchFrom === 'nav' ? 'navigating' : 'home')}
+          onBack={() => {
+            if (routing) {
+              routeGate.current?.cancel();
+              setRouting(false);
+            }
+            go(searchFrom === 'nav' && route ? 'navigating' : 'home');
+          }}
           onProvider={() => go('settings')}
         />
       )}
@@ -1991,9 +2039,11 @@ const banner = rerouteNotice ?? routeError ?? null;
           onSetPlace={(slot) => {
             if (!destination) return;
             savePlace(slot, { pos: destination.pos, label: destination.label });
-            setImportWarn(`Saved "${destination.label}" as ${slot === 'home' ? 'Home' : 'Work'}.`);
+            const msg = `Saved "${destination.label}" as ${slot === 'home' ? 'Home' : 'Work'}.`;
+            setImportWarn(msg);
+            showToast(msg);
           }}
-          onClear={() => { setRoute(null); setDestination(null); setOrigin(null); resetTraffic(null); }}
+          onClear={() => { setRoute(null); setDestination(null); setOrigin(null); setReports([]); resetTraffic(null); }}
           destination={destination}
           units={units}
         />
@@ -2007,6 +2057,12 @@ const banner = rerouteNotice ?? routeError ?? null;
           location={location}
           units={units}
           places={places}
+          recents={recents}
+          onClearRecents={onClearRecents}
+          onClearPlace={(slot) => {
+            savePlace(slot, null);
+            showToast(`Cleared ${slot === 'home' ? 'Home' : 'Work'}.`);
+          }}
           mapCenter={mapCenter}
           initialQuery={pendingInitialQuery}
           headingRef={headingRef}
@@ -2016,18 +2072,21 @@ const banner = rerouteNotice ?? routeError ?? null;
             // Choosing a destination while a slot is pending saves it, so the
             // unset tile becomes set in the one flow a driver already knows.
             if (placePending) {
+              const slotName = placePending === 'home' ? 'Home' : 'Work';
               savePlace(placePending, { pos, label });
-              setImportWarn(`Saved "${label}" as ${placePending === 'home' ? 'Home' : 'Work'}.`);
-              go(searchFrom === 'nav' ? 'navigating' : 'home');
+              const msg = `Saved "${label}" as ${slotName}.`;
+              setImportWarn(msg);
+              showToast(msg);
+              go(searchFrom === 'nav' && route ? 'navigating' : 'home');
               return;
             }
-            // From search-along-route the picker replaces the trip's target, and
-            // the preview that opens is the confirmation step for that. The
-            // launcher is not involved, so it is not where this goes.
-            go(searchFrom === 'nav' ? 'navigating' : 'home');
+            recordRecent(pos, label);
+            // Transition straight to preview so the routing progress bar is
+            // visible immediately instead of flashing home/navigating.
+            go('preview');
             doRoute({ pos, label });
           }}
-          onBack={() => { setPlacePending(null); go(searchFrom === 'nav' ? 'navigating' : 'home'); }}
+          onBack={() => { setPlacePending(null); go(searchFrom === 'nav' && route ? 'navigating' : 'home'); }}
         />
       )}
 
@@ -2056,6 +2115,8 @@ const banner = rerouteNotice ?? routeError ?? null;
           setEndpoint={setEndpoint}
           units={units}
           setUnits={setUnits}
+          avoidances={avoidances}
+          setAvoidances={setAvoidances}
           provenance={provenance}
           storageNotice={settingsNotice}
           headingRef={headingRef}
@@ -2127,7 +2188,22 @@ const banner = rerouteNotice ?? routeError ?? null;
             const next = localToRoute(result, valhallaUnits);
             setRoute(next);
             setRouteError(null);
+            setReports([]);
             setDegraded([`Region library: ${via.map((id) => regionLib.get(id)?.name ?? id).join(' → ')}`]);
+            setProvenance({
+              used: 'local',
+              fellBack: false,
+              attempts: [{
+                engine: 'local',
+                label: 'Region library',
+                online: false,
+                outcome: 'served',
+                reason: null,
+                ms: null,
+              }],
+              totalMs: 0,
+              when: Date.now(),
+            });
             beginRouteProgress(next.geometry);
             resetTraffic({ from: location, to });
             go('preview');
@@ -2762,9 +2838,10 @@ function NavOverlay(props: {
   guidance: GuidanceModel | null;
   localGuidance: LocalGuidanceModel | null;
   location: LatLng;
+  speedMps?: number;
   progressAlong: number;
   units: 'metric' | 'imperial';
-  muted: boolean;
+  audioMode: AudioMode;
   online: boolean;
   degraded: boolean;
   /**
@@ -2785,7 +2862,7 @@ function NavOverlay(props: {
   trafficOn: boolean;
   trafficReady: boolean;
   trafficStale: boolean;
-  onMute: () => void;
+  onCycleAudio: () => void;
   onExit: () => void;
   onOverview: () => void;
   /**
@@ -2818,7 +2895,10 @@ function NavOverlay(props: {
   /** The map's current rotation, for the compass needle. */
   bearing: number;
 }) {
-  const { route, units, muted, online, degraded } = props;
+  const { route, units, audioMode, online, degraded } = props;
+  const muted = audioMode === 'muted';
+  const speedRef = useRef(props.speedMps);
+  useEffect(() => { speedRef.current = props.speedMps; }, [props.speedMps]);
   const g = props.guidance;
   const lg = props.localGuidance;
 
@@ -2926,6 +3006,11 @@ function NavOverlay(props: {
   const instructionText = nextManeuver?.instruction
     ?? localTurn?.title
     ?? (arriving ? 'Arriving at your destination' : 'Continue');
+  const verbalInstruction = nextManeuver
+    ? spokenInstructionOf(nextManeuver)
+    : localTurn?.verbalInstruction;
+  const shield = nextManeuver ? shieldOf(nextManeuver) : localTurn?.shield;
+  const exitTo = nextManeuver ? exitToOf(nextManeuver) : localTurn?.exitTo;
 
   /**
    * The maneuver *after* next — Google Maps' "Then ←" chip under the banner.
@@ -2987,40 +3072,33 @@ function NavOverlay(props: {
    */
   const lastSaid = useRef<string | null>(null);
   useEffect(() => {
-    if (muted || !voiceAvailable || !instructionText) return;
-    // Every *change of instruction* is spoken, not only major maneuvers.
-    //
-    // This was `if (!major && !arriving) return;`, so a "slight right", a
-    // "continue" or a "take the ramp" was painted across the banner at 32dp and
-    // produced silence. A driver who cannot see the banner — or who has the
-    // volume down and is listening, which is the entire point of the feature —
-    // got no information at the exact moment the instruction changed.
-    //
-    // `promptFor` bands the distance and keys on the band, so the several
-    // position updates per second that would otherwise re-announce the same
-    // turn stay silent; only a rung crossing or a genuine new step speaks. It
-    // also decides what interrupts what: a *new* instruction, a turn at
-    // arm's length or an arrival is `assertive` and cuts off the sentence in
-    // flight, because the driver is about to act on it and must never hear it
-    // queued behind a stale one. A distance refresh of the instruction already
-    // being spoken is `polite` and waits its turn (`nav/voice` queues it and
-    // speaks the newest number when the current sentence ends). Before the two
-    // were distinguished, every rung crossing cancelled the sentence being
-    // spoken — so at driving speed the driver heard sentence fragments and
-    // never a complete prompt. `lastSaid` is what tells the two apart: the
-    // instruction text, remembered across the position ticks this effect also
-    // runs on.
+    if (audioMode === 'muted' || !voiceAvailable || !instructionText) return;
     const changed = lastSaid.current !== instructionText;
     lastSaid.current = instructionText;
-    speak(promptFor({
+    const u = promptFor({
       instruction: instructionText,
+      verbalInstruction,
       metres: laneDist,
       units,
+      speedMps: props.speedMps,
       arriving,
       fresh: changed,
-    }));
-    return () => { /* keep speaking across re-render; cancel only on unmute */ };
-  }, [muted, voiceAvailable, instructionText, laneDist, units, arriving]);
+    });
+    // In 'alerts' mode, skip calm distance refreshes and routine announcements;
+    // speak only imminent turns ('urgent') and arrival ('warm').
+    if (audioMode === 'alerts' && u.emotion !== 'urgent' && u.emotion !== 'warm') return;
+    speak(u);
+    return () => { /* keep speaking across re-render; cancel only on mute */ };
+  }, [audioMode, voiceAvailable, instructionText, verbalInstruction, laneDist, units, props.speedMps, arriving]);
+
+  const lastRerouteSpoken = useRef<string | null>(null);
+  useEffect(() => {
+    const notice = props.rerouteNotice;
+    if (!notice) { lastRerouteSpoken.current = null; return; }
+    if (audioMode === 'muted' || !voiceAvailable || lastRerouteSpoken.current === notice) return;
+    lastRerouteSpoken.current = notice;
+    speak({ text: notice, key: `reroute:${notice}`, priority: 'assertive', emotion: 'urgent' });
+  }, [audioMode, voiceAvailable, props.rerouteNotice]);
 
   /**
    * The sound engine, and the prompts it should make before they are needed.
@@ -3066,7 +3144,14 @@ function NavOverlay(props: {
     // driver can still be told about.
     const AHEAD = 5;
     for (const step of steps.slice(primeStart, primeStart + AHEAD)) {
-      for (const u of stepPrompts({ instruction: step.title, legMeters: step.distanceMeters, units, rungs })) {
+      for (const u of stepPrompts({
+        instruction: step.title,
+        verbalInstruction: step.verbalInstruction,
+        legMeters: step.distanceMeters,
+        units,
+        rungs,
+        speedMps: speedRef.current,
+      })) {
         items.push({ text: u.text, emotion: u.emotion });
       }
     }
@@ -3281,8 +3366,11 @@ function NavOverlay(props: {
           {!arriving && (
             <div className="maneuver-dist" style={T.display2}>{formatDistance(laneDist, units)}</div>
           )}
-          {!arriving && nextManeuver?.sign?.exit_number_elements?.length ? (
-            <div className="shield">{nextManeuver.sign.exit_number_elements.map((e) => e.text).join('')}</div>
+          {!arriving && (shield || exitTo) ? (
+            <div className="maneuver-sign-row">
+              {shield ? <div className="shield">{shield}</div> : null}
+              {exitTo ? <div className="maneuver-exit-to">{exitTo}</div> : null}
+            </div>
           ) : null}
           <div className={`maneuver-instr ${imminent && !arriving ? 'is-imminent' : ''}`} style={T.body1m}>
             {arriving ? 'You have arrived' : instructionText}
@@ -3364,8 +3452,8 @@ function NavOverlay(props: {
           reads as a missing feature, while a disabled one explains itself.
         */}
         <button
-          className={`round-btn ${muted ? '' : 'on'}`}
-          onClick={() => { if (voiceAvailable) props.onMute(); }}
+          className={`round-btn ${!voiceAvailable || audioMode === 'muted' ? '' : audioMode === 'alerts' ? 'alerts' : 'on'}`}
+          onClick={() => { if (voiceAvailable) props.onCycleAudio(); }}
           // `aria-disabled`, not `disabled`. The whole reason this control exists
           // in its unavailable form is so it "explains itself" — but a `disabled`
           // button is removed from the tab order, so the explanation in its
@@ -3374,11 +3462,24 @@ function NavOverlay(props: {
           aria-disabled={!voiceAvailable}
           aria-label={!voiceAvailable
             ? 'Voice guidance unavailable on this device'
-            : muted ? 'Unmute voice guidance' : 'Mute voice guidance'}
-          aria-pressed={voiceAvailable ? muted : undefined}
-          title={!voiceAvailable ? 'Voice guidance unavailable on this device' : undefined}
+            : audioMode === 'muted'
+              ? 'Unmute voice guidance'
+              : audioMode === 'alerts'
+                ? 'Voice guidance: alerts only'
+                : 'Mute voice guidance'}
+          title={!voiceAvailable
+            ? 'Voice guidance unavailable on this device'
+            : audioMode === 'on'
+              ? 'Voice: on — tap for alerts only'
+              : audioMode === 'alerts'
+                ? 'Voice: alerts only — tap to mute'
+                : 'Voice: muted — tap for all guidance'}
         >
-          {muted || !voiceAvailable ? <IconMute size={ICON.primary} /> : <IconSound size={ICON.primary} />}
+          {muted || !voiceAvailable
+            ? <IconMute size={ICON.primary} />
+            : audioMode === 'alerts'
+              ? <IconWarning size={ICON.primary} />
+              : <IconSound size={ICON.primary} />}
         </button>
         {/*
           The Report pill, at the foot of the lane — Google Maps' own floating
@@ -3878,7 +3979,10 @@ function PreviewCard(props: {
           </div>
         )}
 
-        {route && (
+        {routing && props.destination && (
+          <div className="preview-dest" style={T.body1m}>{props.destination.label}</div>
+        )}
+        {route && !routing && (
           <>
             <div className="preview-dest" style={T.body1m}>{props.destination?.label ?? 'Destination'}</div>
             <div className="preview-rows" role="status">
@@ -4036,6 +4140,9 @@ function SearchScreen(props: {
   units: 'metric' | 'imperial';
   /** Saved Home/Work: a search source of its own, and listed before typing. */
   places: Partial<Record<PlaceSlot, SavedPlace>>;
+  recents: RecentSearch[];
+  onClearRecents: () => void;
+  onClearPlace: (slot: PlaceSlot) => void;
   /**
    * What picking a result will *do*, when it is not the usual thing.
    *
@@ -4153,8 +4260,9 @@ function SearchScreen(props: {
    * and listed before typing: half of all searches are for somewhere the
    * driver has already been, and two of those are one tap away.
    */
-  const savedRows: SearchHit[] = useMemo(() =>
+  const savedRows = useMemo(() =>
     (Object.entries(props.places) as [PlaceSlot, SavedPlace][]).map(([slot, p]) => ({
+      slot,
       label: p.label,
       sub: slot === 'home' ? 'Home' : 'Work',
       pos: p.pos as LatLng,
@@ -4439,7 +4547,7 @@ function SearchScreen(props: {
         {cat && (
           <div className="result-row">
             <span className="result-text">
-              <span style={T.body3m}>Browsing {cat}</span>
+              <span style={T.body3m}>Browsing {categories.find((c) => c.key === cat)?.label ?? cat}</span>
               <span style={{ ...T.sub3, color: ink.secondary }}>{results.length} nearby</span>
             </span>
             <button className="chip" onClick={() => setCat(null)}>Clear</button>
@@ -4545,7 +4653,7 @@ function SearchScreen(props: {
             <div className="section-head" style={{ ...T.body3m, marginTop: DP.P4 }}>Saved</div>
             <ul className="result-list" aria-label="Saved places" onKeyDown={rowKeys}>
               {savedRows.map((r) => (
-                <li key={r.label}>
+                <li key={r.slot} className="saved-row-wrap">
                   <button className="result-row" onClick={() => props.onPick(r.pos, r.label)}>
                     <span className="result-icon"><IconPin size={ICON.secondary} /></span>
                     <span className="result-text">
@@ -4554,6 +4662,42 @@ function SearchScreen(props: {
                     </span>
                     <span className="result-tail">
                       <span className={`source-tag ${r.source}`}>{SOURCE_LABEL[r.source]}</span>
+                      <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => props.onClearPlace(r.slot)}
+                    aria-label={`Clear ${r.sub}`}
+                    title={`Clear ${r.sub}`}
+                  >
+                    <IconClose size={ICON.secondary} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+
+        {!q && !cat && props.recents.length > 0 && (
+          <>
+            <div className="section-head-row">
+              <div style={T.body3m}>Recent</div>
+              <button type="button" className="recents-clear" onClick={props.onClearRecents} aria-label="Clear recent searches">Clear</button>
+            </div>
+            <ul className="result-list" aria-label="Recent searches" onKeyDown={rowKeys}>
+              {props.recents.map((r) => (
+                <li key={`${r.label}-${r.pos[0].toFixed(4)}-${r.pos[1].toFixed(4)}`}>
+                  <button className="result-row" onClick={() => props.onPick(r.pos, r.label)}>
+                    <span className="result-icon"><IconClock size={ICON.secondary} /></span>
+                    <span className="result-text">
+                      <span style={T.body3m}>{r.label}</span>
+                      <span style={{ ...T.sub3, color: ink.secondary }}>
+                        {formatDistance(haversineM(props.location[0], props.location[1], r.pos[0], r.pos[1]), props.units)}
+                      </span>
+                    </span>
+                    <span className="result-tail">
                       <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
                     </span>
                   </button>
@@ -5111,6 +5255,7 @@ function SettingsScreen(props: {
   apiKey: string; setApiKey: (v: string) => void;
   endpoint: string; setEndpoint: (v: string) => void;
   units: 'metric' | 'imperial'; setUnits: (u: 'metric' | 'imperial') => void;
+  avoidances: StoredAvoidances; setAvoidances: (a: StoredAvoidances) => void;
   provenance: RouteProvenance | null;
   /** Set when the browser refused to persist a setting. */
   storageNotice?: string | null;
@@ -5251,6 +5396,27 @@ function SettingsScreen(props: {
             <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
           </span>
         </button>
+
+        <div className="choice-row" style={{ marginTop: DP.P2 }} role="group" aria-label="Route avoidances">
+          {([
+            ['avoidTolls', 'Avoid tolls'],
+            ['avoidHighways', 'Avoid highways'],
+            ['avoidFerries', 'Avoid ferries'],
+          ] as const).map(([key, label]) => {
+            const on = props.avoidances[key];
+            return (
+              <button
+                key={key}
+                type="button"
+                className={`choice ${on ? 'on' : ''}`}
+                aria-pressed={on}
+                onClick={() => props.setAvoidances({ ...props.avoidances, [key]: !on })}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
 
         {/* ---------------------------- drive simulator ---------------------------- */}
         {/*
@@ -5502,7 +5668,9 @@ function ImportScreen(props: {
    * refusal.
    */
   const [lastStage, setLastStage] = useState<string | null>(null);
-  if (props.progress && props.progress.stage !== lastStage) setLastStage(props.progress.stage);
+  useEffect(() => {
+    if (props.progress) setLastStage(props.progress.stage);
+  }, [props.progress]);
 
   const running = !!props.progress;
   const phase = running && props.progress

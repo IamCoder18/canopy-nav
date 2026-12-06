@@ -21,7 +21,8 @@ import { destinationPoint, lookAheadAlongRoute, lookAheadMetres, pointAtDistance
 // trip between them. See `NO_FIX_POSITION`.
 import { NO_FIX_POSITION } from '../nav/location';
 import { buildStyle, navOverlays, offlineStyleSpec, NIGHT } from './style';
-import { applyOverlays, type TrafficOverlay } from './overlays';
+import { applyOverlays, type LocationInput, type TrafficOverlay } from './overlays';
+import { attachLongPress } from './longPress';
 import { adoptStyle } from './adoptStyle';
 import type { OsmDataset } from '../osm/engine.worker';
 import { attachStoredMap } from './pmtiles';
@@ -39,7 +40,9 @@ export interface MapViewProps {
   traffic?: TrafficOverlay[];
   origin: LatLng | null;
   destination: LatLng | null;
-  location: LatLng | null;
+  location: LocationInput;
+  /** Optional horizontal GPS accuracy in metres, for a true-scale accuracy ring. */
+  locationAccuracy?: number | null;
   /** Turn-by-turn points to dot along the route. */
   maneuverPoints: LatLng[];
   /** The driver's own reports, marked where they were made. */
@@ -285,12 +288,10 @@ export function MapView(props: MapViewProps) {
       },
     });
 
-    m.on('click', (e) => clickRef.current?.([e.lngLat.lng, e.lngLat.lat]));
-    let pressTimer: ReturnType<typeof setTimeout> | null = null;
-    m.on('mousedown', (e) => {
-      pressTimer = setTimeout(() => longPressRef.current?.([e.lngLat.lng, e.lngLat.lat]), 550);
-    });
-    m.on('mouseup', () => { if (pressTimer) clearTimeout(pressTimer); });
+    const onClick = (e: { lngLat: { lng: number; lat: number } }) =>
+      clickRef.current?.([e.lngLat.lng, e.lngLat.lat]);
+    m.on('click', onClick);
+    const detachLongPress = attachLongPress(m, (p) => longPressRef.current?.(p));
 
     /**
      * Handovers from the camera to the driver.
@@ -388,10 +389,10 @@ export function MapView(props: MapViewProps) {
     m.on('zoomend', onZoomEnd);
 
     return () => {
-      // `m.remove()` detaches the map's own listeners but leaves a pending
-      // press timer armed, which would then call into refs of a component that
-      // is already gone.
-      if (pressTimer) clearTimeout(pressTimer);
+      // Detach long-press listeners and cancel any pending press timer so a
+      // removed map never calls into refs of an unmounted component.
+      detachLongPress();
+      m.off('click', onClick);
       m.off('rotate', onRotate);
       m.off('moveend', onMoveEnd);
       m.off('zoomstart', onZoomStart);
@@ -504,7 +505,7 @@ export function MapView(props: MapViewProps) {
     // on every one of App's 1 Hz re-renders, so depending on it would
     // re-serialise the province every second whether or not anything visible
     // had changed. These are the values `applyOverlays` actually reads.
-  }, [props.route, props.travelled, props.traffic, props.origin, props.destination, props.location, props.maneuverPoints, props.reportPoints, props.dataset]);
+  }, [props.route, props.travelled, props.traffic, props.origin, props.destination, props.location, props.locationAccuracy, props.maneuverPoints, props.reportPoints, props.dataset]);
 
   /* ---------------------------- camera ------------------------------- */
   useEffect(() => {

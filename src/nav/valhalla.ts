@@ -119,7 +119,16 @@ export interface Route {
 
 export type Costing = 'auto' | 'bicycle' | 'pedestrian';
 
-export interface RouteRequest {
+export interface RouteAvoidances {
+  /** Avoid toll roads (`costing_options.auto.use_tolls = 0`). */
+  avoidTolls?: boolean;
+  /** Avoid highways/motorways (`costing_options.auto.use_highways = 0`). */
+  avoidHighways?: boolean;
+  /** Avoid ferries (`costing_options.auto.use_ferry = 0`). */
+  avoidFerries?: boolean;
+}
+
+export interface RouteRequest extends RouteAvoidances {
   from: LatLng;
   to: LatLng;
   costing?: Costing;
@@ -387,11 +396,18 @@ export function buildValhallaRequestBody(
     // Turnarounds, u-turns and unpaved roads are what make car routes feel wrong.
     body.shape_format = 'polyline6';
     (body as Record<string, unknown>).filters = {
-      attributes: ['edge.surface', 'edge.access', 'edge.impovability'],
+      attributes: ['edge.surface', 'edge.access'],
       exclude_polygons: [],
     };
+    const autoOpts: Record<string, unknown> = {
+      use_roads: 0.95,
+      use_tolls: req.avoidTolls ? 0 : 0.5,
+      ignore_closures: false,
+    };
+    if (req.avoidHighways) autoOpts.use_highways = 0;
+    if (req.avoidFerries) autoOpts.use_ferry = 0;
     (body as Record<string, unknown>).costing_options = {
-      auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false },
+      auto: autoOpts,
     };
   }
   if (req.avoid?.length) {

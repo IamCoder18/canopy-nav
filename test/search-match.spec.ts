@@ -17,9 +17,10 @@ import { describe, it, expect } from 'vitest';
 import { fold, foldTokens, tokenForms } from '../src/search/text';
 import { fuzzyTolerance, editDistance } from '../src/search/fuzzy';
 import {
-  parseQuery, scoreName, scoreText, scoreGazetteer, searchGazetteer,
+  parseQuery, parseCoordinateQuery, scoreName, scoreText, scoreGazetteer, searchGazetteer,
   searchIndex, suggestName, type GazEntry,
 } from '../src/search/gaz';
+import { searchAll } from '../src/search/all';
 
 const NEAR: [number, number] = [-114.0719, 51.0447]; // Calgary
 
@@ -323,6 +324,86 @@ describe('suggestName', () => {
   it('offers nothing for a query that is not close to anything', () => {
     expect(suggestName(gaz, 'zzzzqqqq')).toBeNull();
     expect(suggestName(gaz, 'ab')).toBeNull();
+  });
+});
+
+describe('parseCoordinateQuery and coordinate search', () => {
+  it('parses comma-separated and space-separated decimal coordinates', () => {
+    expect(parseCoordinateQuery('51.0447, -114.0719')).toEqual({
+      lat: 51.0447,
+      lon: -114.0719,
+      label: '51.0447, -114.0719',
+    });
+    expect(parseCoordinateQuery('51.0447,-114.0719')).toEqual({
+      lat: 51.0447,
+      lon: -114.0719,
+      label: '51.0447, -114.0719',
+    });
+    expect(parseCoordinateQuery('51.0447 -114.0719')).toEqual({
+      lat: 51.0447,
+      lon: -114.0719,
+      label: '51.0447, -114.0719',
+    });
+    expect(parseCoordinateQuery('  -33.8688 ,  +151.2093  ')).toEqual({
+      lat: -33.8688,
+      lon: 151.2093,
+      label: '-33.8688, 151.2093',
+    });
+    expect(parseCoordinateQuery('0, 0')).toEqual({
+      lat: 0,
+      lon: 0,
+      label: '0, 0',
+    });
+    const negZero = parseCoordinateQuery('-0.0, -0.0');
+    expect(negZero).toEqual({
+      lat: 0,
+      lon: 0,
+      label: '0, 0',
+    });
+    expect(Object.is(negZero!.lat, 0)).toBe(true);
+    expect(Object.is(negZero!.lon, 0)).toBe(true);
+    expect(parseCoordinateQuery('90, -180')).toEqual({
+      lat: 90,
+      lon: -180,
+      label: '90, -180',
+    });
+  });
+
+  it('rejects out-of-range coordinates and non-coordinate queries', () => {
+    expect(parseCoordinateQuery('90.0001, 0')).toBeNull();
+    expect(parseCoordinateQuery('-91, 0')).toBeNull();
+    expect(parseCoordinateQuery('0, 180.0001')).toBeNull();
+    expect(parseCoordinateQuery('0, -181')).toBeNull();
+    expect(parseCoordinateQuery('51.0447')).toBeNull();
+    expect(parseCoordinateQuery('51.0447, -114.0719, 100')).toBeNull();
+    expect(parseCoordinateQuery('51.0447, calgary')).toBeNull();
+    expect(parseCoordinateQuery('66 12')).toBeNull();
+    expect(parseCoordinateQuery('123 main')).toBeNull();
+    expect(parseCoordinateQuery('')).toBeNull();
+  });
+
+  it('returns a synthetic coordinate hit from scoreGazetteer even with an empty gazetteer', () => {
+    const hits = scoreGazetteer([], '51.0447, -114.0719', NEAR, 12);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].entry.lat).toBe(51.0447);
+    expect(hits[0].entry.lon).toBe(-114.0719);
+    expect(hits[0].entry.name).toBe('51.0447, -114.0719');
+    expect(hits[0].entry.cat).toBe('coordinates');
+    expect(hits[0].score).toBeGreaterThan(1000);
+  });
+
+  it('returns a single coordinate hit from searchAll across multiple regions', () => {
+    const fakeLib = {
+      all: [
+        { id: 'ab', name: 'Alberta', dataset: { gaz: [entry('Calgary')] } },
+        { id: 'bc', name: 'British Columbia', dataset: { gaz: [entry('Vancouver')] } },
+      ],
+    } as Parameters<typeof searchAll>[0];
+    const hits = searchAll(fakeLib, '51.0447 -114.0719', NEAR, 20);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].entry.lat).toBe(51.0447);
+    expect(hits[0].entry.lon).toBe(-114.0719);
+    expect(hits[0].regionName).toBe('Coordinates');
   });
 });
 

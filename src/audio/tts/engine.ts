@@ -102,6 +102,7 @@ export class TtsEngine {
   private readonly opts: Required<Pick<TtsEngineOptions, 'cacheSize'>> & TtsEngineOptions;
   private readonly cache = new Map<string, Float32Array>();
   private primeQueue: PrimeItem[] = [];
+  private primeGen = 0;
   private priming = false;
   /** A demand speak is in flight; the background pass stands down for it. */
   private speakPending = false;
@@ -209,6 +210,7 @@ export class TtsEngine {
    * about it would be noise.
    */
   prime(items: PrimeItem[]): void {
+    this.primeGen += 1;
     this.primeQueue = items.slice();
     void this.pumpPrime();
   }
@@ -225,13 +227,25 @@ export class TtsEngine {
           await new Promise((r) => setTimeout(r, 50));
           continue;
         }
+        const gen = this.primeGen;
         const item = this.primeQueue.shift();
         if (!item) break;
-        try {
-          await this.clauseAudio(splitClauses(normalizeForSpeech(item.text))[0], profileFor(item.emotion ?? 'neutral', this.opts.voicePref ?? 'female'));
-        } catch {
-          // See `prime`: a missed prime is a live synthesis later, not an error.
+        const clauses = splitClauses(normalizeForSpeech(item.text)).filter((c) => c.trim().length > 0);
+        if (clauses.length === 0) continue;
+        const profile = profileFor(item.emotion ?? 'neutral', this.opts.voicePref ?? 'female');
+        for (const clause of clauses) {
+          if (gen !== this.primeGen) break;
+          while (this.speakPending && gen === this.primeGen) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          if (gen !== this.primeGen) break;
+          try {
+            await this.clauseAudio(clause, profile);
+          } catch {
+            // See `prime`: a missed prime is a live synthesis later, not an error.
+          }
         }
+        if (gen !== this.primeGen) continue;
         // Let the map draw between prompts. This is background work on the
         // thread that also renders the map and answers touches, and a chain of
         // `setTimeout(0)` clauses leaves it no idle time at all — measured as

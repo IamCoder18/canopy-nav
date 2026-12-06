@@ -43,6 +43,24 @@ import type { LatLng } from '../geo';
 import { distanceBias, haversineM } from '../geo';
 import { fold, foldTokens, tokenForms } from './text';
 import { fuzzyTolerance, editDistance } from './fuzzy';
+import { parseCoordinateQuery, type CoordinateQuery } from './results';
+
+export { parseCoordinateQuery, type CoordinateQuery };
+
+/** Score for an explicit coordinate query, above any name match. */
+export const COORDINATE_SCORE = 1200;
+
+/** Build a synthetic gazetteer entry for a parsed coordinate query. */
+export function coordinateGazEntry(coord: CoordinateQuery): GazEntry {
+  return {
+    id: `coord:${coord.lat},${coord.lon}`,
+    name: coord.label,
+    lat: coord.lat,
+    lon: coord.lon,
+    cat: 'coordinates',
+    rank: 100,
+  };
+}
 
 export interface GazEntry {
   id?: string;
@@ -310,6 +328,10 @@ export function scoreGazetteer<T extends GazEntry>(
   near?: LatLng,
   limit = 12,
 ): ScoredHit<T>[] {
+  const coord = parseCoordinateQuery(q);
+  if (coord) {
+    return limit > 0 ? [{ entry: coordinateGazEntry(coord) as T, score: COORDINATE_SCORE }] : [];
+  }
   const query = parseQuery(q);
   if (!query) return [];
   const idx = searchIndex(gaz);

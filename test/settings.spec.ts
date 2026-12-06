@@ -18,8 +18,12 @@
 import { describe, it, expect } from 'vitest';
 import {
   SETTINGS_KEYS, DEFAULT_SELECTION, DEFAULT_UNITS,
+  DEFAULT_AVOIDANCES, DEFAULT_AUDIO_MODE, MAX_RECENTS,
   readSelection, writeSelection, readUnits, writeUnits,
   readApiKey, writeApiKey, readEndpoint, writeEndpoint,
+  readRecents, pushRecent, clearRecents,
+  readAvoidances, writeAvoidances,
+  readAudioMode, writeAudioMode, nextAudioMode,
   validateEndpoint, isEndpointUsable,
   type Store,
 } from '../src/settings';
@@ -240,5 +244,93 @@ describe('readiness agrees with validation', () => {
 
   it('reports a well-formed endpoint as ready', () => {
     expect(customRow('http://192.168.1.10:8002').ready).toBe(true);
+  });
+});
+
+describe('recent searches', () => {
+  it('pushes newest first, dedupes by label and proximity, and caps at MAX_RECENTS', () => {
+    const s = memStore();
+    pushRecent({ pos: [-114.07, 51.05], label: 'Calgary Tower' }, s);
+    pushRecent({ pos: [-114.13, 51.08], label: 'University' }, s);
+    // Same label (different case) moves to top without duplicating.
+    pushRecent({ pos: [-114.07, 51.05], label: 'calgary tower' }, s);
+    const list = readRecents(s);
+    expect(list.map((r) => r.label)).toEqual(['calgary tower', 'University']);
+
+    // Proximity dedupe (~5 m away with different label) replaces the old entry.
+    pushRecent({ pos: [-114.13001, 51.08001], label: 'U of C' }, s);
+    expect(readRecents(s).map((r) => r.label)).toEqual(['U of C', 'calgary tower']);
+
+    // Cap at MAX_RECENTS (8).
+    for (let i = 0; i < 12; i += 1) {
+      pushRecent({ pos: [-114 + i * 0.1, 51 + i * 0.1], label: `Place ${i}` }, s);
+    }
+    const capped = readRecents(s);
+    expect(capped).toHaveLength(MAX_RECENTS);
+    expect(capped[0].label).toBe('Place 11');
+  });
+
+  it('ignores invalid coordinates or blank labels and clears cleanly', () => {
+    const s = memStore();
+    pushRecent({ pos: [999, 0], label: 'Nowhere' }, s);
+    pushRecent({ pos: [-114.07, 51.05], label: '   ' }, s);
+    expect(readRecents(s)).toEqual([]);
+
+    pushRecent({ pos: [-114.07, 51.05], label: 'Home' }, s);
+    expect(readRecents(s)).toHaveLength(1);
+    clearRecents(s);
+    expect(readRecents(s)).toEqual([]);
+    expect(s.data.has(SETTINGS_KEYS.recents)).toBe(false);
+  });
+
+  it('survives corrupt entries and null store', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.recents, '{bad json');
+    expect(readRecents(s)).toEqual([]);
+    s.setItem(SETTINGS_KEYS.recents, JSON.stringify([{ pos: 'bad', label: 'x' }, { pos: [-114, 51], label: 'Valid', ts: 1 }]));
+    expect(readRecents(s)).toEqual([{ pos: [-114, 51], label: 'Valid', ts: 1 }]);
+    expect(readRecents(null)).toEqual([]);
+  });
+});
+
+describe('route avoidances', () => {
+  it('defaults to all false and round-trips booleans', () => {
+    const s = memStore();
+    expect(readAvoidances(s)).toEqual(DEFAULT_AVOIDANCES);
+    writeAvoidances({ avoidTolls: true, avoidHighways: false, avoidFerries: true }, s);
+    expect(readAvoidances(s)).toEqual({ avoidTolls: true, avoidHighways: false, avoidFerries: true });
+  });
+
+  it('validates fields independently and survives corrupt input', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.avoidances, JSON.stringify({ avoidTolls: true, avoidHighways: 'yes', avoidFerries: 1 }));
+    expect(readAvoidances(s)).toEqual({ avoidTolls: true, avoidHighways: false, avoidFerries: false });
+    s.setItem(SETTINGS_KEYS.avoidances, 'not json');
+    expect(readAvoidances(s)).toEqual(DEFAULT_AVOIDANCES);
+    expect(readAvoidances(null)).toEqual(DEFAULT_AVOIDANCES);
+  });
+});
+
+describe('audio mode', () => {
+  it('defaults to on, cycles on -> alerts -> muted -> on, and persists', () => {
+    const s = memStore();
+    expect(readAudioMode(s)).toBe(DEFAULT_AUDIO_MODE);
+    expect(nextAudioMode('on')).toBe('alerts');
+    expect(nextAudioMode('alerts')).toBe('muted');
+    expect(nextAudioMode('muted')).toBe('on');
+
+    writeAudioMode('alerts', s);
+    expect(readAudioMode(s)).toBe('alerts');
+    writeAudioMode('muted', s);
+    expect(readAudioMode(s)).toBe('muted');
+    writeAudioMode('on', s);
+    expect(readAudioMode(s)).toBe('on');
+  });
+
+  it('falls back to default on unknown values or null store', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.audioMode, 'loud');
+    expect(readAudioMode(s)).toBe('on');
+    expect(readAudioMode(null)).toBe('on');
   });
 });

@@ -67,6 +67,10 @@ export interface LegStep {
   shapeIndex: number;
   /** Road shield text, e.g. "I-95" — Valhalla puts it in the `sign` object. */
   shield?: string;
+  /** Highway signpost / destination text, e.g. "Calgary / Banff" from `sign.exit_to_elements`. */
+  exitTo?: string;
+  /** Spoken pre-transition prompt from Valhalla, when provided. */
+  verbalInstruction?: string;
   roundaboutExits?: number;
 }
 
@@ -74,6 +78,30 @@ export interface LegStep {
 export function shieldOf(m: { sign?: { exit_number_elements?: { text: string }[] } }): string | undefined {
   const t = m.sign?.exit_number_elements?.map((e) => e.text).join('').trim();
   return t || undefined;
+}
+
+/** Highway signpost / destination text (e.g. "Calgary / Banff"), from Valhalla's `sign.exit_to_elements`. */
+export function exitToOf(m: { sign?: { exit_to_elements?: { text: string }[] } }): string | undefined {
+  const parts = m.sign?.exit_to_elements
+    ?.map((e) => e.text.trim())
+    .filter((t) => t.length > 0);
+  return parts && parts.length > 0 ? parts.join(' / ') : undefined;
+}
+
+/**
+ * Spoken prompt text for a maneuver.
+ *
+ * Valhalla's `verbal_pre_transition_instruction` is phrased for speech
+ * (expanding abbreviations and adding natural phrasing), whereas `instruction`
+ * is the terse visual banner text. Prefer the verbal form when non-empty and
+ * fall back to the visual instruction.
+ */
+export function spokenInstructionOf(m: {
+  instruction: string;
+  verbal_pre_transition_instruction?: string;
+}): string {
+  const verbal = m.verbal_pre_transition_instruction?.replace(/\s+/g, ' ').trim();
+  return verbal || shortInstruction(m.instruction);
 }
 
 /**

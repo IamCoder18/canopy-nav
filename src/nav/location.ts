@@ -186,40 +186,41 @@ export function useLocation(enabled = true): LocationState {
 
   useEffect(() => {
     if (!enabled) return;
-    let cleanup: (() => void) | null = null;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    void (async () => {
-      const isNative =
-        typeof window !== 'undefined' &&
-        ((window as any).Capacitor?.isNativePlatform?.() ?? false);
+    const isNative =
+      typeof window !== 'undefined' &&
+      ((window as any).Capacitor?.isNativePlatform?.() ?? false);
+    nativeRef.current = isNative;
 
-      const onF = (f: Fix) => onFix.current(f);
-      const onE = (e: string) => onError.current(e);
+    const onF = (f: Fix) => {
+      if (!cancelled) onFix.current(f);
+    };
+    const onE = (e: string) => {
+      if (!cancelled) onError.current(e);
+    };
 
-      // Both paths are the Web Geolocation API now, so the choice is only about
-      // how the resulting fix is *labelled* in the UI.
-      const stop = watchDevice(onF, onE);
-      if (cancelled) stop();
-      else cleanup = stop;
+    // Both paths are the Web Geolocation API now, so the choice is only about
+    // how the resulting fix is *labelled* in the UI.
+    const stop = watchDevice(onF, onE);
 
-      nativeRef.current = isNative;
-      setState((s) => ({ ...s, mode: isNative ? 'device' : 'browser' }));
+    setState((s) => ({ ...s, mode: isNative ? 'device' : 'browser' }));
 
-      // Safety net: if nothing arrives in 6s, keep simulating. This is a
-      // one-way downgrade on purpose — a later real fix restores the mode in
-      // `onFix`, so a slow lock recovers instead of being mislabelled forever.
-      const timer = setTimeout(() => {
-        setState((s) => (s.fix.ts === 0 || Date.now() - s.fix.ts > 6000
-          ? { ...s, mode: 'simulated', error: s.error ?? 'No location fix yet' }
-          : s));
-      }, 6000);
-      return () => clearTimeout(timer);
-    })();
+    // Safety net: if nothing arrives in 6s, keep simulating. This is a
+    // one-way downgrade on purpose — a later real fix restores the mode in
+    // `onFix`, so a slow lock recovers instead of being mislabelled forever.
+    timer = setTimeout(() => {
+      if (cancelled) return;
+      setState((s) => (s.fix.ts === 0 || Date.now() - s.fix.ts > 6000
+        ? { ...s, mode: 'simulated', error: s.error ?? 'No location fix yet' }
+        : s));
+    }, 6000);
 
     return () => {
       cancelled = true;
-      cleanup?.();
+      if (timer !== null) clearTimeout(timer);
+      stop();
     };
   }, [enabled]);
 

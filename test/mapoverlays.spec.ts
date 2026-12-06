@@ -18,9 +18,9 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { applyOverlays, type OverlayInputs } from '../src/map/overlays';
+import { applyOverlays, accuracyCircleRing, locationToGeoJSON, type OverlayInputs } from '../src/map/overlays';
 import type { Map as MLMap } from 'maplibre-gl';
-import type { LatLng } from '../src/geo';
+import { haversineM, type LatLng } from '../src/geo';
 
 const OVERLAY_IDS = [
   'canopy-route',
@@ -156,5 +156,54 @@ describe('applyOverlays skips unchanged data', () => {
       getZoom: () => 14,
     } as unknown as MLMap;
     expect(() => applyOverlays(bare, props({ route }))).not.toThrow();
+  });
+
+  it('re-sends canopy-location when locationAccuracy changes and skips when unchanged', () => {
+    const { map, calls } = stubMap();
+    applyOverlays(map, props({ location: A, locationAccuracy: 25 }));
+    applyOverlays(map, props({ location: A, locationAccuracy: 25 }));
+    expect(calls.get('canopy-location')).toBe(1);
+    applyOverlays(map, props({ location: A, locationAccuracy: 60 }));
+    expect(calls.get('canopy-location')).toBe(2);
+    expect(calls.get('canopy-route')).toBe(1);
+  });
+});
+
+describe('locationToGeoJSON — metre-scaled accuracy ring', () => {
+  it('emits only a Point without accuracy property when accuracy is omitted', () => {
+    const fc = locationToGeoJSON(A);
+    expect(fc.features).toHaveLength(1);
+    expect(fc.features[0].geometry.type).toBe('Point');
+    expect(fc.features[0].properties).toEqual({});
+  });
+
+  it('emits a Point with accuracy and a true metre-scaled Polygon when accuracy is provided', () => {
+    const radiusM = 50;
+    const fc = locationToGeoJSON(A, radiusM);
+    expect(fc.features).toHaveLength(2);
+    expect(fc.features[0].geometry.type).toBe('Point');
+    expect(fc.features[0].properties).toEqual({ accuracy: radiusM });
+    const poly = fc.features[1];
+    expect(poly.geometry.type).toBe('Polygon');
+    const ring = (poly.geometry as GeoJSON.Polygon).coordinates[0];
+    expect(ring[0]).toEqual(ring[ring.length - 1]);
+    for (const pt of ring) {
+      const d = haversineM(A[0], A[1], pt[0], pt[1]);
+      expect(d).toBeGreaterThan(radiusM * 0.98);
+      expect(d).toBeLessThan(radiusM * 1.02);
+    }
+  });
+
+  it('supports a Fix-shaped { pos, accuracy } location object', () => {
+    const fc = locationToGeoJSON({ pos: A, accuracy: 20 });
+    expect(fc.features).toHaveLength(2);
+    expect(fc.features[0].properties).toEqual({ accuracy: 20 });
+  });
+
+  it('falls back gracefully for non-positive or non-finite accuracy', () => {
+    expect(locationToGeoJSON(A, 0).features).toHaveLength(1);
+    expect(locationToGeoJSON(A, -10).features).toHaveLength(1);
+    expect(locationToGeoJSON(A, Number.NaN).features).toHaveLength(1);
+    expect(accuracyCircleRing(A, 30, 16)).toHaveLength(17);
   });
 });

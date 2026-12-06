@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { routeOnValhalla, valhallaStatus, RoutingError, VALHALLA_ENDPOINT } from '../src/nav/valhalla';
+import { buildValhallaRequestBody, routeOnValhalla, valhallaStatus, RoutingError, VALHALLA_ENDPOINT } from '../src/nav/valhalla';
 import { decodePolyline, formatDuration, type LatLng } from '../src/geo';
 
 /** Precision-6 polyline encoder (Google's algorithm). */
@@ -181,11 +181,59 @@ describe('routeOnValhalla — request', () => {
     const body = lastBody();
     expect(body.shape_format).toBe('polyline6');
     expect(body.filters).toEqual({
-      attributes: ['edge.surface', 'edge.access', 'edge.impovability'],
+      attributes: ['edge.surface', 'edge.access'],
       exclude_polygons: [],
     });
     expect(body.costing_options).toEqual({
       auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false },
+    });
+  });
+
+  it('wires route avoidances into costing_options.auto and preserves defaults when omitted or false', () => {
+    const base = buildValhallaRequestBody({ from: FROM, to: TO }, 'km');
+    expect(base.filters).toEqual({
+      attributes: ['edge.surface', 'edge.access'],
+      exclude_polygons: [],
+    });
+    expect(base.costing_options).toEqual({
+      auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false },
+    });
+
+    const explicitFalse = buildValhallaRequestBody(
+      { from: FROM, to: TO, avoidTolls: false, avoidHighways: false, avoidFerries: false },
+      'km',
+    );
+    expect(explicitFalse.costing_options).toEqual({
+      auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false },
+    });
+
+    const tolls = buildValhallaRequestBody({ from: FROM, to: TO, avoidTolls: true }, 'km');
+    expect(tolls.costing_options).toEqual({
+      auto: { use_roads: 0.95, use_tolls: 0, ignore_closures: false },
+    });
+
+    const highways = buildValhallaRequestBody({ from: FROM, to: TO, avoidHighways: true }, 'km');
+    expect(highways.costing_options).toEqual({
+      auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false, use_highways: 0 },
+    });
+
+    const ferries = buildValhallaRequestBody({ from: FROM, to: TO, avoidFerries: true }, 'km');
+    expect(ferries.costing_options).toEqual({
+      auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false, use_ferry: 0 },
+    });
+
+    const all = buildValhallaRequestBody(
+      { from: FROM, to: TO, avoidTolls: true, avoidHighways: true, avoidFerries: true },
+      'km',
+    );
+    expect(all.costing_options).toEqual({
+      auto: {
+        use_roads: 0.95,
+        use_tolls: 0,
+        ignore_closures: false,
+        use_highways: 0,
+        use_ferry: 0,
+      },
     });
   });
 

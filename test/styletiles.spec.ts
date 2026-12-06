@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { buildStyle, NIGHT, remapPaint, type LayerDef } from '../src/map/style';
 
 /**
  * The guard, mirrored from `src/map/style.ts`.
@@ -116,5 +117,112 @@ describe('guardOrderComparisons — leaves everything else alone', () => {
     // The second pass finds no unguarded order comparison: `["has", …]` is not
     // one, and the wrapped comparison already has `all` above it.
     expect(twice).toEqual(once);
+  });
+});
+
+describe('remapPaint — OpenFreeMap transportation road hierarchy', () => {
+  const makeTransport = (id: string, paint: Record<string, unknown> = {}): LayerDef => ({
+    id,
+    type: 'line',
+    'source-layer': 'transportation',
+    paint,
+  });
+
+  it('assigns distinct hierarchy colours to motorway, major, minor, and casing layers', () => {
+    const motorway = makeTransport('highway_motorway_inner', {
+      'line-width': { stops: [[6, 1], [14, 4]] },
+    });
+    const major = makeTransport('highway_major_inner');
+    const minor = makeTransport('highway_minor');
+    const motorwayCasing = makeTransport('highway_motorway_casing', {
+      'line-width': { stops: [[6, 2], [14, 6]] },
+    });
+    const majorCasing = makeTransport('highway_major_casing');
+    const minorCasing = makeTransport('highway_minor_casing');
+
+    for (const l of [motorway, major, minor, motorwayCasing, majorCasing, minorCasing]) {
+      remapPaint(l);
+    }
+
+    expect(motorway.paint?.['line-color']).toBe(NIGHT.motorway);
+    expect(major.paint?.['line-color']).toBe(NIGHT.highway);
+    expect(minor.paint?.['line-color']).toBe(NIGHT.road);
+    expect(motorwayCasing.paint?.['line-color']).toBe(NIGHT.motorwayCasing);
+    expect(majorCasing.paint?.['line-color']).toBe(NIGHT.arterialCasing);
+    expect(minorCasing.paint?.['line-color']).toBe(NIGHT.roadCasing);
+
+    // All four primary hierarchy layers must have distinct colours.
+    expect(new Set([
+      motorway.paint?.['line-color'],
+      major.paint?.['line-color'],
+      minor.paint?.['line-color'],
+      motorwayCasing.paint?.['line-color'],
+    ]).size).toBe(4);
+
+    // Casing layers preserve 0.9 opacity; motorway stops are scaled by 1.15.
+    expect(motorwayCasing.paint?.['line-opacity']).toBe(0.9);
+    expect(minorCasing.paint?.['line-opacity']).toBe(0.9);
+    expect((motorway.paint?.['line-width'] as { stops: [number, number][] }).stops[1][1]).toBeCloseTo(4.6, 5);
+  });
+
+  it('routes trunk_link, motorway_link, and hyphenated link IDs to highway/arterial colours rather than motorway', () => {
+    const trunkLink = makeTransport('highway_trunk_link');
+    const motorwayLink = makeTransport('highway_motorway_link');
+    const hyphenMotorwayLink = makeTransport('highway-motorway-link');
+    const hyphenTrunkLink = makeTransport('highway-trunk-link');
+    const motorwayLinkCasing = makeTransport('highway_motorway_link_casing');
+    const trunkLinkCasing = makeTransport('highway-trunk-link-casing');
+    const streamCasing: LayerDef = { id: 'stream_casing', type: 'line', 'source-layer': 'waterway', paint: {} };
+    const canalCasing: LayerDef = { id: 'canal_casing', type: 'line', 'source-layer': 'waterway', paint: {} };
+
+    for (const l of [
+      trunkLink,
+      motorwayLink,
+      hyphenMotorwayLink,
+      hyphenTrunkLink,
+      motorwayLinkCasing,
+      trunkLinkCasing,
+      streamCasing,
+      canalCasing,
+    ]) {
+      remapPaint(l);
+    }
+
+    expect(trunkLink.paint?.['line-color']).toBe(NIGHT.highway);
+    expect(motorwayLink.paint?.['line-color']).toBe(NIGHT.highway);
+    expect(hyphenMotorwayLink.paint?.['line-color']).toBe(NIGHT.highway);
+    expect(hyphenTrunkLink.paint?.['line-color']).toBe(NIGHT.highway);
+    expect(motorwayLinkCasing.paint?.['line-color']).toBe(NIGHT.arterialCasing);
+    expect(trunkLinkCasing.paint?.['line-color']).toBe(NIGHT.arterialCasing);
+    expect(streamCasing.paint?.['line-color']).toBe(NIGHT.waterDeep);
+    expect(canalCasing.paint?.['line-color']).toBe(NIGHT.waterDeep);
+  });
+
+  it('applies road hierarchy through buildStyle()', async () => {
+    const mockStyle = {
+      version: 8,
+      sources: { openmaptiles: { type: 'vector', url: 'https://example.invalid/tiles.json' } },
+      layers: [
+        { id: 'background', type: 'background', paint: {} },
+        { id: 'highway_motorway_inner', type: 'line', source: 'openmaptiles', 'source-layer': 'transportation', paint: {} },
+        { id: 'highway_major_inner', type: 'line', source: 'openmaptiles', 'source-layer': 'transportation', paint: {} },
+        { id: 'highway_minor', type: 'line', source: 'openmaptiles', 'source-layer': 'transportation', paint: {} },
+        { id: 'highway_motorway_casing', type: 'line', source: 'openmaptiles', 'source-layer': 'transportation', paint: {} },
+      ],
+    };
+    const fetcher = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => structuredClone(mockStyle),
+    })) as unknown as typeof fetch;
+
+    const built = await buildStyle({ fetcher });
+    const colorOf = (id: string) =>
+      (built.layers.find((l) => l.id === id) as LayerDef | undefined)?.paint?.['line-color'];
+
+    expect(colorOf('highway_motorway_inner')).toBe(NIGHT.motorway);
+    expect(colorOf('highway_major_inner')).toBe(NIGHT.highway);
+    expect(colorOf('highway_minor')).toBe(NIGHT.road);
+    expect(colorOf('highway_motorway_casing')).toBe(NIGHT.motorwayCasing);
   });
 });
