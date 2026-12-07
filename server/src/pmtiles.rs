@@ -147,7 +147,7 @@ impl Writer {
             }
         }
         let meta = gzip(&serde_json::to_vec(
-            &serde_json::json!({"name":"Canopy offline map","format":"pbf","attribution":"© OpenStreetMap contributors","vector_layers":[{"id":"roads","fields":{"class":"String","name":"String"}},{"id":"water","fields":{"class":"String"}},{"id":"green","fields":{"class":"String"}}]}),
+            &serde_json::json!({"name":"Canopy offline map","format":"pbf","attribution":"© OpenStreetMap contributors","vector_layers":[{"id":"roads","fields":{"class":"String","name":"String"}},{"id":"water","fields":{"class":"String","name":"String"}},{"id":"green","fields":{"class":"String"}},{"id":"landuse","fields":{"class":"String"}},{"id":"building","fields":{"class":"String"}},{"id":"place","fields":{"class":"String","name":"String"}},{"id":"poi","fields":{"class":"String","name":"String"}}]}),
         )?)?;
         let root_off = 127;
         let meta_off = root_off + root.len() as u64;

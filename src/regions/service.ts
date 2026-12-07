@@ -1,4 +1,5 @@
 import { validateManifest, diskGate, type BundleManifest } from './bundle';
+import type { BundleRecord } from './bundlestore';
 import type { PackServiceSettings } from '../settings';
 export interface BuildStatus {
   id: string; state: 'queued' | 'running' | 'done' | 'failed';
@@ -116,6 +117,140 @@ export interface BuildSummary extends BuildStatus {
   inputs: { filename: string; bytes: number }[];
   /** Seconds since the build was submitted, or `null` when the server is unsure. */
   ageSecs: number | null;
+  /** Optional ISO-8601 build creation timestamp (e.g. from catalog metadata). */
+  created?: string;
+  /** Optional region name associated with the build. */
+  region?: string;
+}
+
+/** One entry in an optional JSON pack catalog. */
+export interface CatalogBuild {
+  id: string;
+  region?: string;
+  created: string;
+  url?: string;
+  bytes?: number;
+  inputs: { filename: string; bytes: number }[];
+}
+
+/**
+ * Fetch an optional JSON pack catalog from `url`, returning `[]` when the
+ * server responds with 404.
+ */
+export async function listCatalog(url: string, signal?: AbortSignal): Promise<CatalogBuild[]> {
+  const parsed = packServerUrl(url);
+  const res = await fetch(parsed.href, {
+    redirect: 'error',
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    signal,
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) throw new Error(`Catalog request failed (HTTP ${res.status})`);
+  const body = (await res.json()) as unknown;
+  const rawList = Array.isArray(body)
+    ? body
+    : body && typeof body === 'object'
+      ? Array.isArray((body as { builds?: unknown }).builds)
+        ? (body as { builds: unknown[] }).builds
+        : Array.isArray((body as { packs?: unknown }).packs)
+          ? (body as { packs: unknown[] }).packs
+          : Array.isArray((body as { catalog?: unknown }).catalog)
+            ? (body as { catalog: unknown[] }).catalog
+            : []
+      : [];
+
+  const out: CatalogBuild[] = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const r = raw as Record<string, unknown>;
+    const id = typeof r.id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(r.id) ? r.id : '';
+    if (!id) continue;
+    const created =
+      typeof r.created === 'string' && Number.isFinite(Date.parse(r.created))
+        ? r.created
+        : typeof r.created === 'number' && Number.isFinite(r.created)
+          ? new Date(r.created).toISOString()
+          : '';
+    if (!created) continue;
+    const region =
+      typeof r.region === 'string'
+        ? r.region
+        : r.region && typeof r.region === 'object' && typeof (r.region as { name?: unknown }).name === 'string'
+          ? (r.region as { name: string }).name
+          : typeof r.name === 'string'
+            ? r.name
+            : undefined;
+    const inputs = Array.isArray(r.inputs)
+      ? r.inputs
+          .map((i) => {
+            const input = i as { filename?: unknown; bytes?: unknown };
+            return {
+              filename: typeof input.filename === 'string' ? input.filename : '',
+              bytes: typeof input.bytes === 'number' && Number.isFinite(input.bytes) ? input.bytes : 0,
+            };
+          })
+          .filter((i) => i.filename.length > 0)
+      : [];
+    out.push({
+      id,
+      ...(region ? { region } : {}),
+      created,
+      ...(typeof r.url === 'string' && r.url.trim() ? { url: r.url.trim() } : {}),
+      ...(typeof r.bytes === 'number' && Number.isFinite(r.bytes) && r.bytes >= 0 ? { bytes: r.bytes } : {}),
+      inputs,
+    });
+  }
+  return out;
+}
+
+/** True when `build` has a `created` timestamp newer than an installed bundle with matching inputs or region. */
+export function isBuildUpdateAvailable(
+  build: {
+    id: string;
+    created?: string;
+    region?: string;
+    inputs?: readonly { filename: string }[];
+    state?: string;
+  },
+  installed: readonly BundleRecord[],
+): boolean {
+  if (build.state && build.state !== 'done') return false;
+  if (!build.created) return false;
+  const buildMs = Date.parse(build.created);
+  if (!Number.isFinite(buildMs)) return false;
+
+  const buildInputs = (build.inputs ?? [])
+    .map((i) => i.filename.trim().toLowerCase())
+    .filter(Boolean)
+    .sort()
+    .join(',');
+  const rawBuildRegion = (build.region ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const buildRegion = /^bld_/i.test(rawBuildRegion) ? '' : rawBuildRegion;
+  if (!buildInputs && !buildRegion) return false;
+
+  for (const rec of installed) {
+    if (rec.manifest.build.id === build.id) continue;
+    const recMs = Date.parse(rec.manifest.build.created);
+    if (!Number.isFinite(recMs) || buildMs <= recMs) continue;
+
+    const recInputs = rec.manifest.inputs
+      .map((i) => i.filename.trim().toLowerCase())
+      .filter(Boolean)
+      .sort()
+      .join(',');
+    const rawRecRegion = rec.manifest.region.name.trim().toLowerCase().replace(/\s+/g, ' ');
+    const recRegion = /^bld_/i.test(rawRecRegion) ? '' : rawRecRegion;
+
+    if (buildRegion && buildInputs) {
+      if (buildRegion === recRegion && buildInputs === recInputs) return true;
+    } else if (buildInputs) {
+      if (buildInputs === recInputs) return true;
+    } else if (buildRegion) {
+      if (buildRegion === recRegion) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -329,7 +464,12 @@ export class PackService {
     const body = (await (await this.request('/v1/builds', { signal })).json()) as { builds?: unknown[] } | null;
     const builds = Array.isArray(body?.builds) ? body.builds : [];
     return builds.map((raw): BuildSummary => {
-      const b = raw as Partial<BuildStatus> & { ageSecs?: unknown; inputs?: unknown };
+      const b = raw as Partial<BuildStatus> & {
+        ageSecs?: unknown;
+        inputs?: unknown;
+        created?: unknown;
+        region?: unknown;
+      };
       const id = typeof b.id === 'string' ? b.id : '';
       this.id(id);
       const inputs = Array.isArray(b.inputs) ? b.inputs.map((i) => {
@@ -344,6 +484,8 @@ export class PackService {
         inputs,
         error: b.error,
         ageSecs: typeof b.ageSecs === 'number' && Number.isFinite(b.ageSecs) ? b.ageSecs : null,
+        ...(typeof b.created === 'string' ? { created: b.created } : {}),
+        ...(typeof b.region === 'string' ? { region: b.region } : {}),
       };
     });
   }

@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   searchPlaces,
+  searchCategoryOnline,
   reverseGeocode,
   CATEGORIES,
   NOMINATIM_ENDPOINT,
@@ -570,5 +571,30 @@ describe('cancellation', () => {
     ctrl.abort();
     const err = await p;
     expect(err.name).toBe('AbortError');
+  });
+});
+
+describe('searchCategoryOnline', () => {
+  it('resolves CATEGORIES key, builds a bounded viewbox around center, and throttles', async () => {
+    fetchMock.mockResolvedValue(ok([]));
+    await settle(searchCategoryOnline('fuel', [-114.0719, 51.0447], 10));
+    const parsed = new URL(String(fetchMock.mock.calls[0][0]));
+    expect(`${parsed.origin}${parsed.pathname}`).toBe(`${NOMINATIM_ENDPOINT}/search`);
+    expect(parsed.searchParams.get('q')).toBe('fuel station');
+    expect(parsed.searchParams.get('bounded')).toBe('1');
+    const vb = parsed.searchParams.get('viewbox')!.split(',').map(Number);
+    expect(vb).toHaveLength(4);
+    expect(vb[0]).toBeLessThan(-114.0719);
+    expect(vb[2]).toBeGreaterThan(-114.0719);
+    expect(vb[1]).toBeLessThan(51.0447);
+    expect(vb[3]).toBeGreaterThan(51.0447);
+  });
+
+  it('aborts cleanly via AbortSignal without hitting the network when pre-aborted', async () => {
+    const ctrl = new AbortController();
+    ctrl.abort();
+    const err = await settle(searchCategoryOnline('cafe', [-114, 51], 5, ctrl.signal).catch((e) => e));
+    expect(err.name).toBe('AbortError');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

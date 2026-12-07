@@ -93,6 +93,30 @@ export class WebAudioSink implements SoundSink {
   private chunksPlayed = 0;
   private samplesPlayed = 0;
   private peakLevel = 0;
+  private focusHeld = false;
+
+  private acquireFocus(): void {
+    if (this.focusHeld) return;
+    try {
+      const bridge = nativeAudioBridge();
+      if (bridge?.requestAudioFocus) {
+        bridge.requestAudioFocus(wantsBluetoothSco());
+        this.focusHeld = true;
+      }
+    } catch {
+      // Native audio focus is best-effort.
+    }
+  }
+
+  private releaseFocus(): void {
+    if (!this.focusHeld) return;
+    this.focusHeld = false;
+    try {
+      nativeAudioBridge()?.abandonAudioFocus?.();
+    } catch {
+      // Native audio focus teardown is best-effort.
+    }
+  }
 
   private ensure(): AudioContext {
     if (this.ctx) return this.ctx;
@@ -144,13 +168,25 @@ export class WebAudioSink implements SoundSink {
       const { pcm, sampleRate, opts, handle } = item;
       if (handle.cancelled) {
         handle.finish();
+        if (this.active.size === 0 && this.queued.length === 0) {
+          this.releaseFocus();
+        }
         continue;
       }
-      const buffer = ctx.createBuffer(1, Math.max(1, pcm.length), sampleRate);
-      // The cast is sound at runtime: `copyToChannel` only reads, and the
-      // generic `Float32Array<ArrayBufferLike>` TypeScript draws here is about
-      // shared-memory buffers this engine never creates.
-      buffer.copyToChannel(pcm as unknown as Float32Array<ArrayBuffer>, 0);
+      let buffer: AudioBuffer;
+      try {
+        buffer = ctx.createBuffer(1, Math.max(1, pcm.length), sampleRate);
+        // The cast is sound at runtime: `copyToChannel` only reads, and the
+        // generic `Float32Array<ArrayBufferLike>` TypeScript draws here is about
+        // shared-memory buffers this engine never creates.
+        buffer.copyToChannel(pcm as unknown as Float32Array<ArrayBuffer>, 0);
+      } catch {
+        handle.finish();
+        if (this.active.size === 0 && this.queued.length === 0) {
+          this.releaseFocus();
+        }
+        continue;
+      }
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       const gain = ctx.createGain();
@@ -170,11 +206,18 @@ export class WebAudioSink implements SoundSink {
         if (this.active.get(handle)?.source === source) this.active.delete(handle);
         handle.finish();
         this.pump();
+        if (this.active.size === 0 && this.queued.length === 0) {
+          this.releaseFocus();
+        }
       };
+      this.acquireFocus();
       try {
         source.start(item.startAt);
       } catch {
         handle.finish();
+        if (this.active.size === 0 && this.queued.length === 0) {
+          this.releaseFocus();
+        }
         continue;
       }
       this.active.set(handle, { source, gain });
@@ -204,6 +247,9 @@ export class WebAudioSink implements SoundSink {
     }
     this.active.delete(handle);
     handle.finish();
+    if (this.active.size === 0 && this.queued.length === 0) {
+      this.releaseFocus();
+    }
   }
 
   stopAll(fadeMs = 40): void {
@@ -213,6 +259,7 @@ export class WebAudioSink implements SoundSink {
     }
     this.queued = [];
     for (const handle of [...this.active.keys()]) this.stopPiece(handle, fadeMs);
+    this.releaseFocus();
     if (this.ctx) this.nextTime = this.ctx.currentTime;
   }
 
@@ -235,6 +282,31 @@ export class WebAudioSink implements SoundSink {
     }
     (this.analyser as AnalyserNode & { getFloatTimeDomainData(a: Float32Array): void }).getFloatTimeDomainData(this.levelBuf);
     return peakOf(this.levelBuf);
+  }
+}
+
+interface CanopyAudioBridge {
+  requestAudioFocus?: (sco: boolean) => void;
+  abandonAudioFocus?: () => void;
+}
+
+function nativeAudioBridge(): CanopyAudioBridge | undefined {
+  try {
+    const g = globalThis as {
+      window?: { CanopyNative?: CanopyAudioBridge };
+      CanopyNative?: CanopyAudioBridge;
+    };
+    return g.window?.CanopyNative ?? g.CanopyNative;
+  } catch {
+    return undefined;
+  }
+}
+
+function wantsBluetoothSco(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem('canopy.audio.bluetooth_sco') === '1';
+  } catch {
+    return false;
   }
 }
 

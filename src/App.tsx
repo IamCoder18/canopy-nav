@@ -1,15 +1,15 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { TrafficOverlay } from './map/overlays';
-import { buildStageStep, type BuildProgress } from './osm/engine';
+import type { SavedPin, TrafficOverlay } from './map/overlays';
+import type { BasemapMode } from './map/style';
+import type { BuildProgress } from './osm/engine';
 import type { OsmDataset } from './osm/engine.worker';
-import type { Region } from './osm/regions';
 import type { GazEntry } from './search/gaz';
 import { searchContext, searchType } from './search/types';
 import {
   mergeHits, highlightRanges,
   type RankedHit, type HitSource,
 } from './search/results';
-import { searchPlaces, reverseGeocode, type Place } from './nav/geocode';
+import { searchPlaces, reverseGeocode, searchCategoryOnline, CATEGORIES, type Place } from './nav/geocode';
 import { reverseGeocodeOffline } from './search/reverse';
 import { parseGeoUri } from './nav/geoUri';
 import {
@@ -17,10 +17,13 @@ import {
   NoRouteError, type ProviderId, type EngineAttempt,
 } from './nav/providers';
 import {
-  DEFAULT_SELECTION, planRoute, describeProvenance,
+  DEFAULT_SELECTION, planRoute, describeProvenance, isOnlineEngine,
   type EngineSelection, type EngineId,
 } from './nav/engines';
 import { speedLimitAt, type Route, type ValhallaManeuver, type Costing } from './nav/valhalla';
+import type {
+  IncidentKind, IncidentReport, IncidentServer,
+} from './nav/incidents';
 import { maneuverIcon, isMajorManeuver, shieldOf, exitToOf, spokenInstructionOf, parseLanes, type LegStep } from './nav/maneuver';
 import {
   describeTraffic, routeWithTraffic, type TrafficLevel,
@@ -32,7 +35,6 @@ import {
 } from './nav/reroute';
 import { RequestGate, isSuperseded } from './nav/requests';
 import { getLocalValhalla } from './nav/valhalla-local';
-import { stepsEmptyReason } from './nav/steps';
 import { inferSteps } from './nav/guidance';
 import { observeChromeHeights } from './nav/chrome';
 import {
@@ -40,7 +42,7 @@ import {
   snapAlong, snapToPolyline, vertexAt, haversineM, type LatLng,
 } from './geo';
 import { placeOnRoute, startPosition, type RoutePosition } from './nav/progress';
-import { ink, applyThemeTokens, type as T, DP, ICON, SEP } from './theme';
+import { applyThemeTokens, resolveTheme, type as T, DP, ICON, SEP, type ThemeMode, type ResolvedTheme } from './theme';
 import { useLocation, type LocationMode } from './nav/location';
 import {
   readSelection, writeSelection, readUnits, writeUnits,
@@ -48,7 +50,11 @@ import {
   readPlaces, writePlace, readRecents, pushRecent, clearRecents,
   readAvoidances, writeAvoidances, readAudioMode, writeAudioMode, nextAudioMode,
   readOobeDone, writeOobeDone,
-  type PlaceSlot, type SavedPlace, type RecentSearch, type StoredAvoidances, type AudioMode,
+  readThemeMode, writeThemeMode, readBasemapMode, writeBasemapMode,
+  readBluetoothSco, writeBluetoothSco,
+  readSavedLists, savePlaceToList, removePlaceFromList, createSavedList, importSavedPlacesJson,
+  readPackServers, readActivePackServerId,
+  type PlaceSlot, type SavedPlace, type SavedList, type RecentSearch, type StoredAvoidances, type AudioMode,
 } from './settings';
 import { describeError } from './errors';
 import { useTextScale } from './textscale';
@@ -62,10 +68,15 @@ import {
 import {
   ManeuverIcon, IconSearch, IconBack, IconClose, IconMute, IconSound, IconOverview,
   IconLayers, IconSettings, IconHome, IconGoto, IconChevronRight,
-  IconFile, IconLocate, IconCar, IconRefresh,
-  IconInfo, IconPin, IconCheck, IconCompass, IconPlus, IconMinus, IconMessage,
+  IconFile, IconLocate,
+  IconInfo, IconPin, IconCheck, IconCompass,
   IconWarning, IconClock, SearchTypeIcon,
 } from './icons';
+import { focusQuietly, resetScroll } from './ui/focus';
+import { ProgressCard, ImportMessage } from './ui/ImportStatus';
+import type { LayerId, LayerOption } from './ui/NavPanel';
+
+export { focusQuietly };
 
 const ENGINE_IDS: readonly string[] = [...PROVIDERS.map((p) => p.id as string), 'any-online'];
 
@@ -85,26 +96,27 @@ const ENGINE_IDS: readonly string[] = [...PROVIDERS.map((p) => p.id as string), 
  */
 const MapView = lazy(() => import('./map/MapView'));
 const RegionsScreen = lazy(() => import('./regions/RegionsScreen'));
-const CreatePackFlow = lazy(() => import('./regions/CreatePackFlow'));
-const ImportPackView = lazy(() => import('./regions/ImportPackView'));
 const OobeFlow = lazy(() => import('./ui/OobeFlow'));
 const PlaceSheet = lazy(() => import('./ui/PlaceSheet'));
 const EnginesScreen = lazy(() => import('./ui/EnginesScreen'));
 const SettingsScreen = lazy(() => import('./ui/SettingsScreen'));
+const StepsScreen = lazy(() => import('./ui/StepsScreen'));
+const ImportScreen = lazy(() => import('./ui/ImportScreen'));
+const SavedPlacesModal = lazy(() => import('./ui/SavedPlacesModal'));
+const PreviewCard = lazy(() => import('./ui/PreviewCard'));
+const ReportPanel = lazy(() => import('./ui/ReportPanel'));
+const TripMenu = lazy(() => import('./ui/TripMenu'));
+const NavPanel = lazy(() => import('./ui/NavPanel'));
 
 interface CanopyWindow extends Window {
-  CanopyNative?: { setKeepScreenOn?: (on: boolean) => void };
+  CanopyNative?: {
+    setKeepScreenOn?: (on: boolean) => void;
+    startNavService?: (title: string, body: string) => void;
+    updateNavNotification?: (title: string, body: string) => void;
+    stopNavService?: () => void;
+  };
   __canopyBack?: () => boolean;
   __canopyPendingUrl?: string;
-}
-
-const SCROLL_SEL = '.screen-body,.panel-body,.home-search,.settings-body,.search-body,.search-results,.steps-body,.regions-body,.import-body,.banner-stack,.nav-panel,[data-scroll]';
-
-function resetScroll() {
-  if (typeof window !== 'undefined') window.scrollTo(0, 0);
-  if (typeof document !== 'undefined') {
-    document.querySelectorAll<HTMLElement>(SCROLL_SEL).forEach((el) => { el.scrollTop = 0; });
-  }
 }
 
 type Screen = 'home' | 'search' | 'preview' | 'navigating' | 'steps' | 'settings' | 'import' | 'regions' | 'engines';
@@ -127,13 +139,7 @@ const BACK_FROM: Partial<Record<Screen, Screen>> = {
   engines: 'settings',
 };
 
-/**
- * Screen names for the landmark label.
- *
- * Every screen had no heading and no landmark, so navigating by either found
- * nothing. Naming the current screen means "jump to main" also answers "where am
- * I", which is the question a user of assistive technology is actually asking.
- */
+/** Screen names for the landmark label. */
 const SCREEN_NAMES: Record<Screen, string> = {
   home: 'Home',
   search: 'Search',
@@ -145,28 +151,6 @@ const SCREEN_NAMES: Record<Screen, string> = {
   regions: 'Regions',
   engines: 'Routing engines',
 };
-
-/**
- * Moves focus to an element without letting the browser scroll to it.
- *
- * `focus()` scrolls by default, which on a `position: fixed` layout means the
- * whole viewport jumps — and on the navigation screen, whose entire UI is
- * absolutely positioned over the map, a stray scroll is disorienting rather than
- * helpful. `preventScroll` is not universally supported on older Android
- * WebViews, so the position is restored afterwards rather than trusted.
- */
-/** Exported so `RegionsScreen` can use the same rule for its own focus moves. */
-export function focusQuietly(el: HTMLElement | null | undefined) {
-  if (!el) return;
-  const x = window.scrollX;
-  const y = window.scrollY;
-  try {
-    el.focus({ preventScroll: true });
-  } catch {
-    el.focus();
-  }
-  window.scrollTo(x, y);
-}
 
 /* ---------------------------- engines ---------------------------- */
 
@@ -193,24 +177,6 @@ interface RouteProvenance {
 }
 
 /* --------------------------- map layers --------------------------- */
-
-/**
- * The map layers this app can honestly draw.
- *
- * Satellite/terrain is deliberately absent: no imagery source is configured
- * anywhere in the codebase, and a grey rectangle labelled "Satellite" would be
- * worse than offering nothing. If an imagery source is ever wired up it belongs
- * in this list.
- */
-type LayerId = 'default' | 'traffic';
-
-interface LayerOption {
-  id: LayerId;
-  label: string;
-  /** One honest line about what this layer can and cannot do right now. */
-  detail: string;
-  available: boolean;
-}
 
 /**
  * What the routing provider told us about traffic, or why it told us nothing.
@@ -414,6 +380,21 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const [follow, setFollow] = useState(false);
 
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readThemeMode());
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(themeMode));
+  const [basemapMode, setBasemapMode] = useState<BasemapMode>(() => readBasemapMode());
+  const [bluetoothSco, setBluetoothSco] = useState<boolean>(() => readBluetoothSco());
+  const [savedLists, setSavedLists] = useState<SavedList[]>(() => readSavedLists());
+  const [savedModalOpen, setSavedModalOpen] = useState(false);
+  const savedModalOpenRef = useRef(false);
+  useEffect(() => { savedModalOpenRef.current = savedModalOpen; }, [savedModalOpen]);
+  const importBackRef = useRef<(() => boolean) | null>(null);
+  const savedPins = useMemo<SavedPin[]>(
+    () => savedLists.flatMap((list) =>
+      list.places.map((p) => ({ pos: p.pos, label: p.label, listId: list.id }))),
+    [savedLists],
+  );
+
   /* ------------------ map controls, reports, toast ------------------ */
 
   /**
@@ -466,8 +447,21 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * question. There is no server in this app: the mark is local, and nothing in
    * the UI pretends otherwise.
    */
-  const [reports, setReports] = useState<{ pos: LatLng; kind: string }[]>([]);
-  const reportPoints = useMemo<LatLng[]>(() => reports.map((r) => r.pos), [reports]);
+  const [reports, setReports] = useState<IncidentReport[]>([]);
+  const reportPoints = useMemo<LatLng[]>(() => reports.map((r) => [r.lon, r.lat]), [reports]);
+
+  useEffect(() => {
+    if (!reports.length) return;
+    const id = setInterval(() => {
+      void import('./nav/incidents').then(({ pruneExpiredIncidents }) => {
+        setReports((prev) => {
+          const next = pruneExpiredIncidents(prev);
+          return next.length === prev.length ? prev : next;
+        });
+      });
+    }, 60_000);
+    return () => clearInterval(id);
+  }, [reports.length]);
 
   /**
    * A short-lived status message.
@@ -561,9 +555,15 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       writeEndpoint(endpoint),
       writeAvoidances(avoidances),
       writeAudioMode(audioMode),
+      writeThemeMode(themeMode),
+      writeBasemapMode(basemapMode),
+      writeBluetoothSco(bluetoothSco),
     ].filter((p): p is string => p !== null);
     setSettingsNotice(problems.length ? problems[0] : null);
-  }, [selection.preferred, selection.allowFallback, units, apiKey, endpoint, avoidances, audioMode]);
+  }, [
+    selection.preferred, selection.allowFallback, units, apiKey, endpoint,
+    avoidances, audioMode, themeMode, basemapMode, bluetoothSco,
+  ]);
   // Valhalla expects km/miles; our formatters expect metric/imperial.
   const valhallaUnits: 'km' | 'miles' = units === 'imperial' ? 'miles' : 'km';
 
@@ -876,12 +876,66 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
 
   useEffect(() => watchConnectivity(setOnline), []);
 
-  // Publish the structural design tokens as CSS custom properties, so
-  // `styles.css` reads its app-bar and grid-cell dimensions from `theme.ts`
-  // instead of repeating the literals.
   useEffect(() => {
-    applyThemeTokens();
+    const syncTheme = () => {
+      const next = resolveTheme(themeMode);
+      setResolvedTheme(next);
+      applyThemeTokens(document.documentElement, next);
+    };
+    syncTheme();
+    if (themeMode !== 'auto' || typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = () => syncTheme();
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [themeMode]);
+
+  const activeIncidentServer = useCallback((): IncidentServer | null => {
+    const servers = readPackServers();
+    if (!servers.length) return null;
+    const activeId = readActivePackServerId();
+    const chosen = (activeId && servers.find((s) => s.id === activeId)) || servers[0];
+    return chosen && chosen.url ? { url: chosen.url, apiKey: chosen.apiKey } : null;
   }, []);
+
+  const refreshSharedIncidents = useCallback((center: LatLng, signal?: AbortSignal) => {
+    if (!online) return;
+    const srv = activeIncidentServer();
+    if (!srv) return;
+    const d = 0.15;
+    const bbox: [number, number, number, number] = [
+      Math.max(-180, center[0] - d),
+      Math.max(-90, center[1] - d),
+      Math.min(180, center[0] + d),
+      Math.min(90, center[1] + d),
+    ];
+    void import('./nav/incidents')
+      .then(({ fetchSharedIncidents, pruneExpiredIncidents }) =>
+        fetchSharedIncidents(srv, bbox, signal).then((incoming) => {
+          setReports((prev) => {
+            const byId = new Map<string, IncidentReport>();
+            for (const item of pruneExpiredIncidents(prev)) byId.set(item.id, item);
+            for (const item of incoming) byId.set(item.id, item);
+            return pruneExpiredIncidents([...byId.values()]);
+          });
+        }))
+      .catch(() => undefined);
+  }, [online, activeIncidentServer]);
+
+  const incidentCenterKey = mapCenter ? `${mapCenter[0].toFixed(2)},${mapCenter[1].toFixed(2)}` : '';
+  const incidentCenterRef = useRef<LatLng | undefined>(mapCenter);
+  incidentCenterRef.current = mapCenter;
+  useEffect(() => {
+    if (!online || !incidentCenterRef.current) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      if (incidentCenterRef.current) refreshSharedIncidents(incidentCenterRef.current, ctrl.signal);
+    }, 600);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [online, incidentCenterKey, refreshSharedIncidents]);
 
   // Losing traffic (signal dropped, provider changed) must not leave the map
   // claiming a layer it can no longer draw.
@@ -955,6 +1009,10 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           el?.blur();
           return;
         }
+        if (screenRef.current === 'home' && savedModalOpenRef.current) {
+          setSavedModalOpen(false);
+          return;
+        }
         if (screenRef.current === 'home' && selectedPinRef.current) {
           clearPin();
           return;
@@ -976,6 +1034,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           // Escape deliberately does nothing here. There is an explicit Exit
           // control for it, and the exit path asks.
           if (s === 'navigating') return null;
+          if (s === 'import' && importBackRef.current?.()) return null;
           if (s === 'search') {
             setPlacePending(null);
             if (addingStopRef.current) {
@@ -1189,7 +1248,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     setRouteError(null);
     setRouting(true);
     setDegraded([]);
-    setReports([]);
+    void import('./nav/incidents').then(({ pruneExpiredIncidents }) => {
+      setReports((prev) => pruneExpiredIncidents(prev));
+    });
     const costing = opts?.mode ?? travelMode;
     const stops = opts?.stops ?? waypoints;
     const fromObj = opts?.fromOverride !== undefined ? opts.fromOverride : customOrigin;
@@ -1215,6 +1276,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           avoidTolls: avoidances.avoidTolls,
           avoidHighways: avoidances.avoidHighways,
           avoidFerries: avoidances.avoidFerries,
+          trafficMode: layer === 'traffic' ? 'now' : 'free',
         },
         regionLib.bestFor(from)?.dataset ?? dataset,
         { apiKey, endpoint, packBacked, packWarning: regionLib.packWarning(from, dest.pos) },
@@ -1234,6 +1296,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       });
       beginRouteProgress(outcome.route.geometry);
       resetTraffic({ from, to: dest.pos });
+      refreshSharedIncidents(from);
       if (opts?.autoStart) {
         setFollow(true);
         go('navigating');
@@ -1295,7 +1358,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     } finally {
       if (!gate.isStale(token)) setRouting(false);
     }
-  }, [dataset, origin, customOrigin, location, travelMode, waypoints, selection, valhallaUnits, apiKey, endpoint, avoidances, regions.length, resetTraffic, go]);
+  }, [dataset, origin, customOrigin, location, travelMode, waypoints, selection, valhallaUnits, apiKey, endpoint, avoidances, layer, regions.length, resetTraffic, refreshSharedIncidents, go]);
 
   /* ------------------------- guidance model ----------------------- */
 
@@ -1670,6 +1733,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
             avoidTolls: avoidances.avoidTolls,
             avoidHighways: avoidances.avoidHighways,
             avoidFerries: avoidances.avoidFerries,
+            trafficMode: layer === 'traffic' ? 'now' : 'free',
           },
           regionLib.bestFor(origin)?.dataset ?? dataset,
           { apiKey, endpoint, packBacked, packWarning: regionLib.packWarning(origin,trip.pos) },
@@ -1789,6 +1853,44 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     return () => { (window as CanopyWindow).CanopyNative?.setKeepScreenOn?.(false); };
   }, [navActive]);
 
+  const navNotif = useMemo(() => {
+    if (!navActive || !activeRoute) return null;
+    const distToTurn = guidance ? guidance.distToNext : (localGuidance?.distToNext ?? 0);
+    const nextManeuver = guidance ? guidance.next : null;
+    const localTurn = guidance ? null : (localGuidance?.nextStep ?? null);
+    const remainingM = guidance?.remainingM ?? localGuidance?.remainingM ?? 0;
+    const title = nextManeuver?.instruction ?? localTurn?.title ?? destination?.label ?? 'Navigating';
+    const parts: string[] = [];
+    if (distToTurn > 0) parts.push(`In ${formatDistance(distToTurn, units)}`);
+    if (remainingM > 0) parts.push(`${formatDistance(remainingM, units)} left`);
+    return { title, body: parts.join(' · ') || 'Follow the route' };
+  }, [navActive, activeRoute, guidance, localGuidance, destination?.label, units]);
+
+  const navServiceActiveRef = useRef(false);
+  useEffect(() => {
+    const native = (window as CanopyWindow).CanopyNative;
+    if (!navActive || !navNotif) {
+      if (navServiceActiveRef.current) {
+        navServiceActiveRef.current = false;
+        native?.stopNavService?.();
+      }
+      return;
+    }
+    if (!navServiceActiveRef.current) {
+      navServiceActiveRef.current = true;
+      native?.startNavService?.(navNotif.title, navNotif.body);
+    } else {
+      native?.updateNavNotification?.(navNotif.title, navNotif.body);
+    }
+  }, [navActive, navNotif]);
+
+  useEffect(() => () => {
+    if (navServiceActiveRef.current) {
+      navServiceActiveRef.current = false;
+      (window as CanopyWindow).CanopyNative?.stopNavService?.();
+    }
+  }, []);
+
   const dropPin = useCallback((pos: LatLng, presetLabel?: string) => {
     const seq = ++pinReqSeq.current;
     setSelectedPin(pos);
@@ -1855,6 +1957,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   useEffect(() => {
     const w = window as CanopyWindow;
     w.__canopyBack = () => {
+      if (screenRef.current === 'home' && savedModalOpenRef.current) { setSavedModalOpen(false); return true; }
       if (screenRef.current === 'home' && selectedPinRef.current) { clearPin(); return true; }
       if (screenRef.current === 'home' && oobeOpenRef.current) { writeOobeDone(true); setOobeOpen(false); return true; }
       if (tripMenuOpenRef.current || layersOpenRef.current || reportOpenRef.current) {
@@ -1866,6 +1969,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       const s = screenRef.current;
       if (s === 'navigating') return true;
       if (s === 'home') return false;
+      if (s === 'import' && importBackRef.current?.()) return true;
       if (s === 'search') {
         setPlacePending(null);
         if (addingStopRef.current) {
@@ -2001,6 +2105,8 @@ const banner = rerouteNotice ?? routeError ?? null;
       <MapView
         dataset={dataset}
         useTiles={online}
+        theme={resolvedTheme}
+        basemapMode={basemapMode}
         route={activeRoute?.geometry ?? null}
         alternateRoutes={screen === 'preview' ? alternateGeometries : null}
         onSelectAlternate={screen === 'preview' ? selectAlternateByMapIdx : undefined}
@@ -2009,10 +2115,13 @@ const banner = rerouteNotice ?? routeError ?? null;
         origin={customOrigin?.pos ?? origin ?? location}
         destination={destination?.pos ?? null}
         selectedPin={screen === 'home' ? selectedPin : null}
+        savedPins={savedPins}
+        onSelectSavedPin={screen === 'home' && !oobeOpen ? (pin) => dropPin(pin.pos, pin.label) : undefined}
         onMapClick={screen === 'home' && !oobeOpen ? (p) => dropPin(p) : undefined}
         onMapLongPress={screen === 'home' && !oobeOpen ? (p) => dropPin(p) : undefined}
         location={location}
         locationAccuracy={fix?.accuracy ?? null}
+        locationHeading={fix?.heading ?? null}
         maneuverPoints={maneuverPoints}
         reportPoints={reportPoints}
         viewCmd={mapCmd}
@@ -2056,6 +2165,8 @@ const banner = rerouteNotice ?? routeError ?? null;
           layerName={layerName}
           layers={layers}
           layersOpen={layersOpen}
+          basemapMode={basemapMode}
+          onPickBasemap={setBasemapMode}
           traffic={traffic}
           trafficOn={layer === 'traffic'}
           trafficReady={trafficReady}
@@ -2110,8 +2221,32 @@ const banner = rerouteNotice ?? routeError ?? null;
           }}
           reports={reports.length}
           onReport={(kind) => {
-            setReports((r) => [...r, { pos: location, kind }]);
+            const incidentKind: IncidentKind =
+              kind === 'Crash' ? 'crash'
+              : kind === 'Hazard' ? 'hazard'
+              : kind === 'Speed trap' ? 'speed_trap'
+              : kind === 'Police' ? 'police'
+              : kind === 'Road closed' ? 'closure'
+              : kind === 'Bad weather' ? 'weather'
+              : 'other';
+            const localReport: IncidentReport = {
+              id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              kind: incidentKind,
+              lat: location[1],
+              lon: location[0],
+              createdAt: Date.now(),
+            };
             setReportOpen(false);
+            const srv = online ? activeIncidentServer() : null;
+            void import('./nav/incidents').then(({ postSharedIncident, pruneExpiredIncidents }) => {
+              setReports((prev) => pruneExpiredIncidents([...prev, localReport]));
+              if (!srv) return;
+              void postSharedIncident(srv, { kind: incidentKind, lat: location[1], lon: location[0] })
+                .then((saved) => {
+                  setReports((prev) => pruneExpiredIncidents([...prev.filter((r) => r.id !== localReport.id), saved]));
+                })
+                .catch(() => undefined);
+            });
             showToast(`Reported ${kind.toLowerCase()} at your position.`);
           }}
           tripMenuOpen={tripMenuOpen}
@@ -2134,6 +2269,7 @@ const banner = rerouteNotice ?? routeError ?? null;
       )}
 
       {screen === 'preview' && (
+        <Suspense fallback={null}>
         <PreviewCard
           route={activeRoute}
           allRoutes={allRoutes}
@@ -2174,6 +2310,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           destination={destination}
           units={units}
           routing={routing}
+          transitAvailable={online && planRoute(selection, { endpoint, apiKey }).some((id) => isOnlineEngine(id))}
           error={banner}
           degraded={degraded[0] ?? null}
           headingRef={headingRef}
@@ -2199,6 +2336,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           }}
           onProvider={() => go('settings')}
         />
+        </Suspense>
       )}
 
       {screen === 'home' && (
@@ -2221,6 +2359,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           onImport={() => go('import')}
           onImportFile={onFile}
           onRegions={() => go('regions')}
+          onSaved={() => setSavedModalOpen(true)}
           onSearch={() => { setSearchFrom('home'); go('search'); }}
           onContinue={() => {
             if (!activeRoute) return;
@@ -2243,6 +2382,8 @@ const banner = rerouteNotice ?? routeError ?? null;
           layer={layer}
           layers={layers}
           layersOpen={layersOpen}
+          basemapMode={basemapMode}
+          onPickBasemap={setBasemapMode}
           trafficChecking={traffic.status === 'probing'}
           canCheckTraffic={activeRoute?.engine === 'valhalla' && traffic.status !== 'probing'}
           onToggleLayers={() => setLayersOpen((o) => !o)}
@@ -2272,7 +2413,9 @@ const banner = rerouteNotice ?? routeError ?? null;
             setCustomOrigin(null);
             setWaypoints([]);
             setSelectedAlt(0);
-            setReports([]);
+            void import('./nav/incidents').then(({ pruneExpiredIncidents }) => {
+              setReports((prev) => pruneExpiredIncidents(prev));
+            });
             resetTraffic(null);
           }}
           destination={destination}
@@ -2289,6 +2432,15 @@ const banner = rerouteNotice ?? routeError ?? null;
             distanceM={haversineM(location[0], location[1], selectedPin[0], selectedPin[1])}
             units={units}
             hasActiveRoute={!!activeRoute}
+            savedLists={savedLists}
+            onSaveToList={(listId) => {
+              const pos = selectedPin;
+              const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
+              const next = savePlaceToList(listId, { pos, label }, undefined, savedLists);
+              setSavedLists(next);
+              const listName = next.find((l) => l.id === listId)?.name ?? 'list';
+              showToast(`Saved "${label}" to ${listName}.`);
+            }}
             onDirections={() => {
               const pos = selectedPin;
               const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
@@ -2330,6 +2482,44 @@ const banner = rerouteNotice ?? routeError ?? null;
               clearPin();
             }}
             onClose={clearPin}
+          />
+        </Suspense>
+      )}
+
+      {screen === 'home' && savedModalOpen && !oobeOpen && (
+        <Suspense fallback={null}>
+          <SavedPlacesModal
+            lists={savedLists}
+            onRoutePlace={(pos, label) => {
+              setSavedModalOpen(false);
+              clearPin();
+              setCustomOrigin(null);
+              setWaypoints([]);
+              setSelectedAlt(0);
+              void doRoute({ pos, label }, { fromOverride: null, stops: [] });
+            }}
+            onRemovePlace={(listId, placeId) => {
+              setSavedLists(removePlaceFromList(listId, placeId, undefined, savedLists));
+            }}
+            onCreateList={(name) => {
+              const prevIds = new Set(savedLists.map((l) => l.id));
+              let storageError: string | undefined;
+              const next = createSavedList(name, undefined, savedLists, (msg) => {
+                storageError = msg;
+              });
+              setSavedLists(next);
+              const created = next.find((l) => !prevIds.has(l.id));
+              if (!created) {
+                return { error: `A list named “${name.trim()}” already exists.` };
+              }
+              return storageError ? { list: created, error: storageError } : { list: created };
+            }}
+            onImportJson={(json) => {
+              const res = importSavedPlacesJson(json, undefined, savedLists);
+              setSavedLists(res.lists);
+              return { added: res.added, error: res.error };
+            }}
+            onClose={() => setSavedModalOpen(false)}
           />
         </Suspense>
       )}
@@ -2429,6 +2619,7 @@ const banner = rerouteNotice ?? routeError ?? null;
       )}
 
       {screen === 'steps' && (
+        <Suspense fallback={null}>
         <StepsScreen
           steps={guidance?.steps ?? localGuidance?.steps ?? []}
           headingRef={headingRef}
@@ -2438,6 +2629,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           destination={destination}
           tooSparseToInfer={!guidance && !!localGuidance?.tooSparseToInfer}
         />
+        </Suspense>
       )}
 
       {screen === 'settings' && (
@@ -2454,6 +2646,10 @@ const banner = rerouteNotice ?? routeError ?? null;
           setEndpoint={setEndpoint}
           units={units}
           setUnits={setUnits}
+          themeMode={themeMode}
+          setThemeMode={setThemeMode}
+          bluetoothSco={bluetoothSco}
+          setBluetoothSco={setBluetoothSco}
           avoidances={avoidances}
           setAvoidances={setAvoidances}
           provenance={provenance}
@@ -2491,14 +2687,15 @@ const banner = rerouteNotice ?? routeError ?? null;
       )}
 
       {screen === 'import' && (
+        <Suspense fallback={null}>
         <ImportScreen
           progress={progress}
           error={importError}
           warn={importWarn}
           headingRef={headingRef}
+          backRef={importBackRef}
           onDismissError={() => setImportError(null)}
           onDismissWarn={() => setImportWarn(null)}
-          onDismissDegraded={() => setDegraded([])}
           onFile={onFile}
           onInstalled={(r) => {
             // A pack installed through the pack flow lands exactly where the
@@ -2511,6 +2708,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           }}
           onBack={() => go('home')}
         />
+        </Suspense>
       )}
 
       {screen === 'regions' && (
@@ -2580,6 +2778,8 @@ interface HomeProps {
   layer: LayerId;
   layers: LayerOption[];
   layersOpen: boolean;
+  basemapMode: BasemapMode;
+  onPickBasemap: (mode: BasemapMode) => void;
   trafficChecking: boolean;
   canCheckTraffic: boolean;
   onToggleLayers: () => void;
@@ -2598,6 +2798,7 @@ interface HomeProps {
   onImport: () => void;
   onImportFile: (f: File) => void;
   onRegions: () => void;
+  onSaved: () => void;
   onSearch: () => void;
   onContinue: () => void;
   onSettings: () => void;
@@ -2655,8 +2856,8 @@ function HomeScreen(p: HomeProps) {
       <div className="home-top">
         <div className="home-top-row" role="search">
           <button className="search-field home-search-pill" onClick={p.onSearch}>
-            <IconSearch size={ICON.secondary} color={ink.secondary} />
-            <span style={{ ...T.body3, color: ink.secondary }}>Where to?</span>
+            <IconSearch size={ICON.secondary} color="var(--ink-secondary)" />
+            <span style={{ ...T.body3, color: 'var(--ink-secondary)' }}>Where to?</span>
           </button>
           <StatusPill
             online={p.online}
@@ -2692,6 +2893,10 @@ function HomeScreen(p: HomeProps) {
             <IconGoto size={18} />
             <span>{p.places.work?.label ?? 'Work'}</span>
           </button>
+          <button className="home-chip" onClick={p.onSaved}>
+            <IconPin size={18} />
+            <span>Saved</span>
+          </button>
           <button className="home-chip" onClick={p.onRegions}>
             <IconLayers size={18} />
             <span>Regions</span>
@@ -2725,15 +2930,19 @@ function HomeScreen(p: HomeProps) {
       </div>
 
       {p.layersOpen && (
+        <Suspense fallback={null}>
         <NavPanel
           layer={p.layer}
           options={p.layers}
           onPick={p.onPickLayer}
+          basemapMode={p.basemapMode}
+          onPickBasemap={p.onPickBasemap}
           onClose={p.onCloseLayers}
           onCheckTraffic={p.onCheckTraffic}
           checking={p.trafficChecking}
           canCheckTraffic={p.canCheckTraffic}
         />
+        </Suspense>
       )}
 
       {hasTray && (
@@ -2743,7 +2952,7 @@ function HomeScreen(p: HomeProps) {
               <button className="continue-card" onClick={p.onContinue}>
                 <div className="continue-left">
                   <div style={T.body3m}>Continue navigation</div>
-                  <div style={{ ...T.sub3, color: ink.secondary }}>
+                  <div style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
                     {p.destination?.label ?? 'a saved route'}
                     {p.route.summary
                       ? ` · ${formatDuration(p.route.summary.time)} · ${formatDistance(p.route.summary.length, p.units)}`
@@ -2777,7 +2986,7 @@ function HomeScreen(p: HomeProps) {
               <IconInfo size={ICON.secondary} />
               <div>
                 <div style={T.body3m}>Position unavailable</div>
-                <div style={{ ...T.sub3, color: ink.onWarn, marginTop: DP.P1 }}>
+                <div style={{ ...T.sub3, color: 'var(--ink-on-warn, #EFE0B4)', marginTop: DP.P1 }}>
                   {p.locationError}
                 </div>
               </div>
@@ -2882,152 +3091,11 @@ function StatusPill({
       {gpsText !== label && (
         <>
           <span className="pill-sep" aria-hidden="true">·</span>
-          <span className={`pill-gps ${locationError ? 'bad' : ''}`} style={{ ...T.sub3, color: ink.secondary }}>
+          <span className={`pill-gps ${locationError ? 'bad' : ''}`} style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
             {gpsText}
           </span>
         </>
       )}
-    </div>
-  );
-}
-
-/**
- * The import pipeline as three steps: choose the file, read and parse it,
- * build the routing graph.
- *
- * One step per *phase*, not per stage: `Reading PBF`, `Parsing XML`,
- * `Reading file` and `Reading extract` are all "getting the elements out of
- * the file" to a driver, and `buildStageStep` is the engine's answer to which
- * phase a stage belongs to. The run card below shows the live stage verbatim;
- * this is the shape of the whole job.
- *
- * The labels are load-bearing and deliberately bland. The browser gates wait
- * for the strings `Parsing` and `Building graph` to *disappear* to know an
- * import finished, so no persistent label may contain either — the live stage
- * is the only place they are written, and it goes away with the import.
- */
-function ImportSteps(props: {
-  phase: 'choose' | 'read' | 'build';
-  done: boolean;
-  failed: boolean;
-}) {
-  const order = { choose: 0, read: 1, build: 2 } as const;
-  const state = (step: keyof typeof order): 'pending' | 'active' | 'done' | 'failed' => {
-    if (props.failed && step === props.phase) return 'failed';
-    if (props.done) return 'done';
-    if (step === props.phase) return 'active';
-    return order[step] < order[props.phase] ? 'done' : 'pending';
-  };
-  const dot = (s: ReturnType<typeof state>, n: number) =>
-    s === 'done' ? <IconCheck size={ICON.tertiary} />
-      : s === 'failed' ? <IconClose size={ICON.tertiary} />
-      : n;
-
-  return (
-    <div className="import-steps" aria-hidden="true">
-      {(['choose', 'read', 'build'] as const).map((step, i) => (
-        <React.Fragment key={step}>
-          {i > 0 && (
-            <div className={`import-connector ${order[step] <= order[props.phase] || props.done ? 'on' : ''}`} />
-          )}
-          <div className={`import-step ${state(step)}`}>
-            <span className="import-dot">{dot(state(step), i + 1)}</span>
-            <span className="import-label">
-              {step === 'choose' ? 'Choose file' : step === 'read' ? 'Read & parse' : 'Build graph'}
-            </span>
-          </div>
-        </React.Fragment>
-      ))}
-    </div>
-  );
-}
-
-/**
- * A long-running import, and what a driver hears while it runs.
- *
- * ## The two things this gets wrong if done naively
- *
- * **It would be a firehose.** The parser emits `onProgress` from every segment
- * callback and the downloader reports on every stream chunk, so a provincial
- * extract produces thousands of these — several per second. Inside
- * `aria-live="polite"` that is an unbroken queue of "1%. 2%. 2%. 3%…" for the
- * minutes the import takes, which is unusable *and* hides the stage changes,
- * which are the only part worth hearing. So the percentage is exposed as a
- * `progressbar`'s value (queryable, never announced) and the live region carries
- * the **stage** alone, which changes a handful of times per import.
- *
- * **It would be created with its content.** This card mounts already containing
- * "Parsing", so the first thing a screen reader is told about the import is
- * silently dropped by most engines. `announceAfterMount` delays the first render
- * by a frame so the region exists empty and is filled afterwards — the same
- * trick the navigation announcements use, and for the same reason.
- */
-function ProgressCard({ progress }: { progress: BuildProgress }) {
-  const pct = Math.round(progress.pct * 100);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const id = requestAnimationFrame(() => setReady(true));
-    return () => cancelAnimationFrame(id);
-  }, []);
-
-  return (
-    <div className="progress-card">
-      <ImportSteps phase={buildStageStep(progress.stage)} done={false} failed={false} />
-      <div className="progress-stage" role="status" aria-live="polite" aria-atomic="true">
-        {ready ? progress.stage : ''}
-      </div>
-      <div
-        className="bar"
-        role="progressbar"
-        aria-label="Importing map"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={pct}
-        aria-valuetext={`${pct} percent — ${progress.stage}`}
-      >
-        <div className="fill" style={{ width: `${pct}%` }} />
-      </div>
-      {/* Not in a live region: the number is the progressbar's value, and reading
-          it aloud is what made the region a firehose. */}
-      <div className="progress-pct" aria-hidden="true">{pct}%</div>
-    </div>
-  );
-}
-
-/**
- * An import message the user can see, read and dismiss.
- *
- * The card it replaces had no dismiss, no ARIA role and no live region, and it
- * stayed on the launcher until the *next* import started — so a failure the user
- * had already understood stayed on screen indefinitely, and a screen reader
- * never learned it had happened at all.
- *
- * `role="alert"` for the error (assertive: the thing they asked for did not
- * happen) and `role="status"` for the warning (polite: it did, with a caveat).
- */
-function ImportMessage({
-  tone, message, onDismiss,
-}: {
-  tone: 'error' | 'warn';
-  message: string;
-  onDismiss: () => void;
-}) {
-  return (
-    <div
-      className={`error-card ${tone}`}
-      role={tone === 'error' ? 'alert' : 'status'}
-      style={{ display: 'flex', flexDirection: 'row', alignItems: 'flex-start', gap: DP.P2 }}
-    >
-      {tone === 'warn' && <IconInfo size={ICON.secondary} />}
-      <span style={{ flex: '1 1 auto', minWidth: 0 }}>{message}</span>
-      <button
-        type="button"
-        className="msg-dismiss"
-        onClick={onDismiss}
-        aria-label={tone === 'error' ? 'Dismiss this error' : 'Dismiss this message'}
-      >
-        <IconClose size={ICON.tertiary} />
-      </button>
     </div>
   );
 }
@@ -3061,6 +3129,8 @@ function NavOverlay(props: {
   layerName: string;
   layers: LayerOption[];
   layersOpen: boolean;
+  basemapMode: BasemapMode;
+  onPickBasemap: (mode: BasemapMode) => void;
   traffic: TrafficVerdict;
   trafficOn: boolean;
   trafficReady: boolean;
@@ -3762,32 +3832,39 @@ function NavOverlay(props: {
           {online && degraded && <span className="offline-chip warn">Local route</span>}
           <span style={T.body3m}>{props.layerName}</span>
           {statusDetail && (
-            <span style={{ ...T.body3, color: ink.secondary }}>{statusDetail}</span>
+            <span style={{ ...T.body3, color: 'var(--ink-secondary)' }}>{statusDetail}</span>
           )}
         </div>
       )}
 
       {props.layersOpen && (
+        <Suspense fallback={null}>
         <NavPanel
           layer={props.layer}
           options={props.layers}
           onPick={props.onPickLayer}
+          basemapMode={props.basemapMode}
+          onPickBasemap={props.onPickBasemap}
           onClose={props.onCloseLayers}
           onCheckTraffic={props.onCheckTraffic}
           checking={props.traffic.status === 'probing'}
           canCheckTraffic={props.route.engine === 'valhalla' && props.traffic.status !== 'probing'}
         />
+        </Suspense>
       )}
 
       {props.reportOpen && (
+        <Suspense fallback={null}>
         <ReportPanel
           reports={props.reports}
           onPick={props.onReport}
           onClose={props.onToggleReport}
         />
+        </Suspense>
       )}
 
       {props.tripMenuOpen && (
+        <Suspense fallback={null}>
         <TripMenu
           onSteps={() => { props.onToggleTripMenu(); props.onSteps(); }}
           onOverview={() => { props.onToggleTripMenu(); props.onOverview(); }}
@@ -3795,6 +3872,7 @@ function NavOverlay(props: {
           onZoom={props.onZoom}
           onClose={props.onToggleTripMenu}
         />
+        </Suspense>
       )}
 
       {/*
@@ -3875,270 +3953,7 @@ export interface LocalGuidanceModel {
   tooSparseToInfer: boolean;
 }
 
-/* ----------------------------- NavPanel ---------------------------- */
-
-/**
- * The layers the map can be showing.
- *
- * Every option states what it is doing and, when it cannot be used, exactly
- * why — a greyed-out row with a reason is the honest alternative to a toggle
- * that silently does nothing, or to an option that lies about what it draws.
- */
-function NavPanel(props: {
-  layer: LayerId;
-  options: LayerOption[];
-  onPick: (id: LayerId) => void;
-  onClose: () => void;
-  onCheckTraffic: () => void;
-  checking: boolean;
-  canCheckTraffic: boolean;
-}) {
-  // Only on the mount that follows the sheet being opened, so a re-render does
-  // not yank focus back to the top of the list mid-interaction.
-  const sheetHadFocus = useRef(false);
-  return (
-    <div
-      className="nav-panel"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Map layers"
-      ref={(el) => {
-        // Focus enters the sheet so the arrow keys below have somewhere to start,
-        // and so Escape's dismissal is heard by the sheet rather than by whatever
-        // was focused behind it. Previously the trigger kept focus, which meant
-        // the sheet was never announced as a dialog and Tab walked out of it into
-        // the map canvas on the next stop.
-        if (el && !sheetHadFocus.current) {
-          sheetHadFocus.current = true;
-          focusQuietly(el);
-        }
-      }}
-    >
-      <div className="panel-head">
-        <h2 className="panel-title" style={T.body3m}>Map layers</h2>
-        {/* Re-asking is a header action, not a row: it keeps the panel short
-            enough to clear the maneuver banner on a head unit. */}
-        {props.canCheckTraffic && (
-          <button
-            className="icon-btn"
-            onClick={props.onCheckTraffic}
-            disabled={props.checking}
-            aria-label="Ask the routing provider for traffic data again"
-          >
-            <IconRefresh size={ICON.secondary} />
-          </button>
-        )}
-        <button className="icon-btn" onClick={props.onClose} aria-label="Close map layers">
-          <IconClose size={ICON.secondary} />
-        </button>
-      </div>
-
-      <div className="layer-list" role="radiogroup" aria-label="Map layer">
-        {props.options.map((o) => (
-          /*
-            A radio, not a toggle button.
-
-            The layer list is mutually exclusive — "Default" and "Traffic" are
-            alternatives, not switches — and it was exposed as five independent
-            `aria-pressed` toggles, which tells a screen-reader user that any
-            combination is available and that arrow keys do nothing. The Engines
-            screen already got this right with `role="radiogroup"`; this is the
-            same problem, on a different screen, in the same codebase.
-
-            `aria-disabled` rather than `disabled`. `disabled` removes a control
-            from the tab order and from the focus path, so the sentence explaining
-            *why* an option is unavailable — the thing the row was written to
-            communicate — is unreachable by keyboard and inaudible to assistive
-            technology. `aria-disabled` keeps it focusable and describable while
-            the click is refused, which is the behaviour the row's copy promises.
-          */
-          <button
-            key={o.id}
-            role="radio"
-            aria-checked={o.id === props.layer}
-            className={`layer-row ${o.id === props.layer ? 'on' : ''} ${o.available ? '' : 'unavailable'}`}
-            onClick={() => { if (o.available) props.onPick(o.id); }}
-            aria-disabled={!o.available}
-            aria-label={`${o.label} map layer. ${o.detail}`}
-          >
-            <span className="layer-text">
-              <span style={T.body3m}>{o.label}</span>
-              <span style={{ ...T.body3, color: o.available ? ink.secondary : ink.tertiary }}>
-                {o.detail}
-              </span>
-            </span>
-            <span aria-hidden="true" className={`radio ${o.id === props.layer ? 'on' : ''}`} />
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/* ---------------------------- ReportPanel --------------------------- */
-
-/**
- * What can be reported, and what reporting does.
- *
- * The sheet says out loud that a report is marked **locally**: there is no
- * server in this app, and a "Report" button that implies one is a lie with a
- * safe-looking answer. The mark is real — it lands on the map at the driver's
- * position and stays for the trip — which is the part that is useful without a
- * network: "where was that hazard" answered by the map itself.
- */
-const REPORT_KINDS: { kind: string; icon: React.ReactNode; detail: string }[] = [
-  { kind: 'Crash', icon: <IconCar size={ICON.secondary} />, detail: 'Collision ahead or on the road' },
-  { kind: 'Hazard', icon: <IconWarning size={ICON.secondary} />, detail: 'Debris, an animal, a stalled car' },
-  { kind: 'Speed trap', icon: <IconClock size={ICON.secondary} />, detail: 'Enforcement camera or stop' },
-  { kind: 'Police', icon: <IconMessage size={ICON.secondary} />, detail: 'An officer or a checkpoint' },
-  { kind: 'Road closed', icon: <IconClose size={ICON.secondary} />, detail: 'A block, a detour, roadworks' },
-  { kind: 'Bad weather', icon: <IconInfo size={ICON.secondary} />, detail: 'Fog, ice, heavy rain, flooding' },
-];
-
-function ReportPanel(props: {
-  reports: number;
-  onPick: (kind: string) => void;
-  onClose: () => void;
-}) {
-  // Only on the mount that follows the sheet being opened, so a re-render does
-  // not yank focus back to the top of the list mid-interaction.
-  const sheetHadFocus = useRef(false);
-  return (
-    <div
-      className="nav-panel"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Report a problem"
-      ref={(el) => {
-        if (el && !sheetHadFocus.current) {
-          sheetHadFocus.current = true;
-          focusQuietly(el);
-        }
-      }}
-    >
-      <div className="panel-head">
-        <h2 className="panel-title" style={T.body3m}>Report a problem</h2>
-        <button className="icon-btn" onClick={props.onClose} aria-label="Close report sheet">
-          <IconClose size={ICON.secondary} />
-        </button>
-      </div>
-      <div className="report-note" style={{ ...T.sub3, color: ink.secondary }}>
-        Marked on the map at your position, for this trip. Nothing is uploaded —
-        this app has no server to upload to.
-      </div>
-      <div className="layer-list" role="group" aria-label="Problem type">
-        {REPORT_KINDS.map((r) => (
-          <button
-            key={r.kind}
-            className="report-row"
-            onClick={() => props.onPick(r.kind)}
-            aria-label={`Report ${r.kind.toLowerCase()} — ${r.detail}`}
-          >
-            <span className="report-icon" aria-hidden="true">{r.icon}</span>
-            <span className="layer-text">
-              <span style={T.body3m}>{r.kind}</span>
-              <span style={{ ...T.body3, color: ink.secondary }}>{r.detail}</span>
-            </span>
-          </button>
-        ))}
-      </div>
-      {props.reports > 0 && (
-        <div className="report-count" style={{ ...T.sub3, color: ink.tertiary }} role="status">
-          {props.reports} report{props.reports === 1 ? '' : 's'} marked on the map.
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ----------------------------- TripMenu ---------------------------- */
-
-/**
- * The trip options menu — what the bottom sheet's route-options button opens.
- *
- * Google Maps' sheet puts a fork button at the right of its ETA block, and what
- * hangs off it is the route-options sheet. This is the same slot. The controls
- * that no longer have room in the right lane — the turn list, the route
- * overview, the layers sheet and the zoom stepper — are its rows, which keeps
- * the lane as clean as Google's four discs while every action stays one tap
- * deeper, not gone.
- *
- * A dialog like the two panels it sits beside: focus enters on open, Escape
- * closes it (the key handler treats it as the topmost sheet), and picking a
- * row either closes the menu or, for the zoom stepper, stays open so a driver
- * can step twice.
- */
-function TripMenu(props: {
-  onSteps: () => void;
-  onOverview: () => void;
-  onLayers: () => void;
-  onZoom: (dir: 'in' | 'out') => void;
-  onClose: () => void;
-}) {
-  // Only on the mount that follows the menu being opened, so a re-render does
-  // not yank focus back to the top of the list mid-interaction.
-  const sheetHadFocus = useRef(false);
-  return (
-    <div
-      className="nav-panel trip-menu"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Trip options"
-      ref={(el) => {
-        if (el && !sheetHadFocus.current) {
-          sheetHadFocus.current = true;
-          focusQuietly(el);
-        }
-      }}
-    >
-      <div className="panel-head">
-        <h2 className="panel-title" style={T.body3m}>Trip options</h2>
-        <button className="icon-btn" onClick={props.onClose} aria-label="Close trip options">
-          <IconClose size={ICON.secondary} />
-        </button>
-      </div>
-      <div className="layer-list">
-        <button className="report-row" onClick={props.onSteps} aria-label="Route steps">
-          <span className="report-icon" aria-hidden="true"><ManeuverIcon kind="continue" size={ICON.secondary} /></span>
-          <span className="layer-text">
-            <span style={T.body3m}>Steps</span>
-            <span style={{ ...T.body3, color: ink.secondary }}>The turn-by-turn list for this trip</span>
-          </span>
-        </button>
-        <button className="report-row" onClick={props.onOverview} aria-label="Route overview">
-          <span className="report-icon" aria-hidden="true"><IconOverview size={ICON.secondary} /></span>
-          <span className="layer-text">
-            <span style={T.body3m}>Route overview</span>
-            <span style={{ ...T.body3, color: ink.secondary }}>Frame the whole route on the map</span>
-          </span>
-        </button>
-        {/*
-          The label is exactly "Map layers" — `button[aria-label="Map layers"]`
-          is an exact attribute selector, and `tools/ui-audit.mjs`,
-          `tools/shots.mjs` and `test/screens.mjs` all reach the layers sheet
-          through it. The layer's own name stays on screen in the status sign.
-        */}
-        <button className="report-row" onClick={props.onLayers} aria-label="Map layers">
-          <span className="report-icon" aria-hidden="true"><IconLayers size={ICON.secondary} /></span>
-          <span className="layer-text">
-            <span style={T.body3m}>Map layers</span>
-            <span style={{ ...T.body3, color: ink.secondary }}>Map detail and traffic</span>
-          </span>
-        </button>
-        <div className="trip-zoom">
-          <button className="pill-btn" onClick={() => props.onZoom('in')} aria-label="Zoom in">
-            <IconPlus size={ICON.secondary} />
-            <span style={T.body3}>Zoom in</span>
-          </button>
-          <button className="pill-btn" onClick={() => props.onZoom('out')} aria-label="Zoom out">
-            <IconMinus size={ICON.secondary} />
-            <span style={T.body3}>Zoom out</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
+/* ----------------------------- laneArrow ---------------------------- */
 
 function laneArrow(dirs: string[]): string {
   const d = (dirs[0] ?? '').toLowerCase();
@@ -4150,193 +3965,6 @@ function laneArrow(dirs: string[]): string {
   if (d.includes('right')) return '→';
   if (d.includes('reverse') || d.includes('uturn')) return '↶';
   return '↑';
-}
-
-/* ---------------------------- PreviewCard --------------------------- */
-
-function PreviewCard(props: {
-  route: Route | null;
-  allRoutes: Route[];
-  selectedAlt: number;
-  onSelectAlt: (i: number) => void;
-  travelMode: Costing;
-  onChangeMode: (mode: Costing) => void;
-  originLabel: string;
-  waypoints: { pos: LatLng; label: string }[];
-  onSwapEnds: () => void;
-  onAddStop: () => void;
-  onRemoveStop: (idx: number) => void;
-  destination: { label: string } | null;
-  units: 'metric' | 'imperial';
-  routing: boolean;
-  error: string | null;
-  degraded?: string | null;
-  places?: Partial<Record<PlaceSlot, SavedPlace>>;
-  onSetPlace?: (slot: PlaceSlot) => void;
-  headingRef?: React.Ref<HTMLHeadingElement>;
-  onGo: () => void;
-  onBack: () => void;
-  onProvider: () => void;
-}) {
-  const { route, allRoutes, selectedAlt, travelMode, waypoints, units, routing, error, degraded } = props;
-  const modes: { id: Costing; label: string }[] = [
-    { id: 'auto', label: 'Drive' },
-    { id: 'pedestrian', label: 'Walk' },
-    { id: 'bicycle', label: 'Bike' },
-  ];
-  return (
-    <div
-      className="preview-root"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Route preview"
-      aria-busy={routing}
-    >
-      <h1 ref={props.headingRef} tabIndex={-1} className="visually-hidden">Route preview</h1>
-      <button className="floating-back" onClick={props.onBack} aria-label="Back">
-        <IconBack size={ICON.primary} />
-      </button>
-
-      <div className="preview-card">
-        <div className="preview-endpoints">
-          <div className="preview-from-to">
-            <span style={{ ...T.sub3, color: ink.tertiary }}>From {props.originLabel}</span>
-            <div className="preview-dest" style={T.body1m}>{props.destination?.label ?? 'Destination'}</div>
-          </div>
-          {props.destination && (
-            <button type="button" className="pill-btn ghost" onClick={props.onSwapEnds} aria-label="Swap origin and destination">
-              ⇅ Swap
-            </button>
-          )}
-        </div>
-
-        <div className="preview-modes" role="group" aria-label="Travel mode">
-          {modes.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              className={`mode-pill ${travelMode === m.id ? 'on' : ''}`}
-              aria-pressed={travelMode === m.id}
-              onClick={() => props.onChangeMode(m.id)}
-            >
-              {m.label}
-            </button>
-          ))}
-          <button type="button" className="mode-pill" onClick={props.onAddStop}>
-            + Add stop
-          </button>
-        </div>
-
-        {waypoints.length > 0 && (
-          <div className="preview-stops">
-            {waypoints.map((w, i) => (
-              <span key={`${w.label}-${i}`} className="stop-chip">
-                <span>{w.label}</span>
-                <button
-                  type="button"
-                  className="stop-chip-rm"
-                  aria-label={`Remove stop ${w.label}`}
-                  onClick={() => props.onRemoveStop(i)}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        {routing && (
-          <div
-            className="bar"
-            role="progressbar"
-            aria-label="Calculating route"
-            aria-busy="true"
-          >
-            <div className="fill anim" />
-          </div>
-        )}
-        {error && <div className="error-card" role="alert">{error}</div>}
-        {!error && degraded && (
-          <div className="error-card warn" role="status">
-            <span className="warn-dot" aria-hidden="true" />
-            <span>{degraded}</span>
-          </div>
-        )}
-
-        {route && !routing && (
-          <>
-            {allRoutes.length > 1 && (
-              <div className="preview-alts" role="group" aria-label="Route alternatives">
-                {allRoutes.map((alt, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    className={`mode-pill ${selectedAlt === i ? 'on' : ''}`}
-                    aria-pressed={selectedAlt === i}
-                    onClick={() => props.onSelectAlt(i)}
-                  >
-                    Route {i + 1} · {formatDuration(alt.summary.time)}
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="preview-rows" role="status">
-              <PreviewRow label="Time" value={formatDuration(route.summary.time)} icon={<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>} />
-              <PreviewRow label="Distance" value={formatDistance(route.summary.length, units)} />
-              <PreviewRow
-                label="Engine"
-                value={
-                  route.engine === 'valhalla'
-                    ? 'Valhalla'
-                    : route.engine === 'valhalla-local'
-                      ? 'Valhalla (offline)'
-                      : 'Offline .osm'
-                }
-              />
-            </div>
-            {props.onSetPlace && (
-              <div className="save-places">
-                {!props.places?.home && (
-                  <button className="text-btn" onClick={() => props.onSetPlace?.('home')}>
-                    <IconHome size={ICON.secondary} />
-                    Set as Home
-                  </button>
-                )}
-                {!props.places?.work && (
-                  <button className="text-btn" onClick={() => props.onSetPlace?.('work')}>
-                    <IconGoto size={ICON.secondary} />
-                    Set as Work
-                  </button>
-                )}
-              </div>
-            )}
-            <div className="preview-actions">
-              <button className="secondary-btn" onClick={props.onProvider}>Options</button>
-              <button className="primary-btn" onClick={props.onGo}>Start</button>
-            </div>
-          </>
-        )}
-        {!route && !routing && !error && <div style={T.body3}>Choose a destination.</div>}
-      </div>
-    </div>
-  );
-}
-
-/**
- * A label/value row on the preview card.
- *
- * `icon` was declared here and passed by a caller, but never destructured and so
- * never rendered -- the glyph the caller paid for was silently dropped. Now it
- * renders, and it is optional, so the rows that pass nothing are unaffected.
- */
-function PreviewRow({ label, value, icon }: { label: string; value: string; icon?: React.ReactNode }) {
-  return (
-    <div className="preview-row">
-      {icon ? <span className="preview-row-icon">{icon}</span> : null}
-      <span style={{ ...T.body3, color: ink.secondary }}>{label}</span>
-      <span style={T.body3m}>{value}</span>
-    </div>
-  );
 }
 
 /* ---------------------------- SearchScreen -------------------------- */
@@ -4415,6 +4043,15 @@ function HighlightedLabel({ label, q }: { label: string; q: string }) {
 const SOURCE_LABEL: Record<HitSource, string> = {
   offline: 'Offline', online: 'Online', saved: 'Saved',
 };
+
+const QUICK_CATEGORIES: { key: string; label: string }[] = [
+  { key: CATEGORIES.find((c) => c.key === 'fuel')?.key ?? 'fuel', label: 'Gas' },
+  { key: CATEGORIES.find((c) => c.key === 'restaurant')?.key ?? 'restaurant', label: 'Food' },
+  { key: CATEGORIES.find((c) => c.key === 'cafe')?.key ?? 'cafe', label: 'Coffee' },
+  { key: CATEGORIES.find((c) => c.key === 'parking')?.key ?? 'parking', label: 'Parking' },
+  { key: 'supermarket', label: 'Groceries' },
+  { key: CATEGORIES.find((c) => c.key === 'hospital')?.key ?? 'hospital', label: 'Hospitals' },
+];
 
 function SearchScreen(props: {
   dataset: OsmDataset | null;
@@ -4588,30 +4225,60 @@ function SearchScreen(props: {
   };
 
   useEffect(() => {
-    // Category browse: every entry with that tag, nearest first.
+    // Category browse: combine offline gazetteer matches with online category search.
     if (cat) {
       const gaz = props.regions.length
         ? props.regions.flatMap((r) => r.dataset.gaz)
         : (props.dataset?.gaz ?? []);
       const near = locationRef.current;
-      const hits: SearchHit[] = gaz
+      const dist = (pos: LatLng) =>
+        formatDistance(haversineM(near[0], near[1], pos[0], pos[1]), props.units);
+      const distScore = (pos: LatLng) =>
+        1000 / (1 + haversineM(near[0], near[1], pos[0], pos[1]) / 1000);
+      const localHits: SearchHit[] = gaz
         .filter((g) => g.cat === cat)
         .map((g) => ({
           label: displayGazName(g),
           identity: g.id,
-          sub: searchContext(g),
+          sub: `${searchContext(g)}${SEP}${dist([g.lon, g.lat])}`,
           typeIcon: searchType(g).icon,
           pos: [g.lon, g.lat] as LatLng,
           source: 'offline' as const,
-          score: 0,
+          score: distScore([g.lon, g.lat]),
         }))
-        .sort((a, b) =>
-          haversineM(a.pos[0], a.pos[1], near[0], near[1]) -
-          haversineM(b.pos[0], b.pos[1], near[0], near[1]))
+        .sort((a, b) => b.score - a.score)
         .slice(0, 20);
-      setResults(mergeHits(hits));
-      setBusy(false);
-      return;
+      setResults(mergeHits(localHits));
+      setErr(null);
+      if (!props.online) {
+        setBusy(false);
+        return;
+      }
+      let cancelled = false;
+      const aborted = new AbortController();
+      setBusy(true);
+      void searchCategoryOnline(cat, near, 10, aborted.signal)
+        .then((places) => {
+          if (cancelled) return;
+          const onlineHits: SearchHit[] = places.map((p: Place) => ({
+            label: p.name,
+            sub: [p.displayName.split(',').slice(1, 3).join(',').trim(), dist([p.lon, p.lat])]
+              .filter(Boolean).join(SEP),
+            pos: [p.lon, p.lat] as LatLng,
+            source: 'online' as const,
+            score: distScore([p.lon, p.lat]) + (p.importance ?? 0),
+          }));
+          setResults(mergeHits(localHits, onlineHits));
+        })
+        .catch((e) => {
+          if (!cancelled && (e as { name?: string } | null)?.name !== 'AbortError') {
+            setErr('Online category search unavailable — showing offline results only.');
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setBusy(false);
+        });
+      return () => { cancelled = true; aborted.abort(); };
     }
     const term = q.trim();
     // Every early return below has to clear `busy`. It used to return without
@@ -4722,7 +4389,7 @@ function SearchScreen(props: {
           // A superseded request is not a failure to apologise for: the newer
           // query is already on screen, and the card would describe a problem
           // the driver cannot see and did not cause.
-          if (!cancelled && (e as Error).name !== 'AbortError') {
+          if (!cancelled && (e as { name?: string } | null)?.name !== 'AbortError') {
             setErr('Online search unavailable — showing offline results only.');
           }
         }
@@ -4764,11 +4431,15 @@ function SearchScreen(props: {
           role="search"
           onSubmit={(e) => { e.preventDefault(); onSubmitFirstResult(); }}
         >
-          <IconSearch size={ICON.secondary} color={ink.secondary} />
+          <IconSearch size={ICON.secondary} color="var(--ink-secondary)" />
           <input
             autoFocus
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next.length > 0 && cat) setCat(null);
+              setQ(next);
+            }}
             onKeyDown={(e) => {
               // ArrowDown leaves the box for the first row: the list of
               // results is what the arrows are *for*, and the alternative —
@@ -4789,7 +4460,7 @@ function SearchScreen(props: {
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
-            style={{ ...T.body1, background: 'transparent', border: 'none', outline: 'none', color: ink.primary }}
+            style={{ ...T.body1, background: 'transparent', border: 'none', outline: 'none', color: 'var(--ink-primary)' }}
           />
           {q && (
             <button
@@ -4818,6 +4489,20 @@ function SearchScreen(props: {
           <button className={bias === 'me' ? 'on' : ''} aria-pressed={bias === 'me'} onClick={() => setBias('me')}>Search near me</button>
           <button className={bias === 'map' ? 'on' : ''} aria-pressed={bias === 'map'} onClick={() => setBias('map')}>Near map</button>
         </div>
+        {!q && !cat && (
+          <div className="chip-row" role="group" aria-label="Quick categories">
+            {QUICK_CATEGORIES.map((c) => (
+              <button
+                key={c.key}
+                type="button"
+                className="chip"
+                onClick={() => { setCat(c.key); setQ(''); }}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+        )}
         {err && <div className="hint-card" role="status">{err}</div>}
         {props.pickHint && (
           <div className="hint-card pick-hint" role="status">
@@ -4836,8 +4521,14 @@ function SearchScreen(props: {
         {cat && (
           <div className="result-row">
             <span className="result-text">
-              <span style={T.body3m}>Browsing {categories.find((c) => c.key === cat)?.label ?? cat}</span>
-              <span style={{ ...T.sub3, color: ink.secondary }}>{results.length} nearby</span>
+              <span style={T.body3m}>
+                Browsing {QUICK_CATEGORIES.find((c) => c.key === cat)?.label
+                  ?? categories.find((c) => c.key === cat)?.label
+                  ?? cat}
+              </span>
+              <span style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
+                {busy ? 'Searching nearby…' : `${results.length} nearby`}
+              </span>
             </span>
             <button className="chip" onClick={() => setCat(null)}>Clear</button>
           </div>
@@ -4856,10 +4547,10 @@ function SearchScreen(props: {
          */}
         <div aria-live="polite" aria-busy={busy}>
           {busy && !results.length && !cat && (
-            <div style={{ ...T.body3, color: ink.secondary }} role="status">Searching…</div>
+            <div style={{ ...T.body3, color: 'var(--ink-secondary)' }} role="status">Searching…</div>
           )}
           {busy && results.length > 0 && !cat && (
-            <div style={{ ...T.body3, color: ink.secondary }} role="status">Searching…</div>
+            <div style={{ ...T.body3, color: 'var(--ink-secondary)' }} role="status">Searching…</div>
           )}
           {!busy && !results.length && !cat && searchedTerm && (
             <div className="empty-state" role="status">
@@ -4873,7 +4564,7 @@ function SearchScreen(props: {
                   Did you mean “{suggestion}”?
                 </button>
               )}
-              <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
+              <div style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P1 }}>
                 {props.regions.length || props.dataset
                   ? 'Try fewer words, a street name without the house number, or a nearby category.'
                   : 'Search needs an imported .osm map. Import one to search offline.'}
@@ -4904,7 +4595,7 @@ function SearchScreen(props: {
             <span className="result-icon"><SearchTypeIcon kind={r.typeIcon} size={ICON.secondary} /></span>
             <span className="result-text">
               <span style={T.body3m}><HighlightedLabel label={r.label} q={searchedTerm} /></span>
-              <span style={{ ...T.sub3, color: ink.secondary }}>{r.sub}</span>
+              <span style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>{r.sub}</span>
             </span>
             {/*
               The badge and the chevron travel together, as one trailing cluster.
@@ -4924,7 +4615,7 @@ function SearchScreen(props: {
             */}
             <span className="result-tail">
               <span className={`source-tag ${r.source}`}>{SOURCE_LABEL[r.source]}</span>
-              <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
+              <IconChevronRight size={ICON.secondary} color="var(--ink-tertiary)" />
             </span>
           </button>
           </li>
@@ -4947,11 +4638,11 @@ function SearchScreen(props: {
                     <span className="result-icon"><IconPin size={ICON.secondary} /></span>
                     <span className="result-text">
                       <span style={T.body3m}>{r.label}</span>
-                      <span style={{ ...T.sub3, color: ink.secondary }}>{r.sub}</span>
+                      <span style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>{r.sub}</span>
                     </span>
                     <span className="result-tail">
                       <span className={`source-tag ${r.source}`}>{SOURCE_LABEL[r.source]}</span>
-                      <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
+                      <IconChevronRight size={ICON.secondary} color="var(--ink-tertiary)" />
                     </span>
                   </button>
                   <button
@@ -4982,12 +4673,12 @@ function SearchScreen(props: {
                     <span className="result-icon"><IconClock size={ICON.secondary} /></span>
                     <span className="result-text">
                       <span style={T.body3m}>{r.label}</span>
-                      <span style={{ ...T.sub3, color: ink.secondary }}>
+                      <span style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
                         {formatDistance(haversineM(props.location[0], props.location[1], r.pos[0], r.pos[1]), props.units)}
                       </span>
                     </span>
                     <span className="result-tail">
-                      <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
+                      <IconChevronRight size={ICON.secondary} color="var(--ink-tertiary)" />
                     </span>
                   </button>
                 </li>
@@ -4996,16 +4687,18 @@ function SearchScreen(props: {
           </>
         )}
 
-        {!q && !cat && categories.length > 0 && (
+        {!q && !cat && categories.filter((c) => !QUICK_CATEGORIES.some((qc) => qc.key === c.key)).length > 0 && (
           <>
             <div className="section-head" style={{ ...T.body3m, marginTop: DP.P4 }}>Browse</div>
             <div className="chip-row">
-              {categories.map((c) => (
-                <button key={c.key} className="chip" onClick={() => { setCat(cat === c.key ? null : c.key); setQ(''); }}>
-                  {c.label}
-                  <span style={{ ...T.sub3, color: ink.secondary, marginLeft: 8 }}>{c.count}</span>
-                </button>
-              ))}
+              {categories
+                .filter((c) => !QUICK_CATEGORIES.some((qc) => qc.key === c.key))
+                .map((c) => (
+                  <button key={c.key} className="chip" onClick={() => { setCat(cat === c.key ? null : c.key); setQ(''); }}>
+                    {c.label}
+                    <span style={{ ...T.sub3, color: 'var(--ink-secondary)', marginLeft: 8 }}>{c.count}</span>
+                  </button>
+                ))}
             </div>
           </>
         )}
@@ -5013,466 +4706,12 @@ function SearchScreen(props: {
         {!q && (
           <div className="hint-card" style={{ marginTop: DP.P4 }}>
             <div style={T.body3m}>Try</div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
+            <div style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P1 }}>
               street names, “123 Main St”, park or shop names
             </div>
           </div>
         )}
       </div>
-    </div>
-  );
-}
-
-/* ---------------------------- StepsScreen --------------------------- */
-
-function StepsScreen({
-    steps, onBack, inferred, engineLabel, tooSparseToInfer, destination, headingRef,
-}: {
-  steps: LegStep[];
-  onBack: () => void;
-  /**
-   * True when these steps were inferred from bearing changes rather than
-   * supplied by a routing engine. That is a materially weaker instruction set,
-   * and the list says so rather than presenting it as authoritative.
-   */
-  inferred?: boolean;
-  /** The engine that produced the route, for the same reason. */
-  engineLabel?: string | null;
-  /**
-   * The offline route was too coarse to infer any turns from.
-   *
-   * §3.19's deferred item: the empty state was correct but for the wrong stated
-   * reason, telling the driver their engine cannot supply guidance when what
-   * actually happened is that this route has too few points to read turns from.
-   */
-  tooSparseToInfer?: boolean;
-  /** Names the final row, which is the one a driver scans for. */
-  destination?: { label: string } | null;
-  /** This screen's heading, focused on arrival. */
-  headingRef?: React.Ref<HTMLHeadingElement>;
-}) {
-  return (
-    <div className="search-root">
-      <div className="top-app-bar">
-        <button className="icon-btn" onClick={onBack} aria-label="Back"><IconBack size={ICON.primary} /></button>
-        <h1 ref={headingRef} tabIndex={-1} className="screen-title" style={{ ...T.body1m, marginLeft: DP.P2 }}>Route steps</h1>
-      </div>
-      {/*
-        An ordered list, so the count and the position are reported. These rows
-        were bare `<div>`s in a `<div>`, so a screen-reader user heard an
-        unnumbered run of instructions with no way to ask "how many are left?" or
-        jump to the fourth — which is the entire way a turn list is navigated.
-        A real `<ol>`/`<li>` is used rather than `role="list"`, because it is what
-        a browser's own list-navigation keys act on.
-      */}
-      <ol className="search-results" aria-label="Turn-by-turn instructions">
-        {/*
-          The empty-state copy used to say "Import an .osm file or use a Valhalla
-          provider" — advice for a user who had just imported a map and was
-          navigating with the offline engine. The reason it is empty is the
-          *engine*, not a missing map, so that is what it now says.
-        */}
-        {steps.length === 0 && (
-          <div className="hint-card">
-            <div style={T.body3m}>No turn-by-turn instructions for this route</div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
-              {stepsEmptyReason({ inferred: !!inferred, tooSparseToInfer: !!tooSparseToInfer, engineLabel })}
-            </div>
-          </div>
-        )}
-        {/*
-          Inferred guidance is labelled. Comparing an offline route against
-          Valhalla over the same origin and destination found three of seven real
-          maneuvers missed, one invented, and one direction reversed — so an
-          unlabelled list of inferred turns reads as authoritative when it is
-          guesswork. `aria-live` is deliberately absent: the list does not change
-          while it is open.
-        */}
-        {steps.length > 0 && inferred && (
-          <div className="hint-card warn" role="note">
-            <div style={T.body3m}>Estimated from the road shape</div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
-              {engineLabel
-                ? `${engineLabel} does not supply turn-by-turn guidance, so these steps are inferred from where the road bends. `
-                : 'These steps are inferred from where the road bends rather than from real instructions. '}
-              Treat them as a rough guide, not as directions.
-            </div>
-          </div>
-        )}
-        {steps.map((s, i) => (
-          <li key={i} className="result-row">
-            <span className="result-icon"><ManeuverIcon kind={s.icon} size={ICON.secondary} /></span>
-            <span className="result-text">
-              <span style={T.body3m}>{s.title}</span>
-              <span style={{ ...T.sub3, color: ink.secondary }}>
-                {s.shield ? `Exit ${s.shield}${SEP}` : ''}{s.distanceLabel}
-              </span>
-            </span>
-          </li>
-        ))}
-        {/*
-          * The trip's end, as a row.
-          *
-          * Every other list of directions in the world ends with "You have
-          * arrived" — Google Maps, Apple Maps, every paper route card. This one
-          * stopped at the last turn, so the list gave no way to confirm where
-          * the trip was *going*, only how to drive the part before it. The
-          * destination is already known here (`props` below), so the last row is
-          * free and it is the row a driver scans for.
-        */}
-        {destination && steps.length > 0 && (
-          <li className="result-row arrival-row">
-            <span className="result-icon"><IconPin size={ICON.secondary} /></span>
-            <span className="result-text">
-              <span style={T.body3m}>Arrive at {destination.label}</span>
-              <span style={{ ...T.sub3, color: ink.secondary }}>Destination</span>
-            </span>
-          </li>
-        )}
-      </ol>
-    </div>
-  );
-}
-
-/* --------------------------- EnginesScreen -------------------------- */
-
-/* --------------------------- SettingsScreen ------------------------- */
-
-/* ---------------------------- ImportScreen -------------------------- */
-
-/**
- * The import hub — the answer to "I have a map to bring in", in the order the
- * app wants drivers to use it:
- *
- * 1. **Import a pack** — a finished pack (`.tar.gz` bundle or Valhalla `.tar`)
- *    from a file on this device, or from a pack server's completed builds.
- * 2. **Create a pack** — upload `.osm.pbf` extracts to a pack server and
- *    install the pack it builds, with the setup wizard when no server is
- *    configured yet.
- * 3. **Raw map data (deprecated)** — direct `.osm`/`.osm.pbf` import, which
- *    builds an offline graph with the deprecated router. Kept working and
- *    kept reachable, but de-emphasised and labelled for what it is.
- *
- * The hub is a view stack inside one screen rather than three screens, so the
- * back button means "up one choice" while in a sub-view and "back to the map"
- * only at the top — the same contract as before, one level deeper.
- */
-function ImportScreen(props: {
-  progress: BuildProgress | null;
-  error: string | null;
-  /** Non-fatal: the import succeeded, with a caveat worth reading. */
-  warn?: string | null;
-  onDismissError?: () => void;
-  onDismissWarn?: () => void;
-  onDismissDegraded?: () => void;
-  onFile: (f: File) => void;
-  /** A finished pack flow: land on the map with the region installed. */
-  onInstalled: (r: Region) => void;
-  onBack: () => void;
-  /** This screen's heading, focused on arrival. */
-  headingRef?: React.Ref<HTMLHeadingElement>;
-}) {
-  const [view, setView] = useState<'hub' | 'import' | 'create' | 'raw'>('hub');
-  const [dragging, setDragging] = useState(false);
-  /**
-   * A pack flow reports itself busy with the abort that would stop it. Back
-   * while busy must ask first: one mis-tap used to silently cancel a
-   * multi-hundred-megabyte upload with nothing on screen to say so.
-   */
-  const busyAbort = useRef<(() => void) | null>(null);
-  const [flowBusy, setFlowBusy] = useState(false);
-  const [leaveConfirm, setLeaveConfirm] = useState(false);
-  const onBusyChange = useCallback((abort: (() => void) | null) => {
-    busyAbort.current = abort;
-    setFlowBusy(!!abort);
-  }, []);
-  /** The file the user picked, named back at them while it is worked through. */
-  const [pickedName, setPickedName] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
-  /**
-   * The title is focused when the view changes (the same contract `headingRef`
-   * has on screen arrival), so a keyboard or screen-reader user is placed at
-   * the top of the new choice rather than left where the click happened. One
-   * element, two owners: the callback ref forwards to `headingRef` as well.
-   */
-  const titleRef = useRef<HTMLHeadingElement | null>(null);
-  const setTitleRef = (el: HTMLHeadingElement | null) => {
-    titleRef.current = el;
-    const r = props.headingRef;
-    if (typeof r === 'function') r(el);
-    else if (r && typeof r === 'object') (r as React.MutableRefObject<HTMLHeadingElement | null>).current = el;
-  };
-  useEffect(() => {
-    focusQuietly(titleRef.current);
-    resetScroll();
-  }, [view]);
-  /**
-   * The last stage reported, kept after the report stops.
-   *
-   * A failed import clears its progress like a finished one, and the step that
-   * failed is the one that was running when it did — without this the pipeline
-   * would collapse back to "Choose file" and blame the wrong step for the
-   * refusal.
-   */
-  const [lastStage, setLastStage] = useState<string | null>(null);
-  useEffect(() => {
-    if (props.progress) setLastStage(props.progress.stage);
-  }, [props.progress]);
-
-  const running = !!props.progress;
-  const phase = running && props.progress
-    ? buildStageStep(props.progress.stage)
-    : lastStage
-      ? buildStageStep(lastStage)
-      : 'choose';
-
-  const pick = (f: File) => {
-    setPickedName(f.name);
-    props.onFile(f);
-  };
-
-  const title = view === 'import' ? 'Import a pack'
-    : view === 'create' ? 'Create a pack'
-    : view === 'raw' ? 'Raw map data'
-    : 'Import a map';
-
-  return (
-    <div className="search-root">
-      <div className="top-app-bar">
-        <button
-          className="icon-btn"
-          onClick={() => {
-            if (view === 'hub') { props.onBack(); return; }
-            // A run in progress is not abandoned by a stray tap on Back.
-            if (flowBusy) { setLeaveConfirm(true); return; }
-            setView('hub');
-          }}
-          aria-label="Back"
-        ><IconBack size={ICON.primary} /></button>
-        <h1 ref={setTitleRef} tabIndex={-1} className="screen-title" style={{ ...T.body1m, marginLeft: DP.P2 }}>{title}</h1>
-      </div>
-
-      <div className="settings-body">
-        {props.progress && <ProgressCard progress={props.progress} />}
-        {leaveConfirm && (
-          <div className="error-card warn" role="alert">
-            <div>
-              A build is in progress. Leaving cancels it on this device — the
-              pack server may still finish the build, and it can be retrieved
-              later from Import a pack.
-            </div>
-            <div className="region-actions">
-              <button className="pill-btn" onClick={() => setLeaveConfirm(false)}>Keep building</button>
-              <button
-                className="pill-btn danger"
-                onClick={() => {
-                  busyAbort.current?.();
-                  busyAbort.current = null;
-                  setFlowBusy(false);
-                  setLeaveConfirm(false);
-                  setView('hub');
-                }}
-              >Leave and cancel</button>
-            </div>
-          </div>
-        )}
-        {/*
-          The hub: two first-class choices as full-width tappable rows (the
-          home screen's `.continue-card` language — icon, title, one line of
-          what happens, chevron), and the deprecated third visibly receded into
-          a muted row rather than a third equal card. The buttons are real
-          buttons for the accessibility reason the old dropzone comment spells
-          out — operable controls with names, in the tab order, that the browser
-          gates also click by their text.
-        */}
-        {view === 'hub' && (
-          <>
-            <button
-              type="button"
-              className="continue-card"
-              style={{ width: '100%', marginBottom: DP.P3 }}
-              aria-label="Import a pack"
-              onClick={() => setView('import')}
-            >
-              <IconFile size={ICON.primary} />
-              <div className="continue-left">
-                <div style={T.body3m}>Import a pack</div>
-                <div style={{ ...T.sub3, color: ink.secondary }}>
-                  A finished pack from this device or a completed build on your
-                  pack server — turn-by-turn routing, real search, offline tiles.
-                </div>
-              </div>
-              <IconChevronRight size={ICON.primary} />
-            </button>
-            <button
-              type="button"
-              className="continue-card"
-              style={{ width: '100%', marginBottom: DP.P3 }}
-              aria-label="Create a pack"
-              onClick={() => setView('create')}
-            >
-              <IconPlus size={ICON.primary} />
-              <div className="continue-left">
-                <div style={T.body3m}>Create a pack</div>
-                <div style={{ ...T.sub3, color: ink.secondary }}>
-                  Upload <code>.osm.pbf</code> extracts to a pack server and
-                  install the pack it builds. The server and its API key are
-                  checked first — and set up here if you have none.
-                </div>
-              </div>
-              <IconChevronRight size={ICON.primary} />
-            </button>
-            <div className="hint-card">
-              <div style={{ display: 'flex', gap: DP.P2, alignItems: 'flex-start' }}>
-                <IconWarning size={ICON.secondary} color="#F0B45A" />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={T.body3m}>Raw map data — deprecated</div>
-                  <p style={{ ...T.sub3, color: ink.secondary, margin: `${DP.P1}px 0 ${DP.P2}px` }}>
-                    Direct <code>.osm</code> and <code>.osm.pbf</code> imports
-                    build an offline graph with the deprecated router: no
-                    turn-by-turn, no real search, no offline tiles.
-                  </p>
-                  <button className="text-btn" onClick={() => setView('raw')}>Import raw .osm or .osm.pbf</button>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-
-        {view === 'import' && (
-          <Suspense fallback={null}>
-            <ImportPackView onFile={props.onFile} onInstalled={props.onInstalled} onBusyChange={onBusyChange} />
-          </Suspense>
-        )}
-
-        {view === 'create' && (
-          <Suspense fallback={null}>
-            <CreatePackFlow onInstalled={props.onInstalled} onExit={() => setView('hub')} onBusyChange={onBusyChange} />
-          </Suspense>
-        )}
-
-        {view === 'raw' && (
-          <>
-            <ImportSteps phase={phase} done={false} failed={!!props.error} />
-
-            {/*
-              The picker is a real button, not a styled `<label>` wrapped around a
-              `hidden` input.
-
-              A `hidden` input is removed from the accessibility tree entirely, so
-              the whole dropzone exposed *zero* controls: tab order ran from the four
-              attribution links to Back to the map canvas with no way to open a file
-              dialog at all. A visually-hidden input driven by a real button is
-              operable by keyboard, announced with a name, and still styled as the
-              large drop target.
-
-              The button carries the drop handlers too, so both gestures land on one
-              element rather than two overlapping ones.
-
-              While a file is being worked through, the target is replaced by the
-              run card: picking a second extract mid-parse would queue behind the
-              first with nothing on screen to say so.
-            */}
-            {running && props.progress ? (
-              <ImportRunCard progress={props.progress} pickedName={pickedName} />
-            ) : (
-              <button
-                type="button"
-                className={`dropzone ${dragging ? 'over' : ''}`}
-                onClick={() => fileRef.current?.click()}
-                onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragging(false);
-                  const f = e.dataTransfer.files[0];
-                  if (f) pick(f);
-                }}
-              >
-                <span className="dropzone-icon"><IconFile size={64} color={ink.secondary} /></span>
-                <span style={{ ...T.body1m, marginTop: DP.P3 }}>Choose or drop an .osm file</span>
-                <span style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1, textAlign: 'center' }}>
-                  Read directly and routed with the deprecated graph router.<br />
-                  For turn-by-turn, real search and offline tiles, create a pack instead.
-                </span>
-              </button>
-            )}
-            {/* Present for the programmatic `.click()` above and for automation;
-                taken out of the layout and out of the tab order so the visible
-                button is the only stop. */}
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".osm,.pbf,.xml,application/octet-stream"
-              className="visually-hidden-input"
-              tabIndex={-1}
-              aria-hidden="true"
-              onChange={(e) => { const f = e.target.files?.[0]; if (f) pick(f); }}
-            />
-          </>
-        )}
-
-        {props.error && (
-          <ImportMessage tone="error" message={props.error} onDismiss={() => props.onDismissError?.()} />
-        )}
-        {props.warn && (
-          <ImportMessage tone="warn" message={props.warn} onDismiss={() => props.onDismissWarn?.()} />
-        )}
-      </div>
-    </div>
-  );
-}
-
-/**
- * What is on screen while a file is being worked through: the live stage, the
- * percentage, the bar and the file named back at the driver.
- *
- * Its own component so the `announceAfterMount` trick below is scoped to the
- * *run*: the live region must be created empty and filled afterwards, which
- * only works if "afterwards" is a mount of its own. Lifted into `ImportScreen`
- * the frame would already have passed by the time the import started, and the
- * first thing a screen reader heard would be silently dropped — which is the
- * whole thing this avoids. The same reason `ProgressCard` carries its own.
- *
- * The live region and the number are separate elements for the firehose
- * reason spelled out on `ProgressCard`: the stage changes a handful of times
- * and is announced; the percentage changes hundreds of times and is not. The
- * file name rides with the stage — one message, in order — rather than
- * becoming a second announcement after it.
- */
-function ImportRunCard({ progress, pickedName }: { progress: BuildProgress; pickedName: string | null }) {
-  const pct = Math.round(progress.pct * 100);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const id = requestAnimationFrame(() => setReady(true));
-    return () => cancelAnimationFrame(id);
-  }, []);
-
-  return (
-    <div className="import-run">
-      <div className="import-run-head">
-        <div className="import-run-stage" role="status" aria-live="polite" aria-atomic="true">
-          {ready ? (pickedName ? `${progress.stage} — ${pickedName}` : progress.stage) : ''}
-        </div>
-        <div className="import-run-pct" aria-hidden="true">{pct}%</div>
-      </div>
-      <div
-        className="bar"
-        role="progressbar"
-        aria-label="Importing map"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={pct}
-        aria-valuetext={`${pct} percent — ${progress.stage}`}
-      >
-        <div className="fill" style={{ width: `${pct}%` }} />
-      </div>
-      {pickedName && (
-        <div className="import-run-file">
-          <IconFile size={ICON.tertiary} />
-          <span>{pickedName}</span>
-        </div>
-      )}
     </div>
   );
 }

@@ -1,6 +1,7 @@
-import { useState, type CSSProperties } from 'react';
-import { accentNight, DP, elevation, ink, R, type as T } from '../theme';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { DP, R, type as T } from '../theme';
 import type { PlaceSlot, SavedPlace } from '../settings';
+import { focusQuietly } from './focus';
 
 export type Units = 'metric' | 'imperial';
 
@@ -23,7 +24,7 @@ const backdropStyle: CSSProperties = {
   position: 'fixed',
   inset: 0,
   zIndex: 60,
-  background: ink.scrim84,
+  background: 'var(--ink-scrim84, rgba(0,0,0,0.84))',
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'center',
@@ -35,10 +36,10 @@ const cardStyle: CSSProperties = {
   maxWidth: 540,
   maxHeight: 'calc(100vh - 32px)',
   overflowY: 'auto',
-  background: elevation.e2,
-  color: ink.primary,
+  background: 'var(--surface-card, #262019)',
+  color: 'var(--ink-primary)',
   borderRadius: R.R5,
-  border: `1px solid ${ink.divider}`,
+  border: '1px solid var(--ink-divider, rgba(255,255,255,0.12))',
   boxShadow: 'var(--shadow-3, 0 6px 16px rgba(0,0,0,0.44), 0 12px 32px rgba(0,0,0,0.32))',
   padding: DP.P5,
   display: 'flex',
@@ -75,7 +76,7 @@ const stackStyle: CSSProperties = {
 };
 
 const subCardStyle: CSSProperties = {
-  background: elevation.e3,
+  background: 'var(--surface-raised, #322A21)',
   borderRadius: R.R4,
   padding: DP.P3,
   display: 'flex',
@@ -96,7 +97,12 @@ export default function OobeFlow({
   onSkip,
 }: OobeFlowProps) {
   const [step, setStep] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const finishSkip = onSkip ?? onComplete;
+
+  useEffect(() => {
+    focusQuietly(dialogRef.current);
+  }, []);
 
   const homeLabel = places?.home?.label ?? 'Not set';
   const workLabel = places?.work?.label ?? 'Not set';
@@ -104,13 +110,15 @@ export default function OobeFlow({
   return (
     <div style={backdropStyle}>
       <div
+        ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-label="Welcome to Canopy"
         style={cardStyle}
       >
         <div style={headerRowStyle}>
-          <span style={{ ...T.sub2, color: ink.tertiary }}>
+          <span style={{ ...T.sub2, color: 'var(--ink-tertiary)' }}>
             Step {step + 1} of {TOTAL_STEPS}
           </span>
           <div style={dotsStyle} aria-hidden="true">
@@ -121,7 +129,7 @@ export default function OobeFlow({
                   width: idx === step ? 24 : 8,
                   height: 8,
                   borderRadius: R.R6,
-                  background: idx <= step ? accentNight : ink.outline,
+                  background: idx <= step ? 'var(--accent)' : 'var(--ink-outline, rgba(255,255,255,0.24))',
                   transition: 'width 150ms ease, background 150ms ease',
                 }}
               />
@@ -132,21 +140,21 @@ export default function OobeFlow({
         {step === 0 && (
           <>
             <div style={stackStyle}>
-              <h2 style={{ ...T.display3, color: ink.primary, margin: 0 }}>
+              <h2 style={{ ...T.display3, color: 'var(--ink-primary)', margin: 0 }}>
                 Welcome to Canopy
               </h2>
-              <p style={{ ...T.body3, color: ink.secondary, margin: 0 }}>
+              <p style={{ ...T.body3, color: 'var(--ink-secondary)', margin: 0 }}>
                 Privacy-first offline navigation built for the road. Plan routes
                 with on-device Valhalla routing and clear neural voice guidance —
                 no tracking, no account required.
               </p>
             </div>
 
-            <div className="hint-card" style={{ background: elevation.e3, gap: DP.P1 }}>
-              <div style={{ ...T.body3m, color: ink.primary }}>
+            <div className="hint-card" style={{ background: 'var(--surface-raised)', gap: DP.P1 }}>
+              <div style={{ ...T.body3m, color: 'var(--ink-primary)' }}>
                 On-device routing &amp; voice
               </div>
-              <div style={{ ...T.sub2, color: ink.secondary }}>
+              <div style={{ ...T.sub2, color: 'var(--ink-secondary)' }}>
                 Works offline with regional map packs, or online whenever you
                 prefer live routing.
               </div>
@@ -166,10 +174,10 @@ export default function OobeFlow({
         {step === 1 && (
           <>
             <div style={stackStyle}>
-              <h2 style={{ ...T.display3, color: ink.primary, margin: 0 }}>
+              <h2 style={{ ...T.display3, color: 'var(--ink-primary)', margin: 0 }}>
                 Location access
               </h2>
-              <p style={{ ...T.body3, color: ink.secondary, margin: 0 }}>
+              <p style={{ ...T.body3, color: 'var(--ink-secondary)', margin: 0 }}>
                 Canopy uses your device GPS to center the map on you and drive
                 turn-by-turn guidance. Your position never leaves your device.
               </p>
@@ -189,9 +197,9 @@ export default function OobeFlow({
                   role="status"
                   aria-live="polite"
                   className="hint-card"
-                  style={{ background: elevation.e3, padding: DP.P3 }}
+                  style={{ background: 'var(--surface-raised)', padding: DP.P3 }}
                 >
-                  <span style={{ ...T.sub2, color: ink.secondary }}>
+                  <span style={{ ...T.sub2, color: 'var(--ink-secondary)' }}>
                     {locationStatus}
                   </span>
                 </div>
@@ -225,10 +233,10 @@ export default function OobeFlow({
         {step === 2 && (
           <>
             <div style={stackStyle}>
-              <h2 style={{ ...T.display3, color: ink.primary, margin: 0 }}>
+              <h2 style={{ ...T.display3, color: 'var(--ink-primary)', margin: 0 }}>
                 Offline maps
               </h2>
-              <p style={{ ...T.body3, color: ink.secondary, margin: 0 }}>
+              <p style={{ ...T.body3, color: 'var(--ink-secondary)', margin: 0 }}>
                 Install an offline region pack for full turn-by-turn routing
                 without cell service, or start immediately with online maps.
               </p>
@@ -275,17 +283,17 @@ export default function OobeFlow({
         {step === 3 && (
           <>
             <div style={stackStyle}>
-              <h2 style={{ ...T.display3, color: ink.primary, margin: 0 }}>
+              <h2 style={{ ...T.display3, color: 'var(--ink-primary)', margin: 0 }}>
                 Personalize
               </h2>
-              <p style={{ ...T.body3, color: ink.secondary, margin: 0 }}>
+              <p style={{ ...T.body3, color: 'var(--ink-secondary)', margin: 0 }}>
                 Choose your distance units and preview voice guidance. You can
                 change these anytime in Settings.
               </p>
             </div>
 
             <div style={stackStyle}>
-              <div style={{ ...T.sub2, color: ink.tertiary }}>Distance units</div>
+              <div style={{ ...T.sub2, color: 'var(--ink-tertiary)' }}>Distance units</div>
               <div className="choice-row" role="group" aria-label="Distance units">
                 <button
                   type="button"
@@ -307,14 +315,14 @@ export default function OobeFlow({
             </div>
 
             <div style={subCardStyle}>
-              <div style={{ ...T.sub2, color: ink.tertiary }}>Saved places</div>
-              <div style={{ ...T.sub1, color: ink.primary }}>
-                Home: <span style={{ color: ink.secondary }}>{homeLabel}</span>
+              <div style={{ ...T.sub2, color: 'var(--ink-tertiary)' }}>Saved places</div>
+              <div style={{ ...T.sub1, color: 'var(--ink-primary)' }}>
+                Home: <span style={{ color: 'var(--ink-secondary)' }}>{homeLabel}</span>
               </div>
-              <div style={{ ...T.sub1, color: ink.primary }}>
-                Work: <span style={{ color: ink.secondary }}>{workLabel}</span>
+              <div style={{ ...T.sub1, color: 'var(--ink-primary)' }}>
+                Work: <span style={{ color: 'var(--ink-secondary)' }}>{workLabel}</span>
               </div>
-              <div style={{ ...T.sub3, color: ink.tertiary }}>
+              <div style={{ ...T.sub3, color: 'var(--ink-tertiary)' }}>
                 Long-press any spot on the map to set Home or Work.
               </div>
             </div>

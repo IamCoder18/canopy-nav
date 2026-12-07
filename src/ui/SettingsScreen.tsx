@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import type { OsmDataset } from '../osm/engine.worker';
 import { PROVIDERS } from '../nav/providers';
 import {
@@ -12,13 +13,28 @@ import {
 } from '../nav/simulate';
 import type { SimulatorState } from '../nav/simulator';
 import { formatDistance, type LatLng } from '../geo';
-import { ink, type as T, DP, ICON } from '../theme';
+import { type as T, DP, ICON, type ThemeMode } from '../theme';
 import type { Fix } from '../nav/location';
 import type { StoredAvoidances } from '../settings';
 import { IconBack, IconChevronRight } from '../icons';
 import type { EnginesRouteProvenance } from './EnginesScreen';
 
 const PackServiceSettings = lazy(() => import('../regions/PackServiceSettings'));
+
+const TTS_CACHE_URLS = [
+  './tts/kokoro/config.json',
+  './tts/kokoro/tokenizer.json',
+  './tts/kokoro/tokenizer_config.json',
+  './tts/kokoro/onnx/model_quantized.onnx',
+  './tts/kokoro/voices/af_heart.bin',
+  './tts/kokoro/voices/af_bella.bin',
+  './tts/kokoro/voices/af_nicole.bin',
+  './tts/kokoro/voices/am_michael.bin',
+  './tts/kokoro/voices/am_fenrir.bin',
+  './tts/kokoro/voices/bf_emma.bin',
+  './tts/ort/ort-wasm-simd-threaded.asyncify.mjs',
+  './tts/ort/ort-wasm-simd-threaded.asyncify.wasm',
+] as const;
 
 export default function SettingsScreen(props: {
   selection: EngineSelection; setSelection: (s: EngineSelection) => void;
@@ -28,6 +44,8 @@ export default function SettingsScreen(props: {
   apiKey: string; setApiKey: (v: string) => void;
   endpoint: string; setEndpoint: (v: string) => void;
   units: 'metric' | 'imperial'; setUnits: (u: 'metric' | 'imperial') => void;
+  themeMode: ThemeMode; setThemeMode: (m: ThemeMode) => void;
+  bluetoothSco: boolean; setBluetoothSco: (on: boolean) => void;
   avoidances: StoredAvoidances; setAvoidances: (a: StoredAvoidances) => void;
   provenance: EnginesRouteProvenance | null;
   storageNotice?: string | null;
@@ -59,6 +77,50 @@ export default function SettingsScreen(props: {
   const serving = props.provenance
     ? describeProvenance(props.provenance.used, props.provenance.fellBack)
     : null;
+
+  const canCacheTts =
+    typeof navigator !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    !Capacitor.isNativePlatform();
+  const [ttsCaching, setTtsCaching] = useState(false);
+  const [ttsCacheStatus, setTtsCacheStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!canCacheTts) return;
+    const sw = navigator.serviceWorker;
+    const onMsg = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; cached?: number; failed?: number; total?: number } | null;
+      if (!data || data.type !== 'CACHE_TTS_DONE') return;
+      setTtsCaching(false);
+      const cached = data.cached ?? 0;
+      const failed = data.failed ?? 0;
+      const total = data.total ?? TTS_CACHE_URLS.length;
+      setTtsCacheStatus(
+        failed > 0
+          ? `Cached ${cached}/${total} voice files (${failed} failed).`
+          : `Cached ${cached}/${total} voice files for offline use.`,
+      );
+    };
+    sw.addEventListener('message', onMsg);
+    return () => sw.removeEventListener('message', onMsg);
+  }, [canCacheTts]);
+
+  const handleCacheVoice = () => {
+    if (!canCacheTts) return;
+    void (async () => {
+      const ctrl =
+        navigator.serviceWorker.controller ??
+        (await navigator.serviceWorker.ready.catch(() => null))?.active ??
+        null;
+      if (!ctrl) {
+        setTtsCacheStatus('Service worker is not active yet — reload once and try again.');
+        return;
+      }
+      setTtsCaching(true);
+      setTtsCacheStatus('Caching offline voice assets…');
+      ctrl.postMessage({ type: 'CACHE_TTS', urls: [...TTS_CACHE_URLS] });
+    })();
+  };
 
   useEffect(() => {
     const el = props.headingRef && typeof props.headingRef === 'object'
@@ -92,19 +154,19 @@ export default function SettingsScreen(props: {
                 ? ANY_ONLINE_LABEL
                 : PROVIDERS.find((p) => p.id === props.selection.preferred)?.label ?? 'Engine'}
             </span>
-            <span style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
+            <span style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P1 }}>
               {serving
                 ? `Last route answered by ${serving}`
                 : 'No route requested yet — choose an engine'}
             </span>
-            <span style={{ ...T.sub3, color: ink.secondary }}>
+            <span style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
               {props.selection.allowFallback
                 ? 'May substitute another engine if this one cannot route'
                 : 'Fails rather than substituting'}
             </span>
           </span>
           <span className="result-tail">
-            <IconChevronRight size={ICON.secondary} color={ink.tertiary} />
+            <IconChevronRight size={ICON.secondary} color="var(--ink-tertiary)" />
           </span>
         </button>
 
@@ -136,7 +198,7 @@ export default function SettingsScreen(props: {
             checked without going there. Off by default.
           </div>
           {simRoute === null ? (
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P2 }}>
+            <div style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P2 }}>
               No route to drive yet — plan one, or preview a route, then come back.
             </div>
           ) : (
@@ -188,14 +250,14 @@ export default function SettingsScreen(props: {
                   </div>
                 </div>
               )}
-              <div data-testid="sim-app-fix" style={{ ...T.sub3, color: ink.secondary }}>
+              <div data-testid="sim-app-fix" style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
                 {simReceivedFix
                   ? `App received ${props.simAppFix!.pos[1].toFixed(4)}, `
                     + `${props.simAppFix!.pos[0].toFixed(4)} at `
                     + `${Math.round(props.simAppFix!.speed * 3.6)} km/h`
                   : 'App has received no position yet'}
               </div>
-              <div data-testid="sim-state" style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P2 }}>
+              <div data-testid="sim-state" style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P2 }}>
                 {`${simEmitted} fixes · ${Math.round(simFrac * 100)}% along · `}
                 {`${simActive.length} active fault${simActive.length === 1 ? '' : 's'}`}
               </div>
@@ -210,7 +272,7 @@ export default function SettingsScreen(props: {
                 ? `Guidance trace — ${summariseTrace(props.guidanceTrace)}`
                 : 'Guidance trace — this route is too short to read turns from'}
             </div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginTop: DP.P1 }}>
+            <div style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P1 }}>
               {props.guidanceTrace.length > 0
                 ? 'Every window the inference looked at, in route order. A window with no '
                   + 'step is one it considered and rejected.'
@@ -222,13 +284,13 @@ export default function SettingsScreen(props: {
             <div data-testid="guidance-trace" style={{ ...T.sub3, marginTop: DP.P2, maxHeight: 220, overflowY: 'auto' }}>
               {props.guidanceTrace.map((e) => (
                 <div key={e.index} style={{ display: 'flex', gap: DP.P2, paddingBottom: 2 }}>
-                  <span style={{ color: e.kind ? ink.primary : ink.tertiary, minWidth: 116 }}>
+                  <span style={{ color: e.kind ? 'var(--ink-primary)' : 'var(--ink-tertiary)', minWidth: 116 }}>
                     {e.kind ?? '— no step —'}
                   </span>
-                  <span style={{ color: ink.secondary, minWidth: 68 }}>
+                  <span style={{ color: 'var(--ink-secondary)', minWidth: 68 }}>
                     {`${e.turn > 0 ? '+' : ''}${e.turn.toFixed(1)}°`}
                   </span>
-                  <span style={{ color: ink.tertiary, flex: 1 }}>
+                  <span style={{ color: 'var(--ink-tertiary)', flex: 1 }}>
                     {e.reason ?? `index ${e.index} · ${formatDistance(e.legMetres, props.units)}`}
                   </span>
                 </div>
@@ -236,6 +298,60 @@ export default function SettingsScreen(props: {
             </div>
           </div>
         )}
+
+        <div className="section-head" style={T.body3m}>Theme</div>
+        <div className="seg" role="radiogroup" aria-label="Theme">
+          {([
+            ['night', 'Night'],
+            ['day', 'Day'],
+            ['auto', 'Auto'],
+          ] as const).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={props.themeMode === mode}
+              className={props.themeMode === mode ? 'on' : ''}
+              onClick={() => props.setThemeMode(mode)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="section-head" style={T.body3m}>Voice & audio</div>
+        <div className="hint-card">
+          <div className="choice-row" role="group" aria-label="Audio routing">
+            <button
+              type="button"
+              className={`choice ${props.bluetoothSco ? 'on' : ''}`}
+              aria-pressed={props.bluetoothSco}
+              onClick={() => props.setBluetoothSco(!props.bluetoothSco)}
+            >
+              Bluetooth HFP/SCO audio
+            </button>
+          </div>
+          <div style={{ ...T.sub3, color: 'var(--ink-secondary, #DED2BE)', marginTop: DP.P2 }}>
+            Routes voice prompts over hands-free Bluetooth SCO when connected to a car head unit.
+          </div>
+          {canCacheTts && (
+            <div style={{ marginTop: DP.P3, display: 'flex', flexDirection: 'column', gap: DP.P1, alignItems: 'flex-start' }}>
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={ttsCaching}
+                onClick={handleCacheVoice}
+              >
+                {ttsCaching ? 'Caching voice…' : 'Cache voice for offline'}
+              </button>
+              {ttsCacheStatus && (
+                <div role="status" style={{ ...T.sub3, color: 'var(--ink-secondary, #DED2BE)' }}>
+                  {ttsCacheStatus}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <div className="section-head" style={T.body3m}>Units</div>
         <div className="seg">
@@ -248,7 +364,7 @@ export default function SettingsScreen(props: {
           <div style={T.body3m}>
             {props.dataset ? `${props.dataset.counts.ways.toLocaleString()} ways, ${props.dataset.gaz.length.toLocaleString()} places indexed` : 'No map loaded'}
           </div>
-          <div style={{ ...T.sub3, color: ink.secondary, margin: `${DP.P1}px 0 ${DP.P3}px` }}>
+          <div style={{ ...T.sub3, color: 'var(--ink-secondary)', margin: `${DP.P1}px 0 ${DP.P3}px` }}>
             {props.dataset
               ? `Bounds ${props.dataset.bbox.map((v) => v.toFixed(3)).join(', ')}`
               : 'Import a .osm extract to enable offline routing and search.'}

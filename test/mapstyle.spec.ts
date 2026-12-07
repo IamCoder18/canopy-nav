@@ -16,7 +16,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { offlineStyleSpec, overlays, roadClassColour } from '../src/map/style';
+import { validateStyleMin } from '@maplibre/maplibre-gl-style-spec';
+import { DAY, navOverlays, offlineStyleSpec, overlays, roadClassColour } from '../src/map/style';
 
 /**
  * The real style, built by the real function.
@@ -222,5 +223,64 @@ describe('style expressions are well-formed', () => {
     for (const out of [...outputs, args[args.length - 1]]) {
       expect(typeof out).toBe('string');
     }
+  });
+});
+
+describe('day theme, PMTiles 3D/landuse, glyphs, and new overlay layers', () => {
+  it('navOverlays includes canopy-saved-pins and canopy-location-heading', () => {
+    const nav = navOverlays();
+    const saved = nav.find((l) => l.id === 'canopy-saved-pins');
+    const heading = nav.find((l) => l.id === 'canopy-location-heading');
+    const accRing = nav.find((l) => l.id === 'canopy-location-accuracy-ring');
+    expect(saved?.type).toBe('circle');
+    expect(saved?.source).toBe('canopy-saved');
+    expect(heading?.type).toBe('fill');
+    expect(heading?.source).toBe('canopy-location');
+    expect(heading?.filter).toEqual(['==', ['get', 'role'], 'heading']);
+    expect(accRing?.filter).toEqual(['all', ['==', ['geometry-type'], 'Polygon'], ['!=', ['get', 'role'], 'heading']]);
+  });
+
+  it('applies DAY palette to offlineStyleSpec when theme is day', () => {
+    const dayStyle = offlineStyleSpec(navOverlays('day'), undefined, { theme: 'day' }) as unknown as {
+      layers: { id: string; paint?: Record<string, unknown> }[];
+    };
+    expect(dayStyle.layers.find((l) => l.id === 'bg')?.paint?.['background-color']).toBe(DAY.land);
+    expect(dayStyle.layers.find((l) => l.id === 'canopy-osm-minor')?.paint?.['line-color']).toBe(DAY.road);
+    expect(dayStyle.layers.find((l) => l.id === 'canopy-osm-water')?.paint?.['line-color']).toBe(DAY.water);
+    expect(validateStyleMin(dayStyle as never)).toEqual([]);
+  });
+
+  it('adds landuse and fill-extrusion buildings for PMTiles without adding glyphs by default', () => {
+    const pmStyle = offlineStyleSpec(navOverlays(), 'pmtiles://canopy-pack://test') as unknown as {
+      glyphs?: string;
+      layers: { id: string; type: string; minzoom?: number; 'source-layer'?: string }[];
+    };
+    expect('glyphs' in pmStyle).toBe(false);
+    const landuse = pmStyle.layers.find((l) => l.id === 'canopy-landuse');
+    const buildings = pmStyle.layers.find((l) => l.id === 'canopy-buildings');
+    expect(landuse?.type).toBe('fill');
+    expect(landuse?.['source-layer']).toBe('landuse');
+    expect(landuse?.minzoom).toBe(10);
+    expect(buildings?.type).toBe('fill-extrusion');
+    expect(buildings?.['source-layer']).toBe('building');
+    expect(buildings?.minzoom).toBe(14);
+    expect(pmStyle.layers.some((l) => l.id === 'canopy-road-labels')).toBe(false);
+    expect(validateStyleMin(pmStyle as never)).toEqual([]);
+  });
+
+  it('sets glyphs and adds road, place, and poi label layers only when glyphsUrl is provided', () => {
+    const glyphsUrl = 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf';
+    const labeled = offlineStyleSpec(navOverlays('day'), 'pmtiles://canopy-pack://test', {
+      theme: 'day',
+      glyphsUrl,
+    }) as unknown as {
+      glyphs?: string;
+      layers: { id: string; type: string; 'source-layer'?: string }[];
+    };
+    expect(labeled.glyphs).toBe(glyphsUrl);
+    expect(labeled.layers.find((l) => l.id === 'canopy-road-labels')?.['source-layer']).toBe('roads');
+    expect(labeled.layers.find((l) => l.id === 'canopy-place-labels')?.['source-layer']).toBe('place');
+    expect(labeled.layers.find((l) => l.id === 'canopy-poi-labels')?.['source-layer']).toBe('poi');
+    expect(validateStyleMin(labeled as never)).toEqual([]);
   });
 });

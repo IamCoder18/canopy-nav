@@ -126,7 +126,7 @@ pub fn run(s: &Arc<State>, id: &str, options: Options, mut paths: Vec<PathBuf>) 
                 "basemap",
                 "pmtiles/3",
                 "application/vnd.pmtiles",
-                json!({"minzoom":options.minzoom,"maxzoom":options.maxzoom,"layers":["roads","water","green"],"tiles":map_tiles}),
+                json!({"minzoom":options.minzoom,"maxzoom":options.maxzoom,"layers":["roads","water","green","landuse","building","place","poi"],"tiles":map_tiles}),
             ),
         ];
         let mut artifacts = vec![];

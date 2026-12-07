@@ -20,8 +20,9 @@ import { destinationPoint, lookAheadAlongRoute, lookAheadMetres, pointAtDistance
 // map showed one place, the position model used another, and routing asked for a
 // trip between them. See `NO_FIX_POSITION`.
 import { NO_FIX_POSITION } from '../nav/location';
-import { buildStyle, navOverlays, offlineStyleSpec, NIGHT } from './style';
-import { applyOverlays, type LocationInput, type TrafficOverlay } from './overlays';
+import { buildStyle, navOverlays, offlineStyleSpec, NIGHT, DAY, type BasemapMode } from './style';
+import { applyOverlays, type LocationInput, type SavedPin, type TrafficOverlay } from './overlays';
+import type { ResolvedTheme } from '../theme';
 import { attachLongPress } from './longPress';
 import { adoptStyle } from './adoptStyle';
 import type { OsmDataset } from '../osm/engine.worker';
@@ -44,9 +45,17 @@ export interface MapViewProps {
   destination: LatLng | null;
   /** Tapped or dropped map pin coordinate. */
   selectedPin?: LatLng | null;
+  /** User-saved place pins rendered on the map. */
+  savedPins?: SavedPin[] | null;
   location: LocationInput;
   /** Optional horizontal GPS accuracy in metres, for a true-scale accuracy ring. */
   locationAccuracy?: number | null;
+  /** Optional GPS heading in degrees clockwise from north, for a directional cone. */
+  locationHeading?: number | null;
+  /** Resolved UI & map theme (`'night'` or `'day'`). */
+  theme?: ResolvedTheme;
+  /** Basemap layer mode (`'default'`, `'satellite'`, or `'terrain'`). */
+  basemapMode?: BasemapMode;
   /** Turn-by-turn points to dot along the route. */
   maneuverPoints: LatLng[];
   /** The driver's own reports, marked where they were made. */
@@ -55,6 +64,8 @@ export interface MapViewProps {
   onMapLongPress?: (p: LatLng) => void;
   /** Called when the user clicks an alternative route on the map. */
   onSelectAlternate?: (index: number) => void;
+  /** Called when the user clicks a saved place pin on the map. */
+  onSelectSavedPin?: (pin: { pos: LatLng; label: string }) => void;
   /** Programmatic camera target; changes re-fit the map. */
   focus?: { center: LatLng; zoom: number; bearing?: number; pitch?: number; nonce?: number } | null;
   /**
@@ -153,6 +164,8 @@ export function MapView(props: MapViewProps) {
   const ready = useRef(false);
   const styleMode = useRef<'tiles' | 'offline'>('tiles');
   const styleArchive = useRef<string | undefined>(undefined);
+  const styleTheme = useRef<ResolvedTheme>('night');
+  const styleBasemap = useRef<BasemapMode>('default');
   /** Bumped when the map becomes usable or the zoom changes, to re-aim follow. */
   const [zoomTick, setZoomTick] = useState(0);
   const [readyTick, setReadyTick] = useState(0);
@@ -207,9 +220,11 @@ export function MapView(props: MapViewProps) {
   const clickRef = useRef(props.onMapClick);
   const longPressRef = useRef(props.onMapLongPress);
   const selectAltRef = useRef(props.onSelectAlternate);
+  const selectSavedPinRef = useRef(props.onSelectSavedPin);
   clickRef.current = props.onMapClick;
   longPressRef.current = props.onMapLongPress;
   selectAltRef.current = props.onSelectAlternate;
+  selectSavedPinRef.current = props.onSelectSavedPin;
   /** Live bearing reporter, same ref treatment as the tap handlers. */
   const bearingRef = useRef(props.onBearing);
   bearingRef.current = props.onBearing;
@@ -249,7 +264,7 @@ export function MapView(props: MapViewProps) {
       // `pitchWithRotate` keeps the two-finger gesture reading as one motion —
       // twist to turn, push to tilt — instead of two modes the driver has to
       // discover separately.
-      style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': NIGHT.land } }] } as StyleSpecification,
+      style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': (props.theme ?? 'night') === 'day' ? DAY.land : NIGHT.land } }] } as StyleSpecification,
       center: NO_FIX_POSITION,
       zoom: 12,
       // Attribution is not optional: the ODbL requires OSM credit to be
@@ -297,6 +312,21 @@ export function MapView(props: MapViewProps) {
     });
 
     const onClick = (e: { point?: { x: number; y: number }; lngLat: { lng: number; lat: number } }) => {
+      if (e.point && selectSavedPinRef.current && m.getLayer('canopy-saved-pins')) {
+        const pad = 10;
+        const bbox: [maplibregl.PointLike, maplibregl.PointLike] = [
+          [e.point.x - pad, e.point.y - pad],
+          [e.point.x + pad, e.point.y + pad],
+        ];
+        const savedHits = m.queryRenderedFeatures(bbox, { layers: ['canopy-saved-pins'] });
+        const topSaved = savedHits[0];
+        if (topSaved && topSaved.geometry?.type === 'Point') {
+          const coords = (topSaved.geometry as GeoJSON.Point).coordinates;
+          const label = typeof topSaved.properties?.label === 'string' ? topSaved.properties.label : '';
+          selectSavedPinRef.current({ pos: [coords[0], coords[1]], label });
+          return;
+        }
+      }
       if (e.point && selectAltRef.current) {
         const altLayers = ['canopy-route-alts-line', 'canopy-route-alts-casing'].filter((id) =>
           Boolean(m.getLayer(id)),
@@ -450,7 +480,15 @@ export function MapView(props: MapViewProps) {
     if (!m) return;
     // Tiles only help when there is a network; offline always uses .osm geometry.
     const want: 'tiles' | 'offline' = props.useTiles ? 'tiles' : 'offline';
-    if (styleMode.current === want && styleArchive.current === props.dataset?.basemap && ready.current) return;
+    const wantTheme: ResolvedTheme = props.theme ?? 'night';
+    const wantBasemap: BasemapMode = props.basemapMode ?? 'default';
+    if (
+      styleMode.current === want &&
+      styleArchive.current === props.dataset?.basemap &&
+      styleTheme.current === wantTheme &&
+      styleBasemap.current === wantBasemap &&
+      ready.current
+    ) return;
 
     // Captured now, not after the await. The map instance is created once by the
     // effect above, and that effect's cleanup nulls `map.current` before this
@@ -463,12 +501,16 @@ export function MapView(props: MapViewProps) {
     /** Removers for the `once` handlers this effect has attached so far. */
     const listeners: Array<() => void> = [];
     const boot = async () => {
-      const offline = () => offlineStyle(props.dataset?.basemap ? attachStoredMap(props.dataset.basemap, maplibregl.addProtocol) : undefined);
+      const offline = () =>
+        offlineStyle(
+          props.dataset?.basemap ? attachStoredMap(props.dataset.basemap, maplibregl.addProtocol) : undefined,
+          wantTheme,
+        );
       let style: StyleSpecification;
       let mode: 'tiles' | 'offline' = want;
       if (want === 'tiles') {
         try {
-          style = await buildStyle();
+          style = await buildStyle({ theme: wantTheme, basemapMode: wantBasemap });
         } catch (err) {
           console.warn('Tile style unavailable, using offline style', err);
           style = offline();
@@ -488,6 +530,8 @@ export function MapView(props: MapViewProps) {
       onBasemapRef.current?.(mode);
       styleMode.current = mode;
       styleArchive.current = props.dataset?.basemap;
+      styleTheme.current = wantTheme;
+      styleBasemap.current = wantBasemap;
       ready.current = false;
       /**
        * Ready means "the style is live and the overlays can be written into
@@ -522,7 +566,7 @@ export function MapView(props: MapViewProps) {
     // The suppressions this effect used to need are gone: `onReady` now reads
     // `overlayProps.current` rather than closing over `props`, so the only prop
     // this effect depends on is the one it is keyed on.
-  }, [props.useTiles, props.dataset?.basemap]);
+  }, [props.useTiles, props.dataset?.basemap, props.theme, props.basemapMode]);
 
   /* --------------------------- overlays ------------------------------ */
   useEffect(() => {
@@ -538,7 +582,7 @@ export function MapView(props: MapViewProps) {
     // on every one of App's 1 Hz re-renders, so depending on it would
     // re-serialise the province every second whether or not anything visible
     // had changed. These are the values `applyOverlays` actually reads.
-  }, [props.route, props.alternateRoutes, props.travelled, props.traffic, props.origin, props.destination, props.selectedPin, props.location, props.locationAccuracy, props.maneuverPoints, props.reportPoints, props.dataset]);
+  }, [props.route, props.alternateRoutes, props.travelled, props.traffic, props.origin, props.destination, props.selectedPin, props.savedPins, props.location, props.locationAccuracy, props.locationHeading, props.maneuverPoints, props.reportPoints, props.dataset]);
 
   /* ---------------------------- camera ------------------------------- */
   useEffect(() => {
@@ -798,8 +842,8 @@ function fitPoints(m: MLMap, pts: LatLng[], padding = 72) {
   m.fitBounds([[w, s], [e, n]], { padding, duration: cameraDuration(450), maxZoom: 17 });
 }
 
-/** Style used with no network: the night palette over our own .osm geometry. */
-function offlineStyle(pmtilesUrl?: string): StyleSpecification {
+/** Style used with no network: the night or day palette over our own .osm geometry. */
+function offlineStyle(pmtilesUrl?: string, theme: ResolvedTheme = 'night'): StyleSpecification {
   // The shared navigation set, not a copy of it: the offline road layers
   // (`canopy-osm-casing` / `-minor` / `-roads`) are owned by `offlineStyleSpec`
   // because they need a zoom ramp that starts well below 10, and a second
@@ -807,7 +851,7 @@ function offlineStyle(pmtilesUrl?: string): StyleSpecification {
   // layer id, which MapLibre rejects outright. `navOverlays()` is exactly the
   // overlay set without those layers — which is what the hand-written copy
   // here was trying, and starting, to be.
-  return offlineStyleSpec(navOverlays(), pmtilesUrl);
+  return offlineStyleSpec(navOverlays(theme), pmtilesUrl, { theme });
 }
 
 export default MapView;

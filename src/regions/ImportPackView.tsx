@@ -18,10 +18,19 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { PackService, type BuildSummary, type DownloadProgress } from './service';
+import {
+  PackService,
+  isBuildUpdateAvailable,
+  listCatalog,
+  packServerUrl,
+  type BuildSummary,
+  type CatalogBuild,
+  type DownloadProgress,
+} from './service';
 import { PackServerForm, PackServerList, PackServerPicker } from './PackSetup';
 import { usePackServers } from './packservers';
-import { importBundle, type BundleProgress } from './bundle';
+import { diskGate, importBundle, type BundleProgress } from './bundle';
+import { bundleRecords, type BundleRecord } from './bundlestore';
 import { formatBytes } from './download';
 import { describeError } from '../errors';
 import { ink, type as T, DP } from '../theme';
@@ -35,30 +44,74 @@ export default function ImportPackView(props: {
 }) {
   const { servers, activeId, setActive, setList, save } = usePackServers();
   const [manage, setManage] = useState(false);
-  const [builds, setBuilds] = useState<BuildSummary[] | null>(null);
+  const [builds, setBuilds] = useState<(BuildSummary & { url?: string; bytes?: number })[] | null>(null);
+  const [installed, setInstalled] = useState<BundleRecord[]>([]);
   const [listing, setListing] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [installing, setInstalling] = useState<{ id: string; phase: 'download' | 'install'; dl: DownloadProgress | null; bundle: BundleProgress | null } | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const [retrieveId, setRetrieveId] = useState('');
-  const controller = useRef<AbortController | null>(null);
+  const listController = useRef<AbortController | null>(null);
+  const installController = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => () => {
+    listController.current?.abort();
+    installController.current?.abort();
+  }, []);
 
   const server = servers.find((s) => s.id === activeId) ?? null;
 
   const load = useCallback(async () => {
     if (!server) return;
-    const ctrl = new AbortController(); controller.current = ctrl;
+    listController.current?.abort();
+    const ctrl = new AbortController();
+    listController.current = ctrl;
     setListing(true); setListError(null);
     try {
-      setBuilds(await new PackService({ url: server.url, apiKey: server.apiKey }).listBuilds(ctrl.signal));
+      const [serverBuilds, catalogBuilds, installedRecords] = await Promise.all([
+        new PackService({ url: server.url, apiKey: server.apiKey }).listBuilds(ctrl.signal),
+        listCatalog(`${server.url.replace(/\/$/, '')}/catalog.json`, ctrl.signal).catch((): CatalogBuild[] => []),
+        bundleRecords().catch((): BundleRecord[] => []),
+      ]);
+      const byId = new Map(catalogBuilds.map((c) => [c.id, c]));
+      const merged: (BuildSummary & { url?: string; bytes?: number })[] = serverBuilds.map((b) => {
+        const cat = byId.get(b.id);
+        return cat
+          ? {
+              ...b,
+              created: b.created ?? cat.created,
+              region: b.region ?? cat.region,
+              url: cat.url,
+              ...(cat.bytes !== undefined ? { bytes: cat.bytes } : {}),
+            }
+          : b;
+      });
+      const seenIds = new Set(merged.map((b) => b.id));
+      for (const cat of catalogBuilds) {
+        if (seenIds.has(cat.id)) continue;
+        merged.push({
+          id: cat.id,
+          state: 'done',
+          stages: [],
+          progress: {},
+          inputs: cat.inputs,
+          ageSecs: null,
+          created: cat.created,
+          region: cat.region,
+          url: cat.url,
+          ...(cat.bytes !== undefined ? { bytes: cat.bytes } : {}),
+        });
+      }
+      setInstalled(installedRecords);
+      setBuilds(merged);
     } catch (e) {
       setBuilds(null);
       setListError(ctrl.signal.aborted ? null : describeError(e));
     } finally {
-      setListing(false);
-      controller.current = null;
+      if (listController.current === ctrl) {
+        listController.current = null;
+        setListing(false);
+      }
     }
   }, [server]);
   // Listed when the chosen server changes: switching whose builds are shown
@@ -67,35 +120,101 @@ export default function ImportPackView(props: {
 
   const install = async (id: string) => {
     if (!server) return;
-    const ctrl = new AbortController(); controller.current = ctrl;
+    installController.current?.abort();
+    const ctrl = new AbortController();
+    installController.current = ctrl;
     props.onBusyChange?.(() => ctrl.abort());
     setInstallError(null);
     setInstalling({ id, phase: 'download', dl: null, bundle: null });
     try {
       const service = new PackService({ url: server.url, apiKey: server.apiKey });
-      const blob = await service.download(id, {
-        signal: ctrl.signal,
-        onProgress: (dl) => setInstalling((cur) => (cur ? { ...cur, dl } : cur)),
-      });
+      const entry = builds?.find((b) => b.id === id);
+      const catalogUrl = entry?.url;
+      const blob = catalogUrl
+        ? await (async () => {
+            const parsedUrl = packServerUrl(catalogUrl);
+            const knownBytes = typeof entry?.bytes === 'number' && Number.isFinite(entry.bytes) && entry.bytes > 0
+              ? entry.bytes
+              : null;
+            if (knownBytes !== null) {
+              await diskGate(knownBytes);
+            }
+            const res = await fetch(parsedUrl.href, {
+              signal: ctrl.signal,
+              redirect: 'error',
+              credentials: 'omit',
+              referrerPolicy: 'no-referrer',
+            });
+            if (!res.ok) throw new Error(`Pack download failed (HTTP ${res.status})`);
+            const clHeader = res.headers.get('Content-Length');
+            const cl = clHeader !== null ? Number(clHeader) : NaN;
+            const total = Number.isFinite(cl) && cl > 0 ? cl : knownBytes;
+            if (knownBytes === null && total !== null) {
+              try {
+                await diskGate(total);
+              } catch (err) {
+                await res.body?.cancel().catch(() => {});
+                throw err;
+              }
+            }
+            if (!res.body) {
+              const b = await res.blob();
+              setInstalling((cur) => (cur ? {
+                ...cur,
+                dl: { received: b.size, total: total ?? b.size, fraction: 1 },
+              } : cur));
+              return b;
+            }
+            const reader = res.body.getReader();
+            const parts: ArrayBuffer[] = [];
+            let received = 0;
+            try {
+              for (;;) {
+                const r = await reader.read();
+                if (r.done) break;
+                received += r.value.byteLength;
+                setInstalling((cur) => (cur ? {
+                  ...cur,
+                  dl: {
+                    received,
+                    total,
+                    fraction: total !== null && total > 0 ? Math.min(1, received / total) : null,
+                  },
+                } : cur));
+                parts.push(r.value.slice().buffer);
+              }
+            } finally {
+              await reader.cancel().catch(() => {});
+              reader.releaseLock();
+            }
+            return new Blob(parts, { type: 'application/gzip' });
+          })()
+        : await service.download(id, {
+            signal: ctrl.signal,
+            onProgress: (dl) => setInstalling((cur) => (cur ? { ...cur, dl } : cur)),
+          });
       if (ctrl.signal.aborted) return;
       setInstalling((cur) => (cur ? { ...cur, phase: 'install', bundle: { stage: 'Opening bundle…', pct: 0 } } : cur));
       const region = await importBundle(blob, (bundle) => {
         setInstalling((cur) => (cur ? { ...cur, bundle } : cur));
       });
       if (ctrl.signal.aborted) return;
+      setInstalled(await bundleRecords().catch(() => []));
       props.onInstalled(region);
     } catch (e) {
       setInstallError(ctrl.signal.aborted ? 'Cancelled.' : describeError(e));
     } finally {
-      setInstalling(null);
-      controller.current = null;
-      props.onBusyChange?.(null);
+      if (installController.current === ctrl) {
+        installController.current = null;
+        setInstalling(null);
+        props.onBusyChange?.(null);
+      }
     }
   };
 
   return (
     <div>
-      {installing && <InstallCard installing={installing} serverName={server?.name ?? ''} onCancel={() => controller.current?.abort()} />}
+      {installing && <InstallCard installing={installing} serverName={server?.name ?? ''} onCancel={() => installController.current?.abort()} />}
       {installError && (
         <div className="error-card" role="alert" style={{ margin: `0 0 ${DP.P3}px` }}>{installError}</div>
       )}
@@ -155,12 +274,17 @@ export default function ImportPackView(props: {
               <p>No builds on {server?.name} right now. Builds made with Create a pack appear here while the server keeps them.</p>
             ) : (
               <div>
-                {builds.map((b) => (
+                {builds.map((b) => {
+                  const updateAvailable = isBuildUpdateAvailable(b, installed);
+                  return (
                   <div key={b.id} style={{ margin: '12px 0' }}>
                     <div className="field-row">
                       <span className="truncate" style={{ flex: 1, alignSelf: 'center' }} title={b.inputs.map((i) => i.filename).join(', ')}>
-                        {b.inputs.map((i) => i.filename).join(', ') || b.id}
+                        {b.inputs.map((i) => i.filename).join(', ') || b.region || b.id}
                       </span>
+                      {updateAvailable && (
+                        <span className="chip ok" style={{ alignSelf: 'center' }}>Update available</span>
+                      )}
                       <span className={`chip ${b.state === 'done' ? 'ok' : ''}`} style={{ alignSelf: 'center' }}>{b.state}</span>
                     </div>
                     <div style={{ color: ink.secondary, ...T.sub3 }}>
@@ -179,7 +303,8 @@ export default function ImportPackView(props: {
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )
           )}

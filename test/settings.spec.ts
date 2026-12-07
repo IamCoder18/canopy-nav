@@ -25,6 +25,11 @@ import {
   readAvoidances, writeAvoidances,
   readAudioMode, writeAudioMode, nextAudioMode,
   readOobeDone, writeOobeDone,
+  readThemeMode, writeThemeMode, DEFAULT_THEME_MODE,
+  readBasemapMode, writeBasemapMode, DEFAULT_BASEMAP_MODE,
+  readBluetoothSco, writeBluetoothSco,
+  readSavedLists, writeSavedLists, savePlaceToList, removePlaceFromList,
+  createSavedList, exportSavedPlacesJson, importSavedPlacesJson,
   validateEndpoint, isEndpointUsable,
   type Store,
 } from '../src/settings';
@@ -382,5 +387,178 @@ describe('first-run OOBE persistence', () => {
         delete (globalThis as Record<string, unknown>).navigator;
       }
     }
+  });
+});
+
+describe('theme mode persistence', () => {
+  it('defaults to night and round-trips night/day/auto under canopy.theme.mode', () => {
+    const s = memStore();
+    expect(SETTINGS_KEYS.themeMode).toBe('canopy.theme.mode');
+    expect(readThemeMode(s)).toBe(DEFAULT_THEME_MODE);
+    expect(readThemeMode(s)).toBe('night');
+
+    writeThemeMode('day', s);
+    expect(s.data.get('canopy.theme.mode')).toBe('day');
+    expect(readThemeMode(s)).toBe('day');
+
+    writeThemeMode('auto', s);
+    expect(readThemeMode(s)).toBe('auto');
+  });
+
+  it('falls back to night for invalid values or null store', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.themeMode, 'sepia');
+    expect(readThemeMode(s)).toBe('night');
+    expect(readThemeMode(null)).toBe('night');
+  });
+});
+
+describe('basemap mode persistence', () => {
+  it('defaults to default and round-trips default/satellite/terrain under canopy.map.basemap', () => {
+    const s = memStore();
+    expect(SETTINGS_KEYS.basemap).toBe('canopy.map.basemap');
+    expect(readBasemapMode(s)).toBe(DEFAULT_BASEMAP_MODE);
+    expect(readBasemapMode(s)).toBe('default');
+
+    writeBasemapMode('satellite', s);
+    expect(s.data.get('canopy.map.basemap')).toBe('satellite');
+    expect(readBasemapMode(s)).toBe('satellite');
+
+    writeBasemapMode('terrain', s);
+    expect(readBasemapMode(s)).toBe('terrain');
+  });
+
+  it('falls back to default for invalid values or null store', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.basemap, 'topo');
+    expect(readBasemapMode(s)).toBe('default');
+    expect(readBasemapMode(null)).toBe('default');
+  });
+});
+
+describe('bluetooth SCO audio persistence', () => {
+  it('defaults to false and persists "1" under canopy.audio.bluetooth_sco', () => {
+    const s = memStore();
+    expect(SETTINGS_KEYS.bluetoothSco).toBe('canopy.audio.bluetooth_sco');
+    expect(readBluetoothSco(s)).toBe(false);
+
+    writeBluetoothSco(true, s);
+    expect(s.data.get('canopy.audio.bluetooth_sco')).toBe('1');
+    expect(readBluetoothSco(s)).toBe(true);
+
+    writeBluetoothSco(false, s);
+    expect(s.data.has('canopy.audio.bluetooth_sco')).toBe(false);
+    expect(readBluetoothSco(s)).toBe(false);
+  });
+
+  it('returns false for unexpected values or null store', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.bluetoothSco, 'yes');
+    expect(readBluetoothSco(s)).toBe(false);
+    expect(readBluetoothSco(null)).toBe(false);
+  });
+});
+
+describe('saved place lists persistence', () => {
+  it('provides default Favorites and Want to go lists', () => {
+    const s = memStore();
+    const lists = readSavedLists(s);
+    expect(lists.map((l) => ({ id: l.id, name: l.name }))).toEqual([
+      { id: 'favorites', name: 'Favorites' },
+      { id: 'want-to-go', name: 'Want to go' },
+    ]);
+    expect(lists[0].places).toEqual([]);
+    expect(lists[1].places).toEqual([]);
+  });
+
+  it('creates custom lists, saves places (deduping), and removes places', () => {
+    const s = memStore();
+    let lists = createSavedList('Road Trips', s);
+    expect(lists.map((l) => l.name)).toEqual(['Favorites', 'Want to go', 'Road Trips']);
+
+    // Blank or duplicate names are ignored.
+    expect(createSavedList('   ', s)).toHaveLength(3);
+    expect(createSavedList('road trips', s)).toHaveLength(3);
+
+    const customId = lists[2].id;
+    lists = savePlaceToList('favorites', { pos: [-114.07, 51.05], label: 'Calgary Tower' }, s);
+    // Saving duplicate place dedupes instead of duplicating.
+    lists = savePlaceToList('favorites', { pos: [-114.07001, 51.05001], label: 'calgary tower' }, s);
+    expect(lists[0].places).toHaveLength(1);
+
+    lists = savePlaceToList(customId, { pos: [-115.57, 51.18], label: 'Banff' }, s);
+    expect(lists[2].places).toHaveLength(1);
+
+    // Invalid coordinates are ignored.
+    lists = savePlaceToList('want-to-go', { pos: [999, 0], label: 'Bad' }, s);
+    expect(lists[1].places).toHaveLength(0);
+
+    // Remove by place id.
+    const placeId = lists[0].places[0].id;
+    lists = removePlaceFromList('favorites', placeId, s);
+    expect(lists[0].places).toHaveLength(0);
+    expect(readSavedLists(s)[2].places[0].label).toBe('Banff');
+  });
+
+  it('exports and imports JSON while merging and deduplicating', () => {
+    const s1 = memStore();
+    savePlaceToList('favorites', { pos: [-114.07, 51.05], label: 'Calgary Tower' }, s1);
+    const created = createSavedList('Coffee Spots', s1);
+    savePlaceToList(created[2].id, { pos: [-114.08, 51.04], label: 'Phil & Sebastian' }, s1);
+    const json = exportSavedPlacesJson(undefined, s1);
+
+    const s2 = memStore();
+    savePlaceToList('favorites', { pos: [-114.07, 51.05], label: 'Calgary Tower' }, s2);
+    savePlaceToList('want-to-go', { pos: [-113.49, 53.54], label: 'Edmonton' }, s2);
+
+    const res = importSavedPlacesJson(json, s2);
+    expect(res.error).toBeUndefined();
+    expect(res.added).toBe(1); // Calgary Tower already existed, Phil & Sebastian is new
+    expect(res.lists.map((l) => l.name)).toEqual(['Favorites', 'Want to go', 'Coffee Spots']);
+    expect(res.lists[0].places).toHaveLength(1);
+    expect(res.lists[1].places).toHaveLength(1);
+    expect(res.lists[2].places).toHaveLength(1);
+  });
+
+  it('handles corrupt saved lists and invalid import JSON gracefully', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.savedLists, '{broken');
+    expect(readSavedLists(s).map((l) => l.id)).toEqual(['favorites', 'want-to-go']);
+
+    const badImport = importSavedPlacesJson('not json', s);
+    expect(badImport.added).toBe(0);
+    expect(badImport.error).toBeTruthy();
+
+    const wrongShape = importSavedPlacesJson('{"foo": 123}', s);
+    expect(wrongShape.added).toBe(0);
+    expect(wrongShape.error).toBeTruthy();
+
+    writeSavedLists([{ id: 'favorites', name: 'Favorites', places: [] }], s);
+    expect(readSavedLists(s).map((l) => l.id)).toEqual(['favorites', 'want-to-go']);
+  });
+
+  it('preserves in-memory edits across calls when store is null via currentLists fallback', () => {
+    let lists = createSavedList('Road Trips', null);
+    expect(lists.map((l) => l.name)).toEqual(['Favorites', 'Want to go', 'Road Trips']);
+    const customId = lists[2].id;
+
+    lists = savePlaceToList(customId, { pos: [-115.57, 51.18], label: 'Banff' }, null, lists);
+    expect(lists[2].places).toHaveLength(1);
+    expect(lists[2].places[0].label).toBe('Banff');
+
+    lists = savePlaceToList('favorites', { pos: [-114.07, 51.05], label: 'Calgary Tower' }, null, lists);
+    expect(lists).toHaveLength(3);
+    expect(lists[0].places).toHaveLength(1);
+    expect(lists[2].places).toHaveLength(1);
+
+    const banffId = lists[2].places[0].id;
+    lists = removePlaceFromList(customId, banffId, null, lists);
+    expect(lists[2].places).toHaveLength(0);
+    expect(lists[0].places).toHaveLength(1);
+
+    let errMsg: string | null = null;
+    lists = createSavedList('Camping', null, lists, (msg) => { errMsg = msg; });
+    expect(lists.map((l) => l.name)).toEqual(['Favorites', 'Want to go', 'Road Trips', 'Camping']);
+    expect(errMsg).toMatch(/save|reset/i);
   });
 });

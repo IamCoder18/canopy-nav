@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { formatDistance, type LatLng } from '../geo';
-import { DP, elevation, ink, R, SEP, type as T } from '../theme';
+import type { SavedList } from '../settings';
+import { DP, R, SEP, type as T } from '../theme';
 
 export type Units = 'metric' | 'imperial';
 
@@ -17,6 +18,8 @@ export interface PlaceSheetProps {
   distanceM: number | null;
   units: Units;
   hasActiveRoute: boolean;
+  savedLists?: SavedList[];
+  onSaveToList?: (listId: string) => void;
   onDirections: () => void;
   onStart: () => void;
   onAddStop?: () => void;
@@ -45,10 +48,10 @@ const sheetStyle: CSSProperties = {
   pointerEvents: 'auto',
   width: '100%',
   maxWidth: 540,
-  background: elevation.e2,
-  color: ink.primary,
+  background: 'var(--surface-card, #262019)',
+  color: 'var(--ink-primary, #F7F0E1)',
   borderRadius: R.R5,
-  border: `1px solid ${ink.divider}`,
+  border: '1px solid var(--ink-divider, rgba(255,255,255,0.12))',
   boxShadow: 'var(--shadow-3, 0 6px 16px rgba(0,0,0,0.44), 0 12px 32px rgba(0,0,0,0.32))',
   padding: `${DP.P2}px ${DP.P4}px ${DP.P4}px`,
   display: 'flex',
@@ -60,7 +63,7 @@ const handleStyle: CSSProperties = {
   width: 40,
   height: 4,
   borderRadius: R.R6,
-  background: ink.outline,
+  background: 'var(--ink-outline, rgba(255,255,255,0.24))',
   alignSelf: 'center',
 };
 
@@ -84,7 +87,7 @@ const coordsRowStyle: CSSProperties = {
   alignItems: 'center',
   justifyContent: 'space-between',
   gap: DP.P2,
-  background: elevation.e3,
+  background: 'var(--surface-raised, #322A21)',
   borderRadius: R.R3,
   padding: `${DP.P1}px ${DP.P2}px`,
 };
@@ -108,6 +111,8 @@ export default function PlaceSheet({
   distanceM,
   units,
   hasActiveRoute,
+  savedLists,
+  onSaveToList,
   onDirections,
   onStart,
   onAddStop,
@@ -116,11 +121,13 @@ export default function PlaceSheet({
   onClose,
 }: PlaceSheetProps) {
   const [copied, setCopied] = useState(false);
+  const [listPickerOpen, setListPickerOpen] = useState(false);
   const timerRef = useRef<number | null>(null);
   const [lon, lat] = pin;
 
   useEffect(() => {
     setCopied(false);
+    setListPickerOpen(false);
   }, [lon, lat]);
 
   useEffect(() => {
@@ -170,7 +177,7 @@ export default function PlaceSheet({
             <h2
               style={{
                 ...T.body1m,
-                color: ink.primary,
+                color: 'var(--ink-primary, #F7F0E1)',
                 margin: 0,
                 overflowWrap: 'anywhere',
               }}
@@ -178,7 +185,7 @@ export default function PlaceSheet({
               {title}
             </h2>
             {metaLine && (
-              <div style={{ ...T.sub2, color: ink.tertiary }}>
+              <div style={{ ...T.sub2, color: 'var(--ink-tertiary, #BCAA8F)' }}>
                 {metaLine}
               </div>
             )}
@@ -186,7 +193,7 @@ export default function PlaceSheet({
               <div
                 style={{
                   ...T.sub1,
-                  color: ink.secondary,
+                  color: 'var(--ink-secondary, #DED2BE)',
                   overflowWrap: 'anywhere',
                 }}
               >
@@ -210,7 +217,7 @@ export default function PlaceSheet({
           <span
             style={{
               ...T.sub3,
-              color: ink.secondary,
+              color: 'var(--ink-secondary, #DED2BE)',
               fontVariantNumeric: 'tabular-nums',
             }}
           >
@@ -272,7 +279,45 @@ export default function PlaceSheet({
           >
             Set Work
           </button>
+          {savedLists && savedLists.length > 0 && onSaveToList && (
+            <button
+              type="button"
+              className="secondary-btn"
+              aria-expanded={listPickerOpen}
+              onClick={() => setListPickerOpen((o) => !o)}
+              style={{ flex: '1 1 auto' }}
+            >
+              Save to list
+            </button>
+          )}
         </div>
+
+        {listPickerOpen && savedLists && savedLists.length > 0 && onSaveToList && (
+          <div
+            role="group"
+            aria-label="Choose a saved list"
+            style={{ display: 'flex', flexWrap: 'wrap', gap: DP.P1 }}
+          >
+            {savedLists.map((list) => {
+              const inList = list.places.some(
+                (p) => Math.abs(p.pos[0] - lon) < 1e-4 && Math.abs(p.pos[1] - lat) < 1e-4,
+              );
+              return (
+                <button
+                  key={list.id}
+                  type="button"
+                  className={`mode-pill ${inList ? 'on' : ''}`}
+                  onClick={() => {
+                    onSaveToList(list.id);
+                    setListPickerOpen(false);
+                  }}
+                >
+                  {inList ? `✓ ${list.name}` : list.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
     </div>
   );

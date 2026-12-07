@@ -237,15 +237,13 @@ describe('routeOnValhalla — request', () => {
     });
   });
 
-  it('omits shape_format / filters / costing_options for non-auto costing', async () => {
+  it('omits filters / costing_options for non-auto costing while emitting shape_format polyline6', async () => {
     respond(TRIP_JSON);
     await routeOnValhalla({ from: FROM, to: TO, costing: 'pedestrian' });
     const body = lastBody();
-    expect(body.shape_format).toBeUndefined();
+    expect(body.shape_format).toBe('polyline6');
     expect(body.filters).toBeUndefined();
     expect(body.costing_options).toBeUndefined();
-    // but the response shape is still decoded as polyline6
-    expect(body.shape_format ?? 'polyline6').toBe('polyline6');
   });
 
   it('encodes avoid polygons as polyline6 exclude_polygons', async () => {
@@ -834,5 +832,37 @@ describe('valhallaStatus', () => {
     respond({ version: '3.5.1' });
     await valhallaStatus(`${VALHALLA_ENDPOINT}/`);
     expect(lastCall()[0]).toBe(`${VALHALLA_ENDPOINT}/status`);
+  });
+});
+
+describe('multimodal transit & live traffic date_time', () => {
+  it('supports multimodal costing without emitting costing_options.auto, omits alternates, and defaults date_time to now', () => {
+    const body = buildValhallaRequestBody(
+      { from: FROM, to: TO, costing: 'multimodal', alternates: 3, avoidTolls: true, avoidHighways: true },
+      'km',
+    );
+    expect(body.costing).toBe('multimodal');
+    expect(body.shape_format).toBe('polyline6');
+    expect(body.costing_options).toBeUndefined();
+    expect(body.filters).toBeUndefined();
+    expect(body.alternates).toBeUndefined();
+    expect(body.date_time).toEqual({ type: 0 });
+
+    const freeMultimodal = buildValhallaRequestBody(
+      { from: FROM, to: TO, costing: 'multimodal', trafficMode: 'free' },
+      'km',
+    );
+    expect(freeMultimodal.date_time).toBeUndefined();
+  });
+
+  it('emits date_time: { type: 0 } only when trafficMode === "now"', () => {
+    const nowBody = buildValhallaRequestBody({ from: FROM, to: TO, trafficMode: 'now' }, 'km');
+    expect(nowBody.date_time).toEqual({ type: 0 });
+
+    const freeBody = buildValhallaRequestBody({ from: FROM, to: TO, trafficMode: 'free' }, 'km');
+    expect(freeBody.date_time).toBeUndefined();
+
+    const defaultBody = buildValhallaRequestBody({ from: FROM, to: TO }, 'km');
+    expect(defaultBody.date_time).toBeUndefined();
   });
 });

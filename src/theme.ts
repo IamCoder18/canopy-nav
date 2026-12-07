@@ -92,6 +92,45 @@ export const elevation = {
 export const accentNight = '#FFB454';
 export const accentDay = '#1A73E8';
 
+export type ThemeMode = 'night' | 'day' | 'auto';
+export type ResolvedTheme = 'night' | 'day';
+
+/** Resolve a user theme preference into `'night'` or `'day'`. */
+export function resolveTheme(mode: ThemeMode, hour?: number): ResolvedTheme {
+  if (mode === 'day' || mode === 'night') return mode;
+  if (hour === undefined && typeof window !== 'undefined') {
+    const light = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (light?.matches) return 'day';
+    const dark = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (dark?.matches) return 'night';
+  }
+  const h = hour ?? new Date().getHours();
+  return h >= 6 && h <= 19 ? 'day' : 'night';
+}
+
+/** Light elevation surfaces for day mode. */
+export const dayElevation = {
+  e0: '#E5E7EB',
+  e1: '#F8F9FA',
+  e2: '#FFFFFF',
+  e3: '#F1F3F4',
+  e4: '#E8EAED',
+} as const;
+
+/** Ink on light surfaces. Solid text inks measured at >= 4.5:1 on every day surface. */
+export const dayInk = {
+  primary: '#1F1F1F',
+  secondary: '#444746',
+  tertiary: '#5F6368',
+  onAccent: '#FFFFFF',
+  onWarn: '#5C4A1A',
+  divider: 'rgba(0,0,0,0.12)',
+  track: 'rgba(0,0,0,0.12)',
+  outline: 'rgba(0,0,0,0.24)',
+  scrim84: 'rgba(0,0,0,0.60)',
+  scrim70: 'rgba(0,0,0,0.45)',
+} as const;
+
 /** Ink on dark surfaces. Solid, and each measured at >= 4.5:1 on every surface. */
 export const ink = {
   primary: '#F7F0E1',   // Headline/Title, Body 1      15.67:1 on e1
@@ -204,24 +243,34 @@ export const STRUCTURE = {
  * stylesheet that loads without this running still paints the intended theme
  * rather than falling back to the browser's defaults.
  */
-export function applyThemeTokens(root: HTMLElement | undefined = globalThis.document?.documentElement): void {
+export function applyThemeTokens(
+  root: HTMLElement | undefined = globalThis.document?.documentElement,
+  resolvedTheme: ResolvedTheme = 'night',
+): void {
   if (!root) return;
+
+  if (root.dataset) root.dataset.theme = resolvedTheme;
+
+  const isDay = resolvedTheme === 'day';
+  const activeElevation = isDay ? dayElevation : elevation;
+  const activeInk = isDay ? dayInk : ink;
+  const activeAccent = isDay ? accentDay : accentNight;
 
   for (const [name, value] of Object.entries(STRUCTURE)) {
     root.style.setProperty(`--${name.toLowerCase().replace(/_/g, '-')}`, `${value}px`);
   }
 
   const surfaces: Record<string, string> = {
-    'surface-page': elevation.e1,
-    'surface-card': elevation.e2,
-    'surface-raised': elevation.e3,
-    'surface-hover': elevation.e4,
+    'surface-page': activeElevation.e1,
+    'surface-card': activeElevation.e2,
+    'surface-raised': activeElevation.e3,
+    'surface-hover': activeElevation.e4,
   };
   for (const [name, value] of Object.entries(surfaces)) {
     root.style.setProperty(`--${name}`, value);
   }
 
-  for (const [name, value] of Object.entries(ink)) {
+  for (const [name, value] of Object.entries(activeInk)) {
     // camelCase -> kebab-case, so `onAccent` publishes as `--ink-on-accent`
     // rather than `--ink-onaccent`. The CSS side names it the kebab form, and a
     // token that is published under a name nothing reads is worse than one that
@@ -230,14 +279,20 @@ export function applyThemeTokens(root: HTMLElement | undefined = globalThis.docu
     root.style.setProperty(`--ink-${kebab}`, value);
   }
 
-  root.style.setProperty('--accent', accentNight);
+  root.style.setProperty('--accent', activeAccent);
 
   // Google Maps' elevation, as a pair of shadows. Every card-sized surface in
   // the app now uses one of these rather than the AAOS `0 2px 2px` tile shadow,
   // which on a surface this large reads as a hard outline rather than a lift.
-  root.style.setProperty('--shadow-1', '0 1px 2px rgba(0,0,0,0.32), 0 1px 3px rgba(0,0,0,0.24)');
-  root.style.setProperty('--shadow-2', '0 2px 6px rgba(0,0,0,0.36), 0 4px 16px rgba(0,0,0,0.28)');
-  root.style.setProperty('--shadow-3', '0 6px 16px rgba(0,0,0,0.44), 0 12px 32px rgba(0,0,0,0.32)');
+  if (isDay) {
+    root.style.setProperty('--shadow-1', '0 1px 2px rgba(0,0,0,0.12), 0 1px 3px rgba(0,0,0,0.08)');
+    root.style.setProperty('--shadow-2', '0 2px 6px rgba(0,0,0,0.16), 0 4px 16px rgba(0,0,0,0.10)');
+    root.style.setProperty('--shadow-3', '0 6px 16px rgba(0,0,0,0.20), 0 12px 32px rgba(0,0,0,0.14)');
+  } else {
+    root.style.setProperty('--shadow-1', '0 1px 2px rgba(0,0,0,0.32), 0 1px 3px rgba(0,0,0,0.24)');
+    root.style.setProperty('--shadow-2', '0 2px 6px rgba(0,0,0,0.36), 0 4px 16px rgba(0,0,0,0.28)');
+    root.style.setProperty('--shadow-3', '0 6px 16px rgba(0,0,0,0.44), 0 12px 32px rgba(0,0,0,0.32)');
+  }
 
   /*
    * The radius scale, published under the names `styles.css` uses.

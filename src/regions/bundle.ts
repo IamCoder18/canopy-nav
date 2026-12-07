@@ -3,7 +3,7 @@ import type { GazEntry } from '../search/gaz';
 import type { Region, RegionMeta } from '../osm/regions';
 import { parseTarIndex, getLocalValhalla } from '../nav/valhalla-local';
 import { savePack, deletePack } from './packstore';
-import { putArtifact, getArtifact, deleteArtifacts } from './artifactstore';
+import * as artifactStore from './artifactstore';
 import { bundleRecords, writeBundleRecord } from './bundlestore';
 
 export interface BundleProgress {
@@ -43,10 +43,30 @@ export function validateManifest(value: unknown): BundleManifest {
   if (!Number.isSafeInteger(m.artifacts.reduce((n,a) => n+a.bytes,0))) throw new Error('Invalid bundle size');
   return m;
 }
-export async function diskGate(manifest: BundleManifest): Promise<void> {
+/** Canonical key for matching replacement builds to an installed region. */
+export function canonicalRegionKey(m: Pick<BundleManifest, 'region' | 'inputs'>): string {
+  const rawName = m.region.name.trim().toLowerCase().replace(/\s+/g, ' ');
+  const name = /^bld_/i.test(rawName) ? '' : rawName;
+  const inputs = m.inputs.map((i) => i.filename.trim().toLowerCase()).filter(Boolean).sort();
+  return `${name}|${inputs.join(',')}`;
+}
+
+export async function diskGate(manifestOrBytes: Pick<BundleManifest, 'artifacts'> | number): Promise<void> {
+  const needed = typeof manifestOrBytes === 'number'
+    ? manifestOrBytes
+    : manifestOrBytes.artifacts.reduce((n, a) => n + a.bytes, 0);
+  if (!Number.isFinite(needed) || needed <= 0) return;
+  const nativeFree = Object.prototype.hasOwnProperty.call(artifactStore, 'getNativeFreeSpace')
+    ? await artifactStore.getNativeFreeSpace()
+    : null;
+  if (nativeFree !== null) {
+    if (nativeFree < needed) {
+      throw new Error(`Not enough storage for this bundle (${Math.ceil(needed / 1048576)} MB needed). Remove a region first.`);
+    }
+    return;
+  }
   if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return;
   const { quota, usage } = await navigator.storage.estimate();
-  const needed = manifest.artifacts.reduce((n,a) => n + a.bytes, 0);
   // Artifacts are unpacked once; no retained compressed transport archive.
   if (quota != null && quota - (usage ?? 0) < needed) throw new Error(`Not enough storage for this bundle (${Math.ceil(needed / 1048576)} MB needed). Remove a region first.`);
 }
@@ -211,31 +231,55 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
   const map = new Uint8Array(await artifacts.get('map.pmtiles')!.slice(0,127).arrayBuffer());
   if (new TextDecoder().decode(map.subarray(0,7)) !== 'PMTiles' || map[7] !== 3 || map[99] !== 1) throw new Error('Unsupported map archive');
   const info = { bytes: data.byteLength, tiles, buildId: m.build.id, inputHashes: m.inputs.map((i) => i.sha256) };
+  const regionKey = canonicalRegionKey(m);
+  const superseded = (await bundleRecords()).filter(
+    (r) => r.id !== id && (r.regionKey ?? canonicalRegionKey(r.manifest)) === regionKey,
+  );
   emit('Saving offline map & pack…', 65);
   await yieldFrame();
+  let region: Region;
   try {
-    await putArtifact(id,'search.gazetteer.jsonl.gz',artifacts.get('search.gazetteer.jsonl.gz')!);
+    await artifactStore.putArtifact(id,'search.gazetteer.jsonl.gz',artifacts.get('search.gazetteer.jsonl.gz')!);
     emit('Saving offline map & pack…', 70);
-    await putArtifact(id,'map.pmtiles',artifacts.get('map.pmtiles')!);
+    await artifactStore.putArtifact(id,'map.pmtiles',artifacts.get('map.pmtiles')!);
     emit('Saving offline map & pack…', 77);
     await savePack(id,data,info);
     emit('Mounting routing engine…', 85);
     await yieldFrame();
     await getLocalValhalla().mount(id,data);
     emit('Mounting routing engine…', 95);
-    await writeBundleRecord({ id, manifest: m }, id);
+    await writeBundleRecord({ id, manifest: m, regionKey }, id);
     const { meta, dataset } = metadata(m,id,gaz);
-    const region = regionLib.add(meta,dataset); regionLib.setPack(id,info);
-    emit('Mounting routing engine…', 100);
-    return region;
+    region = regionLib.add(meta,dataset); regionLib.setPack(id,info);
   } catch (e) {
-    await Promise.allSettled([getLocalValhalla().unmount(id),deleteArtifacts(id),deletePack(id),writeBundleRecord(null,id)]); throw e;
+    await Promise.allSettled([getLocalValhalla().unmount(id),artifactStore.deleteArtifacts(id),deletePack(id),writeBundleRecord(null,id)]); throw e;
   }
+  for (const old of superseded) {
+    regionLib.remove(old.id);
+    const cleanupSteps = ['unmount', 'deleteArtifacts', 'deletePack', 'writeBundleRecord'] as const;
+    const results = await Promise.allSettled([
+      getLocalValhalla().unmount(old.id),
+      artifactStore.deleteArtifacts(old.id),
+      deletePack(old.id),
+      writeBundleRecord(null, old.id),
+    ]);
+    results.forEach((res, idx) => {
+      if (res.status === 'rejected') {
+        console.warn(`Cleanup step ${cleanupSteps[idx]} failed for superseded bundle`, old.id, res.reason);
+      }
+    });
+    try { (await import('../map/pmtiles')).detachStoredMap(old.id); } catch { /* headless / test */ }
+    if (results[3].status === 'rejected') {
+      throw results[3].reason;
+    }
+  }
+  emit('Mounting routing engine…', 100);
+  return region;
 }
 export async function restoreBundles(): Promise<Region[]> {
   const { regionLib } = await import('./store'); const out: Region[] = [];
   for (const { id, manifest } of await bundleRecords()) {
-    try { const m = validateManifest(manifest); const gaz = await loadGazetteer(await getArtifact(id,'search.gazetteer.jsonl.gz')); const { meta,dataset } = metadata(m,id,gaz); out.push(regionLib.add(meta,dataset)); }
+    try { const m = validateManifest(manifest); const gaz = await loadGazetteer(await artifactStore.getArtifact(id,'search.gazetteer.jsonl.gz')); const { meta,dataset } = metadata(m,id,gaz); out.push(regionLib.add(meta,dataset)); }
     catch (e) { console.warn('Could not restore service region', id, e); }
   } return out;
 }

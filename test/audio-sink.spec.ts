@@ -209,3 +209,64 @@ describe('level', () => {
     expect(seenBuffers[2].length).toBe(1024);
   });
 });
+
+describe('native audio focus', () => {
+  it('requests focus with bluetooth SCO preference before playback and abandons when drained or stopped', () => {
+    const ctx = install();
+    const requestAudioFocus = vi.fn();
+    const abandonAudioFocus = vi.fn();
+    const g = globalThis as {
+      CanopyNative?: { requestAudioFocus: (sco: boolean) => void; abandonAudioFocus: () => void };
+      localStorage?: { getItem: (k: string) => string | null };
+    };
+    const prevBridge = g.CanopyNative;
+    const prevStorage = g.localStorage;
+    g.CanopyNative = { requestAudioFocus, abandonAudioFocus };
+    g.localStorage = { getItem: (k) => (k === 'canopy.audio.bluetooth_sco' ? '1' : null) };
+
+    try {
+      const sink = new WebAudioSink();
+      sink.enqueue(pcm(1000), 24000);
+      sink.enqueue(pcm(1000), 24000);
+      expect(requestAudioFocus).toHaveBeenCalledTimes(1);
+      expect(requestAudioFocus).toHaveBeenCalledWith(true);
+      expect(abandonAudioFocus).not.toHaveBeenCalled();
+
+      ctx.sources[0].end();
+      expect(abandonAudioFocus).not.toHaveBeenCalled();
+
+      ctx.sources[1].end();
+      expect(abandonAudioFocus).toHaveBeenCalledTimes(1);
+
+      sink.enqueue(pcm(1000), 24000);
+      expect(requestAudioFocus).toHaveBeenCalledTimes(2);
+      sink.stopAll(20);
+      expect(abandonAudioFocus).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevBridge === undefined) delete g.CanopyNative;
+      else g.CanopyNative = prevBridge;
+      if (prevStorage === undefined) delete g.localStorage;
+      else g.localStorage = prevStorage;
+    }
+  });
+
+  it('continues draining queued pieces if createBuffer or copyToChannel throws on one bad piece', async () => {
+    const ctx = install();
+    let callIdx = 0;
+    const origCreateBuffer = ctx.createBuffer.bind(ctx);
+    ctx.createBuffer = (channels: number, length: number, sampleRate: number) => {
+      callIdx += 1;
+      if (callIdx === 1) throw new Error('bad sampleRate');
+      return origCreateBuffer(channels, length, sampleRate);
+    };
+
+    const sink = new WebAudioSink();
+    const bad = sink.enqueue(pcm(100), 100);
+    const good = sink.enqueue(pcm(1000), 24000);
+    await expect(bad.done).resolves.toBeUndefined();
+    expect(ctx.sources).toHaveLength(1);
+    expect(sink.stats().chunksPlayed).toBe(1);
+    ctx.sources[0].end();
+    await expect(good.done).resolves.toBeUndefined();
+  });
+});

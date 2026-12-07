@@ -14,15 +14,19 @@ pub fn project(p: Point) -> Point {
 fn line(p: &[Point]) -> LineString {
     LineString::from(p.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>())
 }
+const TILE_MARGIN: f64 = 0.08;
+const TILE_MARGIN_PX: i32 = 328; // (0.08 * 4096.0).round()
+
+fn quantize_coord(px: f64, py: f64, x: u32, y: u32, n: f64) -> [i32; 2] {
+    [
+        ((px * n - x as f64) * 4096.0).round() as i32,
+        ((py * n - y as f64) * 4096.0).round() as i32,
+    ]
+}
 fn quantize(l: &LineString, x: u32, y: u32, n: f64, polygon: bool, outer: bool) -> Vec<[i32; 2]> {
     let mut p: Vec<_> = l
         .coords_iter()
-        .map(|p| {
-            [
-                ((p.x * n - x as f64) * 4096.0).round() as i32,
-                ((p.y * n - y as f64) * 4096.0).round() as i32,
-            ]
-        })
+        .map(|p| quantize_coord(p.x, p.y, x, y, n))
         .collect();
     p.dedup();
     if polygon && p.first() == p.last() {
@@ -63,6 +67,9 @@ pub fn build(features: Vec<Feature>, path: &Path, min: u8, max: u8, bbox: [f64; 
         // is resident; encoded tile bytes immediately spill to the archive spool.
         let mut buckets: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
         for (i, f) in features.iter().enumerate().filter(|(_, f)| f.min_zoom <= z) {
+            if f.points.is_empty() {
+                continue;
+            }
             let mut b = [
                 f64::INFINITY,
                 f64::INFINITY,
@@ -72,10 +79,10 @@ pub fn build(features: Vec<Feature>, path: &Path, min: u8, max: u8, bbox: [f64; 
             for p in &f.points {
                 crate::scan::bounds(&mut b, p[0], p[1]);
             }
-            let lo_x = (b[0] * n - 0.08).floor().max(0.0) as u32;
-            let hi_x = (b[2] * n + 0.08).floor().min(n - 1.0) as u32;
-            let lo_y = (b[1] * n - 0.08).floor().max(0.0) as u32;
-            let hi_y = (b[3] * n + 0.08).floor().min(n - 1.0) as u32;
+            let lo_x = (b[0] * n - TILE_MARGIN).floor().max(0.0) as u32;
+            let hi_x = (b[2] * n + TILE_MARGIN).floor().min(n - 1.0) as u32;
+            let lo_y = (b[1] * n - TILE_MARGIN).floor().max(0.0) as u32;
+            let hi_y = (b[3] * n + TILE_MARGIN).floor().min(n - 1.0) as u32;
             for x in lo_x..=hi_x {
                 for y in lo_y..=hi_y {
                     buckets.entry((x, y)).or_default().push(i);
@@ -87,12 +94,12 @@ pub fn build(features: Vec<Feature>, path: &Path, min: u8, max: u8, bbox: [f64; 
         for ((x, y), ids) in order {
             let rect = Rect::new(
                 geo::Coord {
-                    x: (x as f64 - 0.08) / n,
-                    y: (y as f64 - 0.08) / n,
+                    x: (x as f64 - TILE_MARGIN) / n,
+                    y: (y as f64 - TILE_MARGIN) / n,
                 },
                 geo::Coord {
-                    x: (x as f64 + 1.08) / n,
-                    y: (y as f64 + 1.08) / n,
+                    x: (x as f64 + 1.0 + TILE_MARGIN) / n,
+                    y: (y as f64 + 1.0 + TILE_MARGIN) / n,
                 },
             )
             .to_polygon();
@@ -101,29 +108,44 @@ pub fn build(features: Vec<Feature>, path: &Path, min: u8, max: u8, bbox: [f64; 
             for i in ids {
                 let f = &features[i];
                 let mut paths = vec![];
-                if f.polygon {
-                    let p =
-                        Polygon::new(line(&f.points), f.holes.iter().map(|p| line(p)).collect())
-                            .simplify(tolerance);
-                    for p in p.intersection(&rect) {
-                        let outer = quantize(p.exterior(), x, y, n, true, true);
-                        if outer.len() < 3 {
-                            continue;
-                        }
-                        paths.push(outer);
-                        for h in p.interiors() {
-                            let q = quantize(h, x, y, n, true, false);
-                            if q.len() >= 3 {
-                                paths.push(q);
+                match f.geom_type {
+                    mvt::GeomType::Point => {
+                        if let Some(&p) = f.points.first() {
+                            let q = quantize_coord(p[0], p[1], x, y, n);
+                            if (-TILE_MARGIN_PX..=4096 + TILE_MARGIN_PX).contains(&q[0])
+                                && (-TILE_MARGIN_PX..=4096 + TILE_MARGIN_PX).contains(&q[1])
+                            {
+                                paths.push(vec![q]);
                             }
                         }
                     }
-                } else {
-                    let l = line(&f.points).simplify(tolerance);
-                    for l in rect.clip(&MultiLineString(vec![l]), false) {
-                        let q = quantize(&l, x, y, n, false, false);
-                        if q.len() >= 2 {
-                            paths.push(q);
+                    mvt::GeomType::Polygon => {
+                        let p = Polygon::new(
+                            line(&f.points),
+                            f.holes.iter().map(|p| line(p)).collect(),
+                        )
+                        .simplify(tolerance);
+                        for p in p.intersection(&rect) {
+                            let outer = quantize(p.exterior(), x, y, n, true, true);
+                            if outer.len() < 3 {
+                                continue;
+                            }
+                            paths.push(outer);
+                            for h in p.interiors() {
+                                let q = quantize(h, x, y, n, true, false);
+                                if q.len() >= 3 {
+                                    paths.push(q);
+                                }
+                            }
+                        }
+                    }
+                    mvt::GeomType::Line => {
+                        let l = line(&f.points).simplify(tolerance);
+                        for l in rect.clip(&MultiLineString(vec![l]), false) {
+                            let q = quantize(&l, x, y, n, false, false);
+                            if q.len() >= 2 {
+                                paths.push(q);
+                            }
                         }
                     }
                 }
@@ -131,7 +153,7 @@ pub fn build(features: Vec<Feature>, path: &Path, min: u8, max: u8, bbox: [f64; 
                     layers.entry(f.layer).or_default().push(mvt::Feature {
                         class: f.class.clone(),
                         name: f.name.clone(),
-                        polygon: f.polygon,
+                        geom_type: f.geom_type,
                         paths,
                     });
                 }

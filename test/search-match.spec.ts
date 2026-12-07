@@ -405,6 +405,40 @@ describe('parseCoordinateQuery and coordinate search', () => {
     expect(hits[0].entry.lon).toBe(-114.0719);
     expect(hits[0].regionName).toBe('Coordinates');
   });
+
+  it('integrates full and short Plus Codes into scoreGazetteer and searchAll', () => {
+    const la: [number, number] = [-118.22, 34.06];
+    const fullHits = scoreGazetteer([], '85633Q6G+2H', la, 12);
+    expect(fullHits).toHaveLength(1);
+    expect(fullHits[0].score).toBe(1200);
+    expect(fullHits[0].entry.name).toBe('85633Q6G+2H');
+    expect(fullHits[0].entry.lat).toBeCloseTo(34.0600625, 6);
+    expect(fullHits[0].entry.lon).toBeCloseTo(-118.2235625, 6);
+
+    const shortHits = scoreGazetteer([], '3Q6G+2H', la, 12);
+    expect(shortHits).toHaveLength(1);
+    expect(shortHits[0].score).toBe(1200);
+    expect(shortHits[0].entry.name).toBe('85633Q6G+2H');
+
+    const fakeLib = {
+      all: [{ id: 'ca', name: 'California', dataset: { gaz: [entry('Los Angeles')] } }],
+    } as Parameters<typeof searchAll>[0];
+    const allHits = searchAll(fakeLib, '3Q6G+2H', la, 20);
+    expect(allHits).toHaveLength(1);
+    expect(allHits[0].regionName).toBe('Coordinates');
+    expect(allHits[0].score).toBe(1200);
+    expect(allHits[0].entry.name).toBe('85633Q6G+2H');
+  });
+
+  it('populates byPrefix and byLen buckets on SearchIndex for scaled lookup', () => {
+    const idx = searchIndex([entry('A'), entry('Calgary'), entry('Banff')]);
+    expect(idx.byPrefix.get('')).toEqual(['a']);
+    expect(idx.byPrefix.get('ca')).toEqual(['calgary']);
+    expect(idx.byPrefix.get('ba')).toEqual(['banff']);
+    expect(idx.byLen.get(1)).toEqual(['a']);
+    expect(idx.byLen.get(7)).toEqual(['calgary']);
+    expect(idx.byLen.get(5)).toEqual(['banff']);
+  });
 });
 
 /** Deterministic PRNG, so the parity fuzz is reproducible. */

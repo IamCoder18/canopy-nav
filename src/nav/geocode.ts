@@ -275,3 +275,51 @@ export const CATEGORIES = [
   { key: 'hospital', label: 'Hospitals', term: 'hospital' },
   { key: 'gas_charging', label: 'EV Charging', term: 'charging station' },
 ] as const;
+
+/**
+ * Bounded Nominatim category search around `center` within `radiusKm`.
+ * Resolves known `CATEGORIES` keys to their Nominatim search terms, routes
+ * through the shared 1 req/s throttle, and honours caller `AbortSignal`.
+ */
+export function searchCategoryOnline(
+  cat: string,
+  center: LatLng,
+  radiusKm = 10,
+  signal?: AbortSignal,
+): Promise<Place[]> {
+  const needle = cat.trim();
+  const match = CATEGORIES.find(
+    (c) => c.key === needle || c.term === needle || c.label.toLowerCase() === needle.toLowerCase(),
+  );
+  const q = match ? match.term : needle;
+  if (!q) return Promise.resolve([]);
+
+  const r = Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : 10;
+  const dLat = r / 111.32;
+  const cosLat = Math.max(0.01, Math.abs(Math.cos((center[1] * Math.PI) / 180)));
+  const dLon = r / (111.32 * cosLat);
+  const w = Math.max(-180, center[0] - dLon);
+  const s = Math.max(-90, center[1] - dLat);
+  const e = Math.min(180, center[0] + dLon);
+  const n = Math.min(90, center[1] + dLat);
+
+  const endpoint = NOMINATIM_ENDPOINT.replace(/\/$/, '');
+  const params = new URLSearchParams({
+    q,
+    format: 'jsonv2',
+    addressdetails: '1',
+    limit: '20',
+    extratags: '1',
+    namedetails: '1',
+    viewbox: [w, s, e, n].join(','),
+    bounded: '1',
+  });
+
+  return throttle(async () => {
+    if (signal?.aborted) throw abortError();
+    const res = await fetchWithTimeout(`${endpoint}/search?${params}`, { headers: headers() }, signal);
+    if (!res.ok) throw new Error(`Nominatim search failed (HTTP ${res.status})`);
+    const json = (await res.json()) as NominatimPlace[];
+    return json.map(toPlace);
+  });
+}

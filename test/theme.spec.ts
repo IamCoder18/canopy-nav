@@ -16,7 +16,21 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { STRUCTURE, applyThemeTokens, DP, TOUCH_TARGET, elevation, ink, accentNight, R } from '../src/theme';
+import {
+  STRUCTURE,
+  applyThemeTokens,
+  DP,
+  TOUCH_TARGET,
+  elevation,
+  ink,
+  accentNight,
+  accentDay,
+  dayElevation,
+  dayInk,
+  resolveTheme,
+  R,
+} from '../src/theme';
+import { contrast } from './contrast.spec';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const cssRaw = readFileSync(join(__dirname, '..', 'src', 'styles.css'), 'utf8');
@@ -42,9 +56,11 @@ describe('applyThemeTokens', () => {
   /** Minimal stand-in for an element's inline style. */
   function fakeElement() {
     const props: Record<string, string> = {};
+    const dataset: Record<string, string> = {};
     return {
       props,
-      el: { style: { setProperty: (k: string, v: string) => { props[k] = v; } } } as unknown as HTMLElement,
+      dataset,
+      el: { dataset, style: { setProperty: (k: string, v: string) => { props[k] = v; } } } as unknown as HTMLElement,
     };
   }
 
@@ -136,6 +152,91 @@ describe('applyThemeTokens', () => {
 
   it('is a no-op when handed something that is not an element', () => {
     expect(() => applyThemeTokens(null as unknown as HTMLElement)).not.toThrow();
+  });
+
+  it('sets dataset.theme and switches to dayElevation, dayInk, and accentDay in day mode', () => {
+    const { el, props, dataset } = fakeElement();
+    applyThemeTokens(el, 'day');
+    expect(dataset.theme).toBe('day');
+    expect(props['--surface-page']).toBe(dayElevation.e1);
+    expect(props['--surface-card']).toBe(dayElevation.e2);
+    expect(props['--surface-raised']).toBe(dayElevation.e3);
+    expect(props['--surface-hover']).toBe(dayElevation.e4);
+    expect(props['--accent']).toBe(accentDay);
+    expect(props['--ink-primary']).toBe(dayInk.primary);
+    expect(props['--ink-secondary']).toBe(dayInk.secondary);
+    expect(props['--ink-tertiary']).toBe(dayInk.tertiary);
+    expect(props['--ink-on-accent']).toBe(dayInk.onAccent);
+    expect(props['--ink-on-warn']).toBe(dayInk.onWarn);
+
+    applyThemeTokens(el, 'night');
+    expect(dataset.theme).toBe('night');
+    expect(props['--surface-page']).toBe(elevation.e1);
+    expect(props['--accent']).toBe(accentNight);
+  });
+});
+
+describe('resolveTheme', () => {
+  it('returns explicit day and night modes directly', () => {
+    expect(resolveTheme('day', 2)).toBe('day');
+    expect(resolveTheme('night', 12)).toBe('night');
+  });
+
+  it('resolves auto mode by hour when matchMedia is unavailable', () => {
+    expect(resolveTheme('auto', 0)).toBe('night');
+    expect(resolveTheme('auto', 5)).toBe('night');
+    expect(resolveTheme('auto', 6)).toBe('day');
+    expect(resolveTheme('auto', 12)).toBe('day');
+    expect(resolveTheme('auto', 19)).toBe('day');
+    expect(resolveTheme('auto', 20)).toBe('night');
+    expect(resolveTheme('auto', 23)).toBe('night');
+  });
+
+  it('prefers window.matchMedia when defined in auto mode', () => {
+    const origWindow = globalThis.window;
+    try {
+      (globalThis as Record<string, unknown>).window = {
+        matchMedia: (q: string) => ({ matches: q.includes('light') }),
+      };
+      expect(resolveTheme('auto')).toBe('day');
+      (globalThis as Record<string, unknown>).window = {
+        matchMedia: (q: string) => ({ matches: q.includes('dark') }),
+      };
+      expect(resolveTheme('auto')).toBe('night');
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = origWindow;
+      }
+    }
+  });
+});
+
+describe('day palette contrast', () => {
+  const surfaces = [
+    { name: 'dayElevation.e0', colour: dayElevation.e0 },
+    { name: 'dayElevation.e1', colour: dayElevation.e1 },
+    { name: 'dayElevation.e2', colour: dayElevation.e2 },
+    { name: 'dayElevation.e3', colour: dayElevation.e3 },
+    { name: 'dayElevation.e4', colour: dayElevation.e4 },
+  ];
+  const inks = [
+    { name: 'dayInk.primary', colour: dayInk.primary },
+    { name: 'dayInk.secondary', colour: dayInk.secondary },
+    { name: 'dayInk.tertiary', colour: dayInk.tertiary },
+  ];
+
+  for (const role of inks) {
+    for (const surface of surfaces) {
+      it(`${role.name} on ${surface.name} is at least 4.5:1`, () => {
+        expect(contrast(role.colour, surface.colour)).toBeGreaterThanOrEqual(4.5);
+      });
+    }
+  }
+
+  it('dayInk.onAccent on accentDay is at least 4.5:1', () => {
+    expect(contrast(dayInk.onAccent, accentDay)).toBeGreaterThanOrEqual(4.5);
   });
 });
 

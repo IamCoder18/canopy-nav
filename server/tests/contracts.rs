@@ -278,7 +278,7 @@ fn mvt_commands_round_trip_and_layers_are_v2() {
     let f = mvt::Feature {
         class: "primary".into(),
         name: "Main".into(),
-        polygon: false,
+        geom_type: mvt::GeomType::Line,
         paths: vec![vec![[10, 20], [30, 40], [50, 30]]],
     };
     let b = mvt::geometry(&f);
@@ -293,17 +293,35 @@ fn mvt_commands_round_trip_and_layers_are_v2() {
     assert_eq!(var(&b, &mut p), 19);
     assert_eq!(p, b.len());
     let polygon = mvt::Feature {
-        polygon: true,
+        geom_type: mvt::GeomType::Polygon,
         ..f.clone()
     };
     assert_eq!(mvt::geometry(&polygon).last(), Some(&15));
-    let tile = mvt::encode(&BTreeMap::from([("roads", vec![f])]));
+    let point = mvt::Feature {
+        class: "cafe".into(),
+        name: "Blue Yonder".into(),
+        geom_type: mvt::GeomType::Point,
+        paths: vec![vec![[100, -50]]],
+    };
+    let pb = mvt::geometry(&point);
+    let mut pp = 0;
+    assert_eq!(var(&pb, &mut pp), 9); // MoveTo count 1
+    assert_eq!(var(&pb, &mut pp), 200); // zig(100)
+    assert_eq!(var(&pb, &mut pp), 99); // zig(-50)
+    assert_eq!(pp, pb.len());
+    let tile = mvt::encode(&BTreeMap::from([
+        ("roads", vec![f]),
+        ("poi", vec![point]),
+    ]));
     let mut p = 0;
     assert_eq!(var(&tile, &mut p), 26);
     let n = var(&tile, &mut p);
-    assert_eq!(p + n as usize, tile.len());
+    assert!(p + n as usize <= tile.len());
     assert!(tile.windows(5).any(|w| w == b"roads"));
+    assert!(tile.windows(3).any(|w| w == b"poi"));
     assert!(tile.windows(2).any(|w| w == [120, 2]));
+    // Field 3 (type) varint 1 (POINT): tag = (3 << 3) | 0 = 24, value = 1.
+    assert!(tile.windows(2).any(|w| w == [24, 1]));
 }
 #[test]
 fn pmtiles_header_hilbert_dedup_and_leaf_limits() {
@@ -946,4 +964,274 @@ fn real_valhalla_pipeline() {
     )
     .unwrap();
     assert!(s.dir(id).join("manifest.json").exists());
+}
+#[test]
+fn render_emits_landuse_building_place_poi_and_builds_point_tiles() {
+    let mut d = Data {
+        ways: BTreeMap::new(),
+        nodes: BTreeMap::new(),
+        places: BTreeMap::new(),
+        relations: BTreeMap::new(),
+    };
+    for (id, p) in [
+        (1, [-1.390, 51.506]),
+        (2, [-1.389, 51.506]),
+        (3, [-1.389, 51.507]),
+        (4, [-1.390, 51.507]),
+        (5, [-1.392, 51.505]),
+        (6, [-1.391, 51.505]),
+        (7, [-1.391, 51.506]),
+        (8, [-1.392, 51.506]),
+        (9, [-1.395, 51.508]),
+        (10, [-1.385, 51.508]),
+    ] {
+        d.nodes.insert(id, p);
+    }
+    d.ways.insert(
+        100,
+        Way {
+            id: 100,
+            refs: vec![1, 2, 3, 4, 1],
+            tags: tags(&[("building", "yes")]),
+        },
+    );
+    d.ways.insert(
+        101,
+        Way {
+            id: 101,
+            refs: vec![5, 6, 7, 8, 5],
+            tags: tags(&[("landuse", "commercial")]),
+        },
+    );
+    d.ways.insert(
+        102,
+        Way {
+            id: 102,
+            refs: vec![9, 10],
+            tags: tags(&[("highway", "primary"), ("name", "Centre St")]),
+        },
+    );
+    d.places.insert(
+        200,
+        (
+            [-1.388, 51.5065],
+            tags(&[("place", "neighbourhood"), ("name", "Inglewood")]),
+        ),
+    );
+    d.places.insert(
+        201,
+        (
+            [-1.3885, 51.5068],
+            tags(&[("amenity", "cafe"), ("name", "Rosso")]),
+        ),
+    );
+    d.places.insert(
+        202,
+        (
+            [-1.3887, 51.5069],
+            tags(&[("tourism", "museum"), ("name", "Glenbow")]),
+        ),
+    );
+    // Unnamed POI / place should not be emitted.
+    d.places
+        .insert(203, ([-1.389, 51.5069], tags(&[("amenity", "bench")])));
+    let features = canopy_packserver::render::features(&d);
+    let bldg = features.iter().find(|f| f.layer == "building").unwrap();
+    assert_eq!(bldg.class, "yes");
+    assert_eq!(bldg.min_zoom, 14);
+    assert_eq!(bldg.geom_type, mvt::GeomType::Polygon);
+
+    let lu = features.iter().find(|f| f.layer == "landuse").unwrap();
+    assert_eq!(lu.class, "commercial");
+    assert_eq!(lu.min_zoom, 10);
+    assert_eq!(lu.geom_type, mvt::GeomType::Polygon);
+
+    let road = features.iter().find(|f| f.layer == "roads").unwrap();
+    assert_eq!(road.name, "Centre St");
+
+    let place = features.iter().find(|f| f.layer == "place").unwrap();
+    assert_eq!(place.class, "neighbourhood");
+    assert_eq!(place.name, "Inglewood");
+    assert_eq!(place.min_zoom, 5);
+    assert_eq!(place.geom_type, mvt::GeomType::Point);
+
+    let pois: Vec<_> = features.iter().filter(|f| f.layer == "poi").collect();
+    assert_eq!(pois.len(), 2);
+    assert!(pois.iter().all(|f| f.min_zoom == 14 && f.geom_type == mvt::GeomType::Point));
+    assert!(pois.iter().any(|f| f.class == "cafe" && f.name == "Rosso"));
+    assert!(pois.iter().any(|f| f.class == "museum" && f.name == "Glenbow"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let pmtiles_path = dir.path().join("map.pmtiles");
+    let count = canopy_packserver::tiles::build(
+        features,
+        &pmtiles_path,
+        5,
+        14,
+        [-1.4, 51.5, -1.38, 51.52],
+    )
+    .unwrap();
+    assert!(count > 0);
+    let b = fs::read(&pmtiles_path).unwrap();
+    assert_eq!(&b[..8], b"PMTiles\x03");
+}
+#[tokio::test]
+async fn incidents_auth_validation_bbox_ttl_and_capacity() {
+    let (_d, s, key) = state();
+    let app = api::router(s.clone());
+
+    // Unauthenticated requests are rejected with 401 + Connection: close.
+    for req in [
+        Request::get("/v1/incidents").body(Body::empty()).unwrap(),
+        Request::post("/v1/incidents")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"kind":"hazard","lat":51.5,"lon":-1.39}"#))
+            .unwrap(),
+    ] {
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers()["connection"], "close");
+    }
+
+    // Validation failures return 400 invalid_request.
+    for bad_body in [
+        r#"{"kind":"   ","lat":51.5,"lon":-1.39}"#,
+        r#"{"kind":"hazard","lat":91.0,"lon":-1.39}"#,
+        r#"{"kind":"hazard","lat":-91.0,"lon":-1.39}"#,
+        r#"{"kind":"hazard","lat":51.5,"lon":181.0}"#,
+        r#"{"kind":"hazard","lat":51.5,"lon":-181.0}"#,
+        r#"{"kind":"hazard","lat":"bad","lon":-1.39}"#,
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/incidents")
+                    .header("x-api-key", &key)
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_body}");
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_request");
+    }
+
+    // Create two incidents in different locations.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/incidents")
+                .header("x-api-key", &key)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"kind":"closure","lat":51.505,"lon":-1.395,"note":"Bridge out"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 8192).await.unwrap()).unwrap();
+    let list = v["incidents"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["kind"], "closure");
+    assert_eq!(list[0]["note"], "Bridge out");
+    assert!(list[0]["id"].as_str().unwrap().starts_with("inc_"));
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/incidents")
+                .header("x-api-key", &key)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"kind":"police","lat":10.0,"lon":20.0}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // GET all incidents returns both.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/incidents")
+                .header("x-api-key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(v["incidents"].as_array().unwrap().len(), 2);
+
+    // GET with ?bbox=w,s,e,n filters spatially.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/incidents?bbox=-2.0,51.0,-1.0,52.0")
+                .header("x-api-key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 8192).await.unwrap()).unwrap();
+    let filtered = v["incidents"].as_array().unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["kind"], "closure");
+
+    // Malformed bbox returns 400 invalid_request.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/incidents?bbox=1,2,3")
+                .header("x-api-key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Expired incident (> 2700s) decays and is pruned on GET.
+    if let Some(expired_time) = Instant::now().checked_sub(Duration::from_secs(jobs::INCIDENT_TTL_SECS + 1)) {
+        {
+            let mut guard = s.incidents.lock().unwrap();
+            guard[0].created = expired_time;
+        }
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/incidents")
+                    .header("x-api-key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(v["incidents"].as_array().unwrap().len(), 1);
+        assert_eq!(v["incidents"][0]["kind"], "police");
+    }
+
+    // Store caps at 500 entries, keeping newest.
+    s.incidents.lock().unwrap().clear();
+    for i in 0..510 {
+        s.add_incident(format!("k{i}"), 0.0, 0.0, None);
+    }
+    let active = s.list_incidents(None);
+    assert_eq!(active.len(), jobs::INCIDENT_MAX_ENTRIES);
+    assert_eq!(active[0].kind, "k509");
+    assert_eq!(active[499].kind, "k10");
 }

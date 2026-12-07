@@ -24,10 +24,11 @@ import {
   alternateRoutesToGeoJSON,
   locationToGeoJSON,
   pinToGeoJSON,
+  savedPinsToGeoJSON,
   type OverlayInputs,
 } from '../src/map/overlays';
 import type { Map as MLMap } from 'maplibre-gl';
-import { haversineM, type LatLng } from '../src/geo';
+import { bearing, haversineM, type LatLng } from '../src/geo';
 
 const OVERLAY_IDS = [
   'canopy-route',
@@ -39,6 +40,7 @@ const OVERLAY_IDS = [
   'canopy-origin',
   'canopy-destination',
   'canopy-pin',
+  'canopy-saved',
   'canopy-location',
 ];
 
@@ -208,6 +210,27 @@ describe('applyOverlays skips unchanged data', () => {
     applyOverlays(map, props({ route, selectedPin: null }));
     expect(calls.get('canopy-pin')).toBe(3);
   });
+
+  it('skips unchanged savedPins and re-sends only canopy-saved on change', () => {
+    const { map, calls } = stubMap();
+    applyOverlays(map, props({ route, savedPins: [{ pos: A, label: 'Home', listId: 'fav' }] }));
+    applyOverlays(map, props({ route, savedPins: [{ pos: [...A], label: 'Home', listId: 'fav' }] }));
+    expect(calls.get('canopy-saved')).toBe(1);
+    expect(calls.get('canopy-route')).toBe(1);
+    applyOverlays(map, props({ route, savedPins: [{ pos: B, label: 'Work' }] }));
+    expect(calls.get('canopy-saved')).toBe(2);
+    expect(calls.get('canopy-route')).toBe(1);
+  });
+
+  it('re-sends canopy-location when locationHeading changes and skips when unchanged', () => {
+    const { map, calls } = stubMap();
+    applyOverlays(map, props({ location: A, locationHeading: 90 }));
+    applyOverlays(map, props({ location: A, locationHeading: 90 }));
+    expect(calls.get('canopy-location')).toBe(1);
+    applyOverlays(map, props({ location: A, locationHeading: 180 }));
+    expect(calls.get('canopy-location')).toBe(2);
+    expect(calls.get('canopy-route')).toBe(1);
+  });
 });
 
 describe('alternateRoutesToGeoJSON', () => {
@@ -296,5 +319,53 @@ describe('locationToGeoJSON — metre-scaled accuracy ring', () => {
     expect(locationToGeoJSON(A, -10).features).toHaveLength(1);
     expect(locationToGeoJSON(A, Number.NaN).features).toHaveLength(1);
     expect(accuracyCircleRing(A, 30, 16)).toHaveLength(17);
+  });
+});
+
+describe('locationToGeoJSON — directional heading cone', () => {
+  it('emits a Polygon with role=heading pointing along heading when finite', () => {
+    const fc = locationToGeoJSON(A, 25, 90);
+    expect(fc.features).toHaveLength(3);
+    expect(fc.features[0].properties).toEqual({ accuracy: 25 });
+    const headingFeat = fc.features.find((f) => f.properties?.role === 'heading');
+    expect(headingFeat).toBeDefined();
+    expect(headingFeat?.geometry.type).toBe('Polygon');
+    const ring = (headingFeat?.geometry as GeoJSON.Polygon).coordinates[0];
+    expect(ring[0]).toEqual(ring[ring.length - 1]);
+    // Tip point (index 2) is east of center when heading is 90°
+    const tipBearing = bearing(A, ring[2]);
+    expect(tipBearing).toBeCloseTo(90, 0);
+  });
+
+  it('omits the heading cone when heading is null, undefined, or non-finite', () => {
+    expect(locationToGeoJSON(A, null, null).features).toHaveLength(1);
+    expect(locationToGeoJSON(A, null, Number.NaN).features).toHaveLength(1);
+    expect(locationToGeoJSON(A, null, Number.POSITIVE_INFINITY).features).toHaveLength(1);
+  });
+});
+
+describe('savedPinsToGeoJSON', () => {
+  it('returns an empty FeatureCollection for null, undefined, or empty input', () => {
+    expect(savedPinsToGeoJSON(null)).toEqual({ type: 'FeatureCollection', features: [] });
+    expect(savedPinsToGeoJSON(undefined)).toEqual({ type: 'FeatureCollection', features: [] });
+    expect(savedPinsToGeoJSON([])).toEqual({ type: 'FeatureCollection', features: [] });
+  });
+
+  it('emits Point features with label and optional listId', () => {
+    const fc = savedPinsToGeoJSON([
+      { pos: A, label: 'Home', listId: 'fav' },
+      { pos: B, label: 'Work' },
+    ]);
+    expect(fc.features).toHaveLength(2);
+    expect(fc.features[0]).toEqual({
+      type: 'Feature',
+      properties: { label: 'Home', listId: 'fav' },
+      geometry: { type: 'Point', coordinates: A },
+    });
+    expect(fc.features[1]).toEqual({
+      type: 'Feature',
+      properties: { label: 'Work' },
+      geometry: { type: 'Point', coordinates: B },
+    });
   });
 });

@@ -46,6 +46,12 @@ describe('the offline style is accepted by the validator the runtime runs', () =
   it('declares no sprite either', () => {
     expect('sprite' in spec).toBe(false);
   });
+
+  it('also omits glyphs and passes validation in day mode', () => {
+    const daySpec = offlineStyleSpec(navOverlays('day'), undefined, { theme: 'day' });
+    expect('glyphs' in daySpec).toBe(false);
+    expect(validateStyleMin(daySpec as never)).toEqual([]);
+  });
 });
 
 describe('the offline style fetches nothing', () => {

@@ -10,6 +10,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -17,6 +19,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -35,7 +38,11 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
 
     private String pendingGeoUrl = null;
+    private String pendingInsetsJs = null;
     private boolean webViewPageLoaded = false;
+    private CanopyAudioHelper audioHelper;
+    private final NavForegroundService.LocationCallback navLocationCallback =
+            (lat, lon, heading, speed, accuracy, ts) -> dispatchNativeLocation(lat, lon, heading, speed, accuracy, ts);
 
     public final class CanopyBridge {
         @JavascriptInterface
@@ -61,12 +68,40 @@ public class MainActivity extends BridgeActivity {
                 moveTaskToBack(true);
             });
         }
+
+        @JavascriptInterface
+        public void startNavService(final String title, final String body) {
+            NavForegroundService.start(getApplicationContext(), title, body);
+        }
+
+        @JavascriptInterface
+        public void updateNavNotification(final String title, final String body) {
+            NavForegroundService.update(getApplicationContext(), title, body);
+        }
+
+        @JavascriptInterface
+        public void stopNavService() {
+            NavForegroundService.stop(getApplicationContext());
+        }
+
+        @JavascriptInterface
+        public boolean requestAudioFocus(final boolean sco) {
+            return audioHelper != null && audioHelper.requestAudioFocus(sco);
+        }
+
+        @JavascriptInterface
+        public void abandonAudioFocus() {
+            if (audioHelper != null) {
+                audioHelper.abandonAudioFocus();
+            }
+        }
     }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(PackFilesPlugin.class);
         super.onCreate(savedInstanceState);
+        audioHelper = new CanopyAudioHelper(getApplicationContext());
         applyImmersiveMode();
 
         if (getBridge() != null) {
@@ -78,6 +113,9 @@ public class MainActivity extends BridgeActivity {
                 @Override
                 public void onPageLoaded(WebView webView) {
                     webViewPageLoaded = true;
+                    if (pendingInsetsJs != null) {
+                        webView.evaluateJavascript(pendingInsetsJs, null);
+                    }
                     if (pendingGeoUrl != null) {
                         dispatchGeoUrl(webView, pendingGeoUrl);
                         pendingGeoUrl = null;
@@ -85,6 +123,9 @@ public class MainActivity extends BridgeActivity {
                 }
             });
         }
+
+        attachWindowInsetsBridge();
+        NavForegroundService.addLocationCallback(navLocationCallback);
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -110,6 +151,82 @@ public class MainActivity extends BridgeActivity {
         });
 
         handleGeoIntent(getIntent());
+    }
+
+    @Override
+    public void onDestroy() {
+        NavForegroundService.removeLocationCallback(navLocationCallback);
+        if (audioHelper != null) {
+            audioHelper.abandonAudioFocus();
+        }
+        super.onDestroy();
+    }
+
+    private void attachWindowInsetsBridge() {
+        if (getWindow() == null) {
+            return;
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(getWindow().getDecorView(), (view, windowInsets) -> {
+            Insets insets = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.systemBars());
+            float density = getResources().getDisplayMetrics().density;
+            if (density <= 0f) {
+                density = 1f;
+            }
+            int top = Math.round(insets.top / density);
+            int right = Math.round(insets.right / density);
+            int bottom = Math.round(insets.bottom / density);
+            int left = Math.round(insets.left / density);
+
+            String js = "document.documentElement.style.setProperty('--inset-top','" + top + "px');"
+                    + "document.documentElement.style.setProperty('--inset-right','" + right + "px');"
+                    + "document.documentElement.style.setProperty('--inset-bottom','" + bottom + "px');"
+                    + "document.documentElement.style.setProperty('--inset-left','" + left + "px');";
+            pendingInsetsJs = js;
+
+            if (!isFinishing() && !isDestroyed() && webViewPageLoaded && getBridge() != null) {
+                WebView webView = getBridge().getWebView();
+                if (webView != null) {
+                    webView.evaluateJavascript(js, null);
+                }
+            }
+            return ViewCompat.onApplyWindowInsets(view, windowInsets);
+        });
+        ViewCompat.requestApplyInsets(getWindow().getDecorView());
+    }
+
+    private void dispatchNativeLocation(
+            final double lat,
+            final double lon,
+            final float heading,
+            final float speed,
+            final float accuracy,
+            final long ts) {
+        if (!Double.isFinite(lat) || !Double.isFinite(lon)) {
+            return;
+        }
+        final JSONObject detail = new JSONObject();
+        try {
+            detail.put("lat", lat);
+            detail.put("lon", lon);
+            detail.put("heading", Float.isFinite(heading) ? heading : 0.0);
+            detail.put("speed", Float.isFinite(speed) ? speed : 0.0);
+            detail.put("accuracy", Float.isFinite(accuracy) ? accuracy : 0.0);
+            detail.put("ts", ts);
+        } catch (JSONException e) {
+            return;
+        }
+        final String js = "window.dispatchEvent(new CustomEvent('canopy:location', { detail: "
+                + detail.toString() + " }));";
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || !webViewPageLoaded || getBridge() == null) {
+                return;
+            }
+            WebView webView = getBridge().getWebView();
+            if (webView != null) {
+                webView.evaluateJavascript(js, null);
+            }
+        });
     }
 
     @Override

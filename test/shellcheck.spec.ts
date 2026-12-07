@@ -196,4 +196,9 @@ describe('the fetch handler consults the check before caching', () => {
     // is the case the worker exists for, and it must survive the change.
     expect(sw).toMatch(/has not been opened on this device yet/);
   });
+
+  it('guards CACHE_TTS writes to /tts/ paths and rejects text/html responses', () => {
+    expect(sw).toMatch(/target\.pathname\.includes\('\/tts\/'\)/);
+    expect(sw).toMatch(/!ct\.includes\('text\/html'\)/);
+  });
 });

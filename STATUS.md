@@ -5,7 +5,7 @@ with **fully offline OpenStreetMap routing**.
 
 **Stack:** Capacitor + React 19 + TypeScript + Vite + MapLibre GL
 **Repo:** https://github.com/IamCoder18/canopy-nav
-**Latest release:** v1.5.0 (APK attached). The work in it — including the offline
+**Latest release:** v1.6.0 (APK attached). The work in it — including the offline
 Valhalla engine (§17) and the packserver program (§19) — is recorded below, pass by pass:
 
 - **§3.17–3.18** — §3.17 closes the ETA gap this document once called the most dangerous
@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1730 unit tests across 94 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1841 unit tests across 99 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,7 +199,7 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1730 passing**, 94 files |
+| Unit tests | `npm test` | **1841 passing**, 99 files |
 | End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **94 files, 1730 tests**. The previous
+retyped by hand. The table is the complete set: **99 files, 1841 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -289,8 +289,8 @@ it reports 47; count its own `it(` calls and there are 13. `13 + 34 = 47`.
 
 This was established by subtraction rather than assumed, and the table carries the number
 the audit compares against — the **run's** count, not the file's own. The consequence is
-that **the 1730 total double-counts contrast's 34 tests**: 1696 distinct test cases are
-declared across 94 files. Both figures are recorded rather than reconciled by lowering the
+that **the 1841 total double-counts contrast's 34 tests**: 1807 distinct test cases are
+declared across 99 files. Both figures are recorded rather than reconciled by lowering the
 total, because `tools/status-audit.mjs` checks the sum a run reports and a "corrected"
 total would fail it for the right reason on the wrong number.
 
@@ -323,8 +323,8 @@ reading it.
 |---|---|---|
 | `geo.spec.ts` | 89 | polyline codec and every refusal case, haversine, bearing, formatting boundaries, `simplify`, `snapToPolyline`, and the camera geometry: windowed `headingAlong`, `lookAheadMetres`, `lookAheadAlongRoute` (many-vertex solve and clamp-at-the-end) |
 | `regions.spec.ts` | 66 | `RegionLibrary`, bbox helpers, `catalogFor`, `searchAll` ranking (house-number parity with single-region search, and the two-term distance bias), `bestFor`, cross-region routing |
-| `providers.spec.ts` | 54 | provider chain, fallback, `requiresKey`, 4xx handling, `localToRoute` bbox reduction, and the two offline sources as separate providers: the pack engine's own row, the skip when no pack is installed, the walk to the map engine, and the combined failure headline (§17.7) |
-| `valhalla.spec.ts` | 46 | request body, headers, response parsing, multi-leg, unit normalisation, a response missing what it needs |
+| `providers.spec.ts` | 57 | provider chain, fallback, `requiresKey`, 4xx handling, `localToRoute` bbox reduction, and the two offline sources as separate providers: the pack engine's own row, the skip when no pack is installed, the walk to the map engine, and the combined failure headline (§17.7) |
+| `valhalla.spec.ts` | 56 | request body, headers, response parsing, multi-leg, unit normalisation, a response missing what it needs |
 | `engines.spec.ts` | 42 | engine selection policy, plan ordering across both offline sources, per-source readiness and probe reasons, the attempt trace, strict mode |
 | `valhalla-local.spec.ts` | 13 | the offline Valhalla engine itself: the WASM engine over the committed fixture pack — real maneuvers, units, failure sentences, **parity with the in-app A\* on the same map**, packs partitioned from one build, one storage read per tile |
 | `valhalla-tar.spec.ts` | 10 | pack tar indexing against three independent shapes: GNU tar's real archive, a hand-rolled ustar writer, and PAX/prefix/truncation edge cases |
@@ -337,32 +337,32 @@ reading it.
 | `engine.spec.ts` | 35 | OSM parsing, graph construction, one-ways, A\* route quality, geometry continuity, index isolation and keying, and that `buildDataset` consumes its inputs |
 | `contrast.spec.ts` | 34 | every ink token against every dark surface, printed as a table |
 | `stream.spec.ts` | 30 | streaming XML parse ≡ whole-file parse across chunk sizes, incl. 1-char and seeded fuzz |
-| `geocode.spec.ts` | 33 | throttle serialisation and 1 req/s spacing, viewbox, place mapping, and cancellation: a superseded request never reaches the network, an in-flight one aborts as `AbortError`, and a dead server still reads as a deadline (§18.4) |
-| `search-match.spec.ts` | 34 | the search matcher (§18): fold/abbreviation/fuzzy primitives, the tier identities, house numbers, index caching, brute-force parity of candidate generation against the matcher, order-independent results, `suggestName` |
+| `geocode.spec.ts` | 35 | throttle serialisation and 1 req/s spacing, viewbox, place mapping, and cancellation: a superseded request never reaches the network, an in-flight one aborts as `AbortError`, and a dead server still reads as a deadline (§18.4) |
+| `search-match.spec.ts` | 40 | the search matcher (§18): fold/abbreviation/fuzzy primitives, the tier identities, house numbers, index caching, brute-force parity of candidate generation against the matcher, order-independent results, `suggestName` |
 | `search-merge.spec.ts` | 19 | cross-source ranking (§18.3): one score scale for offline/online/saved, dedupe by canonical label and by place, saved-place boost, the continent-beats-street regression, and word-boundary highlight ranges |
 | `search-perf.spec.ts` | 3 | search performance measured, not claimed (§18.2): index built once per 60k-name gazetteer, queries in milliseconds, the everything-matches worst case |
 | `progress.spec.ts` | 29 | the three ETA properties as properties: monotone, never zero before arrival, last-good-kept |
-| `settings.spec.ts` | 29 | every setting round-trips, a malformed endpoint is not "Ready", quota failures reported |
+| `settings.spec.ts` | 50 | every setting round-trips, a malformed endpoint is not "Ready", quota failures reported |
 | `audit-regressions.spec.ts` | 35 | source-level guards for the §10/§11 defects, each verified to fail when reintroduced, the multi-zoom basemap shape, and the map-boot ordering and deadline pins |
 | `xmlentities.spec.ts` | 24 | entity expansion structurally impossible; hostile documents terminate |
 | `reroute.spec.ts` | 23 | off-route confirmation window, storm guards, backoff growth, tracker reset semantics, banner content |
 | `persist.spec.ts` | 22 | typed-array round-trip, quota errors, corrupt records, rehydration |
 | `staleposition.spec.ts` | 21 | the stale-position guard, and the driver-moving-away case it used to refuse (§13.4) |
 | `errorboundary.spec.ts` | 20 | a render throw shows a recovery card rather than a blank screen |
-| `mapstyle.spec.ts` | 23 | offline style LOD: every line layer has a low-zoom floor, arterials branch on class |
+| `mapstyle.spec.ts` | 28 | offline style LOD: every line layer has a low-zoom floor, arterials branch on class |
 | `requests.spec.ts` | 19 | `RequestGate`: supersession, cancellation, and that an abandoned request writes nothing |
-| `shellcheck.spec.ts` | 18 | the service worker's shell predicate, and that the fetch handler consults it |
+| `shellcheck.spec.ts` | 19 | the service worker's shell predicate, and that the fetch handler consults it |
 | `import.spec.ts` | 24 | a bad file is refused and never replaces a working map, that the memory guard gates the import and `forceMemory` overrides it, and that the engine's stage names map onto the pipeline steps the import screen draws |
 | `navigation.spec.ts` | 17 | off-route detection, speed-scaled thresholds, traffic verdicts |
 | `audio-pcm.spec.ts` | 11 | levels, fades, gap joins and silence trimming — the numbers behind "too loud", "too quiet" and "a click at the seam", plus the pitch estimator (which reported this engine's own 659 Hz chime as 329 Hz until it was taught to prefer the shortest period) |
 | `audio-pitch.spec.ts` | 9 | WSOLA pitch shifting on synthetic signals where the true answer is known exactly: ±N semitones moves the pitch by N, the duration is held while the pace moves, and the useful range is a clamp rather than a suggestion |
-| `audio-sink.spec.ts` | 7 | the playback queue on a stubbed `AudioContext`: scheduling on the audio clock (a clause synthesized late joins now rather than replaying history), the gap asked for and no more, a fade instead of a cut, one handle stopping one piece, and `resume` only when there is something to resume |
+| `audio-sink.spec.ts` | 11 | the playback queue on a stubbed `AudioContext`: scheduling on the audio clock (a clause synthesized late joins now rather than replaying history), the gap asked for and no more, a fade instead of a cut, one handle stopping one piece, and `resume` only when there is something to resume |
 | `audio-earcons.spec.ts` | 8 | the chimes at the sample level: the notes are the notes (measured), decay like struck things, start and end silent, never clip, and none of them renders the same as another |
 | `audio-host.spec.ts` | 8 | the window between Start and a loaded model: the first prompt of a trip is held rather than refused, a newer prompt supersedes rather than queues behind it, a failed load takes the capability away *visibly*, and nothing speaks after a cancel |
-| `prompts.spec.ts` | 11 | what a prompt says, from the one source both callers use: the banded distance in the sentence, the "now" form at 20 m keyed apart from its distance refresh, fresh-vs-refresh handling, and `stepPrompts` covering exactly the set the guidance effect will ask for |
+| `prompts.spec.ts` | 19 | what a prompt says, from the one source both callers use: the banded distance in the sentence, the "now" form at 20 m keyed apart from its distance refresh, fresh-vs-refresh handling, and `stepPrompts` covering exactly the set the guidance effect will ask for |
 | `tts-normalize.spec.ts` | 26 | guidance text to speakable text: "300 m" → "300 meters" and "1 km" → "1 kilometer", "N Main St" → "North Main Street" while "St Louis" is left alone, and clause splitting that keeps punctuation with its clause |
 | `tts-emotion.spec.ts` | 8 | the emotion profiles as numbers: urgent is faster, louder and higher than calm with clauses run tighter, warm is slower and softer than neutral, every knob inside the range the DSP honours, and one cache key per feeling |
-| `tts-engine.spec.ts` | 20 | orchestration over a counted fake synthesizer: clause order and the breath between them, the cache (one synthesis per sentence, ever), priming that pays for itself, cancellation whose handlers never fire, and every error mapped to the code the policy reasons about |
+| `tts-engine.spec.ts` | 21 | orchestration over a counted fake synthesizer: clause order and the breath between them, the cache (one synthesis per sentence, ever), priming that pays for itself, cancellation whose handlers never fire, and every error mapped to the code the policy reasons about |
 | `tts-real.spec.ts` | 16 | the real 88 MB model on real audio: a golden recording pinned to Kokoro's own reference implementation (the test that would have caught the tokenizer that dropped the space after a comma), the emotions measured as duration/loudness/pitch on real speech, the reference token ids, determinism, and an RTF gate |
 | `voice.spec.ts` | 19 | the policy of a voice that talks to a driver, against an engine that throws, errors late and lies: the key released on failure so an instruction is retried rather than swallowed, the one-deep queue that keeps a distance refresh from cutting a sentence in half, the first prompt of a trip held while the engine comes up, and an engine death that takes the claim away as well as the speech |
 | `serve.spec.ts` | 16 | test-server path containment and no side effects on import |
@@ -389,12 +389,12 @@ reading it.
 | `memory.spec.ts` | 8 | the memory gate: the boxed node map measured against the same 229 B/node the guard uses, plus the structural properties that keep the file out of memory |
 | `worker-crop.spec.ts` | 6 | the crop across all three seams: `engine.ts`'s postMessage, both of the worker's PBF paths, and the reader's filter — driven through the worker's real `onmessage` handler, with a `Worker` stub for the message |
 | `pbf.spec.ts` | 28 | PBF vs XML parser equivalence on a hand-built file and the whole fixture; **the streaming reader** against the whole-file one at every chunk size, starvation, bounded read-ahead, and the same corrupt inputs |
-| `theme.spec.ts` | 13 | `theme.ts` ↔ `styles.css` token-name agreement, fallbacks present, no bare literals |
+| `theme.spec.ts` | 67 | `theme.ts` ↔ `styles.css` token-name agreement, fallbacks present, no bare literals |
 | `importguard.spec.ts` | 25 | the import memory guard: pinned constants, three outcomes, the ratio-1 boundary, an assumed budget is never unlimited, monotonicity across the whole size range, and a refusal that names a way out (§15.2) |
 | `basemapcache.spec.ts` | 14 | the offline basemap LRU: several zooms resident, zoom-independent layers built once, eviction order, dataset isolation (§15.4) |
 | `reroute-strict.spec.ts` | 9 | strict mode bounds the plan rather than aborting it |
-| `styletiles.spec.ts` | 9 | tile-style order-comparison guard: the actual shield filter, idempotency |
-| `mapoverlays.spec.ts` | 9 | the overlay writer's change detection: unchanged data is never re-sent to the render worker, a fix touches only the puck, a reroute only the route, a style swap re-fills |
+| `styletiles.spec.ts` | 14 | tile-style order-comparison guard: the actual shield filter, idempotency |
+| `mapoverlays.spec.ts` | 27 | the overlay writer's change detection: unchanged data is never re-sent to the render worker, a fix touches only the puck, a reroute only the route, a style swap re-fills |
 | `mapboot.spec.ts` | 15 | the map's style boot: a style is ready when the map announces it **or already is** — the identical-style `setStyle` that fires no event at all and left the map permanently without route, destination and puck — handlers armed before `setStyle`, disposal of an abandoned boot, and a tile-style fetch that gives up on hung headers or a hung body so a dead network draws the offline map rather than nothing |
 | `basemap.spec.ts` | 6 | a basemap substitution is reported rather than silent |
 | `astar-admissible.spec.ts` | 6 | A\*'s heuristic is admissible: the returned route is the cheapest by **time**, checked against Dijkstra on the real fixture |
@@ -409,12 +409,17 @@ reading it.
 | `app-render.spec.ts` | 4 | `App` renders; the root landmark is labelled and names the current screen |
 | `icons.spec.ts` | 4 | every maneuver kind renders distinct geometry |
 | `status-audit.spec.ts` | 23 | STATUS.md checked by mutating it: a stale figure in every place one is stated, a dead anchor, a wrong `×`, and the limit — it cannot read a claim for truth |
-| `offlinestyle.spec.ts` | 5 | the offline style is accepted by MapLibre's own validator and names nothing to fetch — one validation error is a style `_load` never applies, which is a map that draws nothing (§14.24) |
-| `maneuver.spec.ts` | 6 | Valhalla maneuver helpers: exit shields, highway signposts (`exit_to_elements`), and verbal pre-transition instructions |
+| `offlinestyle.spec.ts` | 6 | the offline style is accepted by MapLibre's own validator and names nothing to fetch — one validation error is a style `_load` never applies, which is a map that draws nothing (§14.24) |
+| `maneuver.spec.ts` | 10 | Valhalla maneuver helpers: exit shields, highway signposts (`exit_to_elements`), and verbal pre-transition instructions |
 | `map-longpress.spec.ts` | 6 | map long-press gesture: mouse + single-finger touch, drag/multi-touch cancellation, listener cleanup |
 | `bundle-progress.spec.ts` | 2 | monotonic `0..100%` stage progress across `unpackBundle` and `importBundle` |
-| `geouri.spec.ts` | 12 | `geo:` intent URI parser: coordinates, zoom, labels, queries, fragments, and bounds validation |
-| `reverse-offline.spec.ts` | 6 | offline spatial nearest-feature reverse geocoder over loaded gazetteers |
+| `geouri.spec.ts` | 10 | `geo:` intent URI parser: coordinates, zoom, labels, queries, fragments, and bounds validation |
+| `reverse-offline.spec.ts` | 7 | offline spatial nearest-feature reverse geocoder over loaded gazetteers |
+| `bundle-update.spec.ts` | 7 | canonical region keys, atomic replacement of superseded bundles, and update availability detection |
+| `incidents.spec.ts` | 5 | TTL-decaying incident pruning, coordinate validation, and packserver `/v1/incidents` sync |
+| `location.spec.ts` | 1 | native `canopy:location` foreground service event listener and cleanup |
+| `pluscode.spec.ts` | 4 | Open Location Code (Plus Code) full and short-code decoding |
+| `traffic.spec.ts` | 6 | maneuver speed-ratio traffic estimation and non-overlapping segment binning |
 
 Browser gates, measured the same way:
 
@@ -1814,21 +1819,21 @@ checked. Treat this table as a snapshot with a date, not a fact.
 
 ```
 src/
-  App.tsx 5478  screens, navigation state, focus + announcements,
+  App.tsx 4717  screens, navigation state, focus + announcements,
                                 keyboard shortcuts, request gates, Home/Work places
   textscale.ts            252  detects the platform's font scale, whichever way it is applied (§12.7, §14.8)
   shellcheck.ts            77  is this document the app? (the service worker's guard)
-  sw.ts                   272  offline shell service worker
+  sw.ts                   336  offline shell service worker
   errors.ts                54  describeError: a message for any thrown value
-  settings.ts             600  typed, validated, quota-safe persistence,
+  settings.ts             898  typed, validated, quota-safe persistence,
                                 + the pack-server list model with legacy migration (§19)
-  theme.ts 423  AAOS design tokens (colour, type, layout, shape)
+  theme.ts 478  AAOS design tokens (colour, type, layout, shape)
   icons.tsx               430  29 maneuver kinds + system icons, hand-drawn SVG
   geo.ts                  688  polyline codec, haversine, formatting, snapping,
                                 + snapAlong (metres along a line) and vertexAt,
                                 + headingAlong and lookAheadMetres (camera geometry),
                                 + lookAheadAlongRoute over a cached cumulative table
-  styles.css 3921  layout, insets, responsive rules
+  styles.css 4283  layout, insets, responsive rules
 
   osm/
     engine.worker.ts     1268  parse (whole + streaming) -> graph -> index -> gazetteer, + A*
@@ -1849,10 +1854,10 @@ src/
     search/results.ts   182  the result row: types, cross-source merge, dedupe,
                               + highlight ranges (word-boundary, abbrev-aware)
     search/fuzzy.ts      57  tolerance policy and bounded OSA edit distance
-    search/gaz.ts       424  the token index + tiered ranking + house numbers,
+    search/gaz.ts       497  the token index + tiered ranking + house numbers,
                               + suggestName ("did you mean") for the zero-result path
     search/merge.ts      61  online and saved hits scored on the shared scale
-    search/all.ts        65  the one matcher, looped over every region
+    search/all.ts        66  the one matcher, looped over every region
     search/types.ts      16  the Photon type vocabulary + admin-context rows (§19)
 
   audio/               the sound engine (§20): an on-device neural voice,
@@ -1861,7 +1866,7 @@ src/
     audio/host.ts       296  the browser host: model loading, AudioContext,
                               and the facade that holds a prompt while the
                               model is still parsing
-    audio/sink.ts       286  the playback queue: gapless clauses, fade-not-cut
+    audio/sink.ts       358  the playback queue: gapless clauses, fade-not-cut
                               interruption, and the analyser that says whether
                               anything actually came out
     audio/pitch.ts      179  WSOLA pitch shifting — emotion without changing
@@ -1889,7 +1894,7 @@ src/
     audio/ort-web.d.ts   12  types for the runtime's WebGPU entry point
 
   nav/
-    valhalla.ts 722  Valhalla /route client, response validation,
+    valhalla.ts 727  Valhalla /route client, response validation,
                               + the trip parser and request body shared with the
                                 offline engine (one route shape, one set of sentences)
     valhalla-local/         the offline Valhalla engine: WASM over routing packs (§17)
@@ -1904,7 +1909,7 @@ src/
       protocol.ts           20  mount/route/dispose messages
     reroute.ts            415  reroute policy: when to act, backoff, banner,
                                         and why a refusal keeps saying why (§14.10)
-    providers.ts 580  provider chain, attempt trace, connectivity,
+    providers.ts 588  provider chain, attempt trace, connectivity,
                               + the two offline sources as separate providers (§17.7)
     requests.ts           107  RequestGate: one live route request at a time
     chrome.ts             121  the bottom sheet's measured height, as --nav-h
@@ -1912,12 +1917,12 @@ src/
     engines.ts 295  engine selection, readiness, provenance,
                               + per-source readiness (pack vs map) and the
                                 turn-by-turn capability on the provider table
-    geocode.ts            277  Nominatim client, 1 req/s throttle, cancellable (§18.4)
-    location.ts           257  device/browser/simulated location
+    geocode.ts            325  Nominatim client, 1 req/s throttle, cancellable (§18.4)
+    location.ts           287  device/browser/simulated location
     offroute.ts           120  deviation detection primitives, reroute origin
     progress.ts           126  ETA policy: monotone, never zero, keep last good
     maneuver.ts           163  Valhalla maneuver codes -> icons
-    traffic.ts            163  fastest-of-N-alternates traffic verdict
+    traffic.ts            204  fastest-of-N-alternates traffic verdict
     prompts.ts            171  what a prompt says — one source for the guidance
                                 effect and the pre-synthesis pass, so primed
                                 prompts are the prompts that are spoken (§20)
@@ -1928,11 +1933,11 @@ src/
                                 injected (`setSpeechEngine`) (§16, §20)
 
   map/
-    MapView.tsx 813  MapLibre view, follow/fit/flat camera, tile/offline style switch
+    MapView.tsx 857  MapLibre view, follow/fit/flat camera, tile/offline style switch
     followGlide.ts 220  the follow camera's rAF glide loop: one writer, retarget-not-restart, zoom hold, centre/bearing/pitch/zoom eased to the target
     followZoom.ts 197  the follow camera's zoom policy: seconds of driving ahead solved from the fix's speed against the live projection, and the driver's own zoom as a decaying bias — no road class anywhere
-    overlays.ts 406  overlay sources: change-detecting setData, basemap LRU
-    style.ts 775  Google palette, tile remap, offline LOD style,
+    overlays.ts 465  overlay sources: change-detecting setData, basemap LRU
+    style.ts 996  Google palette, tile remap, offline LOD style,
                                 + STYLE_TIMEOUT_MS: the tile-style fetch gives up (§14.27)
     adoptStyle.ts        105  adopt a style and know when it is live — armed before
                                 setStyle, ready on the zero-event identical-style diff (§14.27)
@@ -1945,22 +1950,22 @@ src/
     packstore.ts          155  routing-pack persistence (its own database, its own failure policy)
     store.ts              594  RegionLibrary singleton, per-region workers, memory gate,
                               + pack import/restore and the engine mount lifecycle
-    service.ts           393  packserver client: URL/key validation, health check,
+    service.ts           535  packserver client: URL/key validation, health check,
                               upload/download progress with rate+ETA, poll,
                               /v1/me key validation and /v1/builds listing (§19)
-    bundle.ts            241  verified bundle ingest: streaming tar, sha256, route stores (§19)
+    bundle.ts            285  verified bundle ingest: streaming tar, sha256, route stores (§19)
     bundlestore.ts        22  bundle-manifest records (its own IDB database)
-    artifactstore.ts      56  random-access artifacts: OPFS / Android private files (§19)
+    artifactstore.ts      97  random-access artifacts: OPFS / Android private files (§19)
     packservers.ts        58  the configured server list as screen state (§19)
     PackSetup.tsx        317  pack server setup: address -> health -> key -> validate,
                               the manager list and the server picker (§19)
     CreatePackFlow.tsx   409  create-a-pack wizard: guided setup, upload -> build ->
                               download -> install with full progress (§19)
-    ImportPackView.tsx   263  import-a-pack: local pack files + server build browse
+    ImportPackView.tsx   388  import-a-pack: local pack files + server build browse
                               and retrieve-by-id installs (§19)
     PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1730 unit tests, 94 files
+test/            1841 unit tests, 99 files
 test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
@@ -2502,7 +2507,7 @@ three cold-start console warnings (§3.15).
 npm install
 npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1730 unit tests
+npm test             # 1841 unit tests
 npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle
@@ -5614,7 +5619,7 @@ fake map, abort-aware fake fetches — no DOM, no MapLibre, no network), and the
 readiness assertions were each shown red against the old behaviour before the fix
 was restored. `test/audit-regressions.spec.ts` pins the wiring: adoption goes
 through `adoptStyle`, handlers before `setStyle`, the fetch carries its abort.
-`npx vitest run` 1730 passing across 94 files, `npx tsc --noEmit` clean, lint 0
+`npx vitest run` 1841 passing across 99 files, `npx tsc --noEmit` clean, lint 0
 errors, `tools/status-audit.mjs` green.
 
 ## 15. The roadmap

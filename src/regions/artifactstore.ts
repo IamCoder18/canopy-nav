@@ -2,8 +2,49 @@
  * Android. The native bridge reads *ranges*, never base64-encodes a province. */
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
-const ranges = registerPlugin<{ readRange(o: { path: string; offset: number; length: number }): Promise<{ data: string }> }>('PackFiles');
+export interface PackFilesPlugin {
+  readRange(o: { path: string; offset: number; length: number }): Promise<{ data: string }>;
+  getFreeSpace(): Promise<{ bytes: number }>;
+  downloadToFile(o: {
+    url: string;
+    path: string;
+    headers?: Record<string, string>;
+  }): Promise<{ bytes: number }>;
+}
+const ranges = registerPlugin<PackFilesPlugin>('PackFiles');
 const native = () => Capacitor.isNativePlatform();
+
+/** Free disk bytes available in app-private storage on native, or `null` on web. */
+export async function getNativeFreeSpace(): Promise<number | null> {
+  if (!native()) return null;
+  try {
+    const res = await ranges.getFreeSpace();
+    const bytes = typeof res === 'number' ? res : res?.bytes;
+    return typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Stream a URL directly to app-private artifact storage on native, or return `null` on web. */
+export async function downloadNativeFile(
+  id: string,
+  name: string,
+  url: string,
+  headers?: Record<string, string>,
+): Promise<number | null> {
+  if (!native()) return null;
+  const p = path(id, name);
+  try {
+    const res = await ranges.downloadToFile({ url, path: p, headers });
+    return typeof res?.bytes === 'number' && Number.isFinite(res.bytes) && res.bytes >= 0
+      ? res.bytes
+      : null;
+  } catch (e) {
+    if ((e as { code?: string } | null)?.code === 'UNIMPLEMENTED') return null;
+    throw e;
+  }
+}
 function path(id: string, name: string): string {
   if (!/^[a-zA-Z0-9_-]+$/.test(id) || !/^[a-zA-Z0-9_.-]+$/.test(name) || name.startsWith('.')) throw new Error('Invalid artifact path');
   return `canopy-bundles/${id}/${name}`;

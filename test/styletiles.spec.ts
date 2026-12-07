@@ -15,7 +15,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { buildStyle, NIGHT, remapPaint, type LayerDef } from '../src/map/style';
+import { validateStyleMin } from '@maplibre/maplibre-gl-style-spec';
+import { buildStyle, DAY, NIGHT, remapPaint, type LayerDef } from '../src/map/style';
 
 /**
  * The guard, mirrored from `src/map/style.ts`.
@@ -224,5 +225,86 @@ describe('remapPaint — OpenFreeMap transportation road hierarchy', () => {
     expect(colorOf('highway_major_inner')).toBe(NIGHT.highway);
     expect(colorOf('highway_minor')).toBe(NIGHT.road);
     expect(colorOf('highway_motorway_casing')).toBe(NIGHT.motorwayCasing);
+  });
+
+  it('remaps layers onto DAY palette and upgrades building layers to fill-extrusion', () => {
+    const bg: LayerDef = { id: 'background', type: 'background', paint: {} };
+    const park: LayerDef = { id: 'park', type: 'fill', 'source-layer': 'park', paint: {} };
+    const road: LayerDef = { id: 'highway_minor', type: 'line', 'source-layer': 'transportation', paint: {} };
+    const bldg: LayerDef = {
+      id: 'building',
+      type: 'fill',
+      'source-layer': 'building',
+      layout: { 'fill-sort-key': 1, visibility: 'visible' },
+      paint: { 'fill-color': '#111111', 'fill-outline-color': '#222222' },
+    };
+
+    for (const l of [bg, park, road, bldg]) remapPaint(l, 'day');
+
+    expect(bg.paint?.['background-color']).toBe(DAY.land);
+    expect(park.paint?.['fill-color']).toBe(DAY.park);
+    expect(road.paint?.['line-color']).toBe(DAY.road);
+    expect(bldg.type).toBe('fill-extrusion');
+    expect(bldg.minzoom).toBe(15);
+    expect(bldg.layout?.['fill-sort-key']).toBeUndefined();
+    expect(bldg.layout?.['visibility']).toBe('visible');
+    expect(bldg.paint?.['fill-color']).toBeUndefined();
+    expect(bldg.paint?.['fill-outline-color']).toBeUndefined();
+    expect(bldg.paint?.['fill-extrusion-color']).toBe(DAY.building);
+    expect(bldg.paint?.['fill-extrusion-height']).toEqual(['coalesce', ['get', 'render_height'], 10]);
+    expect(bldg.paint?.['fill-extrusion-base']).toEqual(['coalesce', ['get', 'render_min_height'], 0]);
+    expect(bldg.paint?.['fill-extrusion-opacity']).toBe(0.75);
+  });
+
+  it('supports theme=day, basemapMode=satellite, and basemapMode=terrain in buildStyle()', async () => {
+    const mockStyle = {
+      version: 8,
+      sources: { openmaptiles: { type: 'vector', url: 'https://example.invalid/tiles.json' } },
+      layers: [
+        { id: 'background', type: 'background', paint: {} },
+        { id: 'landcover_grass', type: 'fill', source: 'openmaptiles', 'source-layer': 'landcover', paint: {} },
+        { id: 'building', type: 'fill', source: 'openmaptiles', 'source-layer': 'building', layout: { 'fill-sort-key': 1 }, paint: {} },
+        { id: 'highway_motorway_inner', type: 'line', source: 'openmaptiles', 'source-layer': 'transportation', paint: {} },
+        { id: 'place_city', type: 'symbol', source: 'openmaptiles', 'source-layer': 'place', paint: {} },
+      ],
+    };
+    const fetcher = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => structuredClone(mockStyle),
+    })) as unknown as typeof fetch;
+
+    const dayBuilt = await buildStyle({ fetcher, theme: 'day' });
+    expect((dayBuilt.layers.find((l) => l.id === 'background') as LayerDef).paint?.['background-color']).toBe(DAY.land);
+    expect((dayBuilt.layers.find((l) => l.id === 'highway_motorway_inner') as LayerDef).paint?.['line-color']).toBe(DAY.motorway);
+    const dayBldg = dayBuilt.layers.find((l) => l.id === 'building') as LayerDef;
+    expect(dayBldg.type).toBe('fill-extrusion');
+    expect(dayBldg.layout?.['fill-sort-key']).toBeUndefined();
+    expect(validateStyleMin(dayBuilt as never)).toEqual([]);
+
+    const satBuilt = await buildStyle({ fetcher, basemapMode: 'satellite' });
+    const satSource = satBuilt.sources['canopy-satellite'] as { type: string; tiles: string[]; tileSize: number; maxzoom?: number };
+    expect(satSource.type).toBe('raster');
+    expect(satSource.tileSize).toBe(256);
+    expect(satSource.maxzoom).toBe(19);
+    expect(satSource.tiles[0]).toContain('World_Imagery');
+    const satIds = satBuilt.layers.map((l) => l.id);
+    expect(satIds).toContain('canopy-satellite');
+    expect(satIds).toContain('highway_motorway_inner');
+    expect(satIds).toContain('place_city');
+    expect(satIds).not.toContain('landcover_grass');
+    expect(satIds.indexOf('canopy-satellite')).toBeLessThan(satIds.indexOf('highway_motorway_inner'));
+    expect(validateStyleMin(satBuilt as never)).toEqual([]);
+
+    const terBuilt = await buildStyle({ fetcher, basemapMode: 'terrain' });
+    const terSource = terBuilt.sources['canopy-terrain'] as { type: string; tiles: string[]; tileSize: number; maxzoom?: number };
+    expect(terSource.type).toBe('raster');
+    expect(terSource.tileSize).toBe(256);
+    expect(terSource.maxzoom).toBe(17);
+    expect(terSource.tiles[0]).toContain('opentopomap.org');
+    const terIds = terBuilt.layers.map((l) => l.id);
+    expect(terIds).toContain('canopy-terrain');
+    expect(terIds.indexOf('canopy-terrain')).toBeLessThan(terIds.indexOf('canopy-route'));
+    expect(validateStyleMin(terBuilt as never)).toEqual([]);
   });
 });

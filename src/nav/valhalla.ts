@@ -128,7 +128,7 @@ export interface Route {
   engine: 'valhalla' | 'valhalla-local' | 'osm-local';
 }
 
-export type Costing = 'auto' | 'bicycle' | 'pedestrian';
+export type Costing = 'auto' | 'bicycle' | 'pedestrian' | 'multimodal';
 
 export interface RouteAvoidances {
   /** Avoid toll roads (`costing_options.auto.use_tolls = 0`). */
@@ -157,6 +157,8 @@ export interface RouteRequest extends RouteAvoidances {
    * for explicitly or there is nothing to compare.
    */
   alternates?: number;
+  /** Traffic timing mode: `'now'` emits `date_time: { type: 0 }` for live traffic. */
+  trafficMode?: 'now' | 'free';
 }
 
 export class RoutingError extends Error {
@@ -505,19 +507,19 @@ export function buildValhallaRequestBody(
     ],
     costing,
     units,
+    shape_format: 'polyline6',
     language: req.language ?? 'en-US',
     directions_options: { units, language: req.language ?? 'en-US' },
   };
 
   const hasWaypoints = (req.waypoints?.length ?? 0) > 0;
-  if (!hasWaypoints && typeof req.alternates === 'number' && Number.isFinite(req.alternates)) {
+  if (costing !== 'multimodal' && !hasWaypoints && typeof req.alternates === 'number' && Number.isFinite(req.alternates)) {
     const alts = Math.floor(req.alternates);
     if (alts > 0) body.alternates = alts;
   }
 
   if (costing === 'auto') {
     // Turnarounds, u-turns and unpaved roads are what make car routes feel wrong.
-    body.shape_format = 'polyline6';
     (body as Record<string, unknown>).filters = {
       attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
       exclude_polygons: [],
@@ -532,6 +534,9 @@ export function buildValhallaRequestBody(
     (body as Record<string, unknown>).costing_options = {
       auto: autoOpts,
     };
+  }
+  if (req.trafficMode === 'now' || (costing === 'multimodal' && req.trafficMode !== 'free')) {
+    body.date_time = { type: 0 };
   }
   if (req.avoid?.length) {
     body.exclude_polygons = req.avoid.map((poly) => ({ type: 'polyline', shape: encodePolyline6(poly) }));

@@ -117,6 +117,8 @@ export interface RouteRequest extends RouteAvoidances {
   avoid?: LatLng[][];
   /** Ask the provider for up to N genuinely distinct alternate paths. */
   alternates?: number;
+  /** Traffic timing mode (`'now'` for live traffic, `'free'` for free-flow). */
+  trafficMode?: 'now' | 'free';
   provider: ProviderId;
   /**
    * Ordered engines to try, best first.
@@ -380,7 +382,8 @@ export async function resolveRoute(
               costing: req.costing,
               units,
               avoid: req.avoid,
-              ...(req.alternates !== undefined ? { alternates: req.alternates } : {}),
+              ...(req.costing !== 'multimodal' && req.alternates !== undefined ? { alternates: req.alternates } : {}),
+              ...(req.trafficMode !== undefined ? { trafficMode: req.trafficMode } : {}),
               ...(req.avoidTolls !== undefined ? { avoidTolls: req.avoidTolls } : {}),
               ...(req.avoidHighways !== undefined ? { avoidHighways: req.avoidHighways } : {}),
               ...(req.avoidFerries !== undefined ? { avoidFerries: req.avoidFerries } : {}),
@@ -448,7 +451,8 @@ export async function resolveRoute(
             costing: req.costing,
             units,
             avoid: req.avoid,
-            ...(req.alternates !== undefined ? { alternates: req.alternates } : {}),
+            ...(req.costing !== 'multimodal' && req.alternates !== undefined ? { alternates: req.alternates } : {}),
+            ...(req.trafficMode !== undefined ? { trafficMode: req.trafficMode } : {}),
             ...(req.avoidTolls !== undefined ? { avoidTolls: req.avoidTolls } : {}),
             ...(req.avoidHighways !== undefined ? { avoidHighways: req.avoidHighways } : {}),
             ...(req.avoidFerries !== undefined ? { avoidFerries: req.avoidFerries } : {}),
@@ -473,6 +477,10 @@ export async function resolveRoute(
         }
       }
     } else {
+      if (req.costing === 'multimodal') {
+        skip(row, 'Transit routing requires Valhalla; offline graph routing does not support multimodal');
+        continue;
+      }
       if (providerState.packBacked || dataset?.buildId || dataset?.basemap) {
         skip(row, 'Service regions route only with Valhalla packs; legacy A* is not permitted');
         continue;

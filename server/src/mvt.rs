@@ -19,33 +19,58 @@ fn bytes(field: u64, b: &[u8], out: &mut Vec<u8>) {
 fn zig(n: i32) -> u64 {
     ((n << 1) ^ (n >> 31)) as u32 as u64
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GeomType {
+    Point = 1,
+    Line = 2,
+    Polygon = 3,
+}
 #[derive(Clone, Debug)]
 pub struct Feature {
     pub class: String,
     pub name: String,
-    pub polygon: bool,
+    pub geom_type: GeomType,
     pub paths: Vec<Vec<[i32; 2]>>,
 }
 pub fn geometry(f: &Feature) -> Vec<u8> {
     let mut out = vec![];
     let mut cursor = [0i32; 2];
-    for path in &f.paths {
-        if path.len() < if f.polygon { 3 } else { 2 } {
-            continue;
+    match f.geom_type {
+        GeomType::Point => {
+            for path in &f.paths {
+                if path.is_empty() {
+                    continue;
+                }
+                varint(((path.len() as u64) << 3) | 1, &mut out); // MoveTo
+                for p in path {
+                    varint(zig(p[0] - cursor[0]), &mut out);
+                    varint(zig(p[1] - cursor[1]), &mut out);
+                    cursor = *p;
+                }
+            }
         }
-        varint(9, &mut out); // MoveTo count 1
-        varint(zig(path[0][0] - cursor[0]), &mut out);
-        varint(zig(path[0][1] - cursor[1]), &mut out);
-        cursor = path[0];
-        varint((((path.len() - 1) as u64) << 3) | 2, &mut out);
-        for p in &path[1..] {
-            varint(zig(p[0] - cursor[0]), &mut out);
-            varint(zig(p[1] - cursor[1]), &mut out);
-            cursor = *p;
+        GeomType::Line | GeomType::Polygon => {
+            let polygon = f.geom_type == GeomType::Polygon;
+            for path in &f.paths {
+                if path.len() < if polygon { 3 } else { 2 } {
+                    continue;
+                }
+                varint(9, &mut out); // MoveTo count 1
+                varint(zig(path[0][0] - cursor[0]), &mut out);
+                varint(zig(path[0][1] - cursor[1]), &mut out);
+                cursor = path[0];
+                varint((((path.len() - 1) as u64) << 3) | 2, &mut out);
+                for p in &path[1..] {
+                    varint(zig(p[0] - cursor[0]), &mut out);
+                    varint(zig(p[1] - cursor[1]), &mut out);
+                    cursor = *p;
+                }
+                if polygon {
+                    varint(15, &mut out);
+                } // ClosePath count 1
+            }
         }
-        if f.polygon {
-            varint(15, &mut out);
-        } // ClosePath count 1
     }
     out
 }
@@ -75,7 +100,7 @@ pub fn encode(layers: &BTreeMap<&str, Vec<Feature>>) -> Vec<u8> {
                 varint(value_ids[&f.name], &mut tags);
             }
             bytes(2, &tags, &mut feature);
-            uint(3, if f.polygon { 3 } else { 2 }, &mut feature);
+            uint(3, f.geom_type as u64, &mut feature);
             bytes(4, &geometry(f), &mut feature);
             bytes(2, &feature, &mut layer);
         }

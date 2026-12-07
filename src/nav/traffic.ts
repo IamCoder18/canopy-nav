@@ -64,6 +64,7 @@ export async function routeWithTraffic(
         costing: opts.costing ?? 'auto',
         units: opts.units ?? 'km',
         alternates: maxAlternates,
+        ...(opts.mode !== undefined ? { trafficMode: opts.mode } : {}),
       },
       opts.endpoint,
       opts.headers,
@@ -78,7 +79,8 @@ export async function routeWithTraffic(
 
     const fastest = routes.reduce((a, b) => (b.summary.time < a.summary.time ? b : a));
     const slowest = routes.reduce((a, b) => (b.summary.time > a.summary.time ? b : a));
-    const secondsSaved = Math.max(0, slowest.summary.time - fastest.summary.time);
+    const rawSaved = slowest.summary.time - fastest.summary.time;
+    const secondsSaved = Number.isFinite(rawSaved) ? Math.max(0, rawSaved) : 0;
 
     // A meaningful saving implies the times really did diverge, i.e. the
     // provider had genuinely distinct paths to compare. Otherwise be honest that
@@ -133,7 +135,38 @@ export interface TrafficSegment {
   level: TrafficLevel;
 }
 
-/** Classify a route geometry into traffic bins. */
+function classifyBin(route: Route, startIdx: number, endIdx: number): TrafficLevel {
+  const maneuvers = route.maneuvers;
+  if (!maneuvers?.length || endIdx <= startIdx) return 'unknown';
+
+  const unitToKm = route.units === 'miles' ? 1.609344 : 1;
+  let totalKm = 0;
+  let totalSec = 0;
+
+  for (const m of maneuvers) {
+    if (!Number.isFinite(m.time) || m.time <= 0 || !Number.isFinite(m.length) || m.length <= 0) {
+      continue;
+    }
+    const mStart = m.begin_shape_index;
+    const mEnd = m.end_shape_index;
+    if (mEnd <= startIdx || mStart >= endIdx) continue;
+    const mSpan = mEnd - mStart;
+    if (mSpan <= 0) continue;
+    const overlap = Math.min(endIdx, mEnd) - Math.max(startIdx, mStart);
+    if (overlap <= 0) continue;
+    const frac = overlap / mSpan;
+    totalKm += m.length * unitToKm * frac;
+    totalSec += m.time * frac;
+  }
+
+  if (totalSec <= 0 || totalKm <= 0) return 'unknown';
+  const kph = (totalKm / totalSec) * 3600;
+  if (kph < 18) return 'dense';
+  if (kph < 35) return 'slow';
+  return 'free';
+}
+
+/** Classify a route geometry into traffic bins using maneuver speed ratios. */
 export function estimateTraffic(route: Route): TrafficSegment[] {
   const pts = route.geometry;
   const segments: TrafficSegment[] = [];
@@ -142,12 +175,20 @@ export function estimateTraffic(route: Route): TrafficSegment[] {
 
   for (let i = 0; i + BIN < pts.length; i += BIN) {
     const chunk = pts.slice(i, i + BIN + 1);
-    segments.push({ from: chunk[0], to: chunk[chunk.length - 1], level: 'unknown' });
+    segments.push({
+      from: chunk[0],
+      to: chunk[chunk.length - 1],
+      level: classifyBin(route, i, i + BIN),
+    });
   }
   if (pts.length > 1 && (pts.length - 1) % BIN !== 0) {
-    const last = pts[pts.length - 1];
-    const tail = pts[Math.max(0, pts.length - 1 - BIN)];
-    segments.push({ from: tail, to: last, level: 'unknown' });
+    const lastIdx = pts.length - 1;
+    const tailIdx = Math.floor(lastIdx / BIN) * BIN;
+    segments.push({
+      from: pts[tailIdx],
+      to: pts[lastIdx],
+      level: classifyBin(route, tailIdx, lastIdx),
+    });
   }
   return segments;
 }

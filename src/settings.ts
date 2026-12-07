@@ -24,6 +24,9 @@
  * Run with `npx vitest run test/settings.spec.ts`.
  */
 
+import type { ThemeMode } from './theme';
+import type { BasemapMode } from './map/style';
+
 /** Key namespace. Prefixed so it cannot collide with anything else on the origin. */
 const PREFIX = 'canopy.settings.';
 
@@ -38,6 +41,10 @@ export const SETTINGS_KEYS = {
   avoidances: `${PREFIX}avoidances`,
   audioMode: `${PREFIX}audioMode`,
   oobeDone: 'canopy.oobe.done',
+  themeMode: 'canopy.theme.mode',
+  basemap: 'canopy.map.basemap',
+  bluetoothSco: 'canopy.audio.bluetooth_sco',
+  savedLists: `${PREFIX}savedLists`,
 } as const;
 
 /** The fallback policy is part of the engine selection object. */
@@ -146,9 +153,12 @@ function safeGet(store: Store | null, key: string): string | null {
  * rather than pretending.
  */
 export interface SavedPlace {
+  /** Optional stable id when stored inside a `SavedList`. */
+  id?: string;
   /** `[lon, lat]`, validated finite and in range on the way in *and* out. */
   pos: [number, number];
   label: string;
+  addedAt?: number;
 }
 
 const isFiniteLonLat = (v: unknown): v is [number, number] =>
@@ -597,4 +607,292 @@ export function writeOobeDone(
   } else {
     clear(SETTINGS_KEYS.oobeDone, store);
   }
+}
+
+/* ----------------------------- theme mode -------------------------------- */
+
+export const DEFAULT_THEME_MODE: ThemeMode = 'night';
+
+export function readThemeMode(store: Store | null = defaultStore()): ThemeMode {
+  const raw = safeGet(store, SETTINGS_KEYS.themeMode);
+  return raw === 'day' || raw === 'auto' || raw === 'night' ? raw : DEFAULT_THEME_MODE;
+}
+
+export function writeThemeMode(
+  value: ThemeMode,
+  store: Store | null = defaultStore(),
+): string | null {
+  return persist(store, SETTINGS_KEYS.themeMode, value);
+}
+
+/* ---------------------------- basemap mode ------------------------------- */
+
+export const DEFAULT_BASEMAP_MODE: BasemapMode = 'default';
+
+export function readBasemapMode(store: Store | null = defaultStore()): BasemapMode {
+  const raw = safeGet(store, SETTINGS_KEYS.basemap);
+  return raw === 'satellite' || raw === 'terrain' || raw === 'default' ? raw : DEFAULT_BASEMAP_MODE;
+}
+
+export function writeBasemapMode(
+  value: BasemapMode,
+  store: Store | null = defaultStore(),
+): string | null {
+  return persist(store, SETTINGS_KEYS.basemap, value);
+}
+
+/* --------------------------- bluetooth SCO audio ------------------------- */
+
+export function readBluetoothSco(store: Store | null = defaultStore()): boolean {
+  return safeGet(store, SETTINGS_KEYS.bluetoothSco) === '1';
+}
+
+export function writeBluetoothSco(
+  enabled: boolean,
+  store: Store | null = defaultStore(),
+): string | null {
+  if (enabled) {
+    return persist(store, SETTINGS_KEYS.bluetoothSco, '1');
+  }
+  clear(SETTINGS_KEYS.bluetoothSco, store);
+  return null;
+}
+
+/* ------------------------------ saved lists ------------------------------ */
+
+export interface SavedListPlace extends SavedPlace {
+  id: string;
+  addedAt: number;
+}
+
+export interface SavedList {
+  id: string;
+  name: string;
+  places: SavedListPlace[];
+}
+
+export const DEFAULT_SAVED_LISTS: readonly { id: string; name: string }[] = [
+  { id: 'favorites', name: 'Favorites' },
+  { id: 'want-to-go', name: 'Want to go' },
+];
+
+function makeSavedId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function defaultLists(): SavedList[] {
+  return DEFAULT_SAVED_LISTS.map((d) => ({ id: d.id, name: d.name, places: [] }));
+}
+
+function sanitizeSavedPlace(raw: unknown): SavedListPlace | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Partial<SavedPlace>;
+  if (!isFiniteLonLat(p.pos)) return null;
+  const label = String(p.label ?? '').slice(0, 80).trim();
+  if (!label) return null;
+  const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : makeSavedId('plc');
+  const addedAt = typeof p.addedAt === 'number' && Number.isFinite(p.addedAt) ? p.addedAt : 0;
+  return { id, pos: [p.pos[0], p.pos[1]], label, addedAt };
+}
+
+function ensureDefaultLists(lists: SavedList[]): SavedList[] {
+  const byId = new Map<string, SavedList>();
+  const out: SavedList[] = [];
+  for (const def of DEFAULT_SAVED_LISTS) {
+    const existing = lists.find((l) => l.id === def.id);
+    const list: SavedList = existing
+      ? { id: def.id, name: existing.name || def.name, places: [...existing.places] }
+      : { id: def.id, name: def.name, places: [] };
+    byId.set(def.id, list);
+    out.push(list);
+  }
+  for (const list of lists) {
+    if (!byId.has(list.id)) {
+      byId.set(list.id, list);
+      out.push(list);
+    }
+  }
+  return out;
+}
+
+function parseSavedListsArray(rawList: unknown): SavedList[] | null {
+  if (!Array.isArray(rawList)) return null;
+  const parsed: SavedList[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const l = entry as Partial<SavedList>;
+    const id = typeof l.id === 'string' && l.id.trim() ? l.id.trim() : '';
+    const name = typeof l.name === 'string' ? l.name.slice(0, 60).trim() : '';
+    if (!id || !name) continue;
+    const rawPlaces = Array.isArray(l.places) ? l.places : [];
+    const places: SavedListPlace[] = [];
+    for (const rp of rawPlaces) {
+      const sp = sanitizeSavedPlace(rp);
+      if (sp) places.push(sp);
+    }
+    parsed.push({ id, name, places });
+  }
+  return parsed;
+}
+
+export function readSavedLists(store: Store | null = defaultStore()): SavedList[] {
+  const raw = safeGet(store, SETTINGS_KEYS.savedLists);
+  if (!raw) return defaultLists();
+  try {
+    const json: unknown = JSON.parse(raw);
+    const parsed = parseSavedListsArray(json);
+    if (!parsed) return defaultLists();
+    return ensureDefaultLists(parsed);
+  } catch {
+    return defaultLists();
+  }
+}
+
+export function writeSavedLists(
+  lists: readonly SavedList[],
+  store: Store | null = defaultStore(),
+): string | null {
+  const sanitized = ensureDefaultLists(
+    lists.map((l) => ({
+      id: l.id.trim(),
+      name: l.name.slice(0, 60).trim() || l.id,
+      places: l.places
+        .map(sanitizeSavedPlace)
+        .filter((p): p is SavedListPlace => p !== null),
+    })),
+  );
+  return persist(store, SETTINGS_KEYS.savedLists, JSON.stringify(sanitized));
+}
+
+function isSameSavedPlace(a: SavedPlace, b: SavedPlace): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+  return (
+    a.label.trim().toLowerCase() === b.label.trim().toLowerCase()
+    && Math.abs(a.pos[0] - b.pos[0]) < 1e-4
+    && Math.abs(a.pos[1] - b.pos[1]) < 1e-4
+  );
+}
+
+function baseSavedLists(store: Store | null, currentLists?: readonly SavedList[]): SavedList[] {
+  if (store) {
+    const raw = safeGet(store, SETTINGS_KEYS.savedLists);
+    if (raw !== null) return readSavedLists(store);
+  }
+  if (currentLists) {
+    return ensureDefaultLists(currentLists.map((l) => ({ ...l, places: [...l.places] })));
+  }
+  return readSavedLists(store);
+}
+
+export function savePlaceToList(
+  listId: string,
+  place: SavedPlace,
+  store: Store | null = defaultStore(),
+  currentLists?: readonly SavedList[],
+): SavedList[] {
+  const current = baseSavedLists(store, currentLists);
+  const label = place.label.slice(0, 80).trim();
+  if (!isFiniteLonLat(place.pos) || !label) return current;
+  const target = current.find((l) => l.id === listId);
+  if (!target) return current;
+
+  const entry: SavedListPlace = {
+    id: typeof place.id === 'string' && place.id.trim() ? place.id.trim() : makeSavedId('plc'),
+    pos: [place.pos[0], place.pos[1]],
+    label,
+    addedAt: typeof place.addedAt === 'number' && Number.isFinite(place.addedAt) ? place.addedAt : Date.now(),
+  };
+
+  const next = current.map((l) => {
+    if (l.id !== listId) return l;
+    const filtered = l.places.filter((p) => !isSameSavedPlace(p, entry));
+    return { ...l, places: [entry, ...filtered] };
+  });
+  writeSavedLists(next, store);
+  return next;
+}
+
+export function removePlaceFromList(
+  listId: string,
+  placeId: string,
+  store: Store | null = defaultStore(),
+  currentLists?: readonly SavedList[],
+): SavedList[] {
+  const current = baseSavedLists(store, currentLists);
+  const next = current.map((l) =>
+    l.id === listId ? { ...l, places: l.places.filter((p) => p.id !== placeId) } : l,
+  );
+  writeSavedLists(next, store);
+  return next;
+}
+
+export function createSavedList(
+  name: string,
+  store: Store | null = defaultStore(),
+  currentLists?: readonly SavedList[],
+  onError?: (msg: string) => void,
+): SavedList[] {
+  const current = baseSavedLists(store, currentLists);
+  const trimmed = name.slice(0, 60).trim();
+  if (!trimmed) return current;
+  const dup = current.find((l) => l.name.toLowerCase() === trimmed.toLowerCase());
+  if (dup) return current;
+  const next: SavedList[] = [...current, { id: makeSavedId('lst'), name: trimmed, places: [] }];
+  const problem = writeSavedLists(next, store);
+  if (problem) onError?.(problem);
+  return next;
+}
+
+export function exportSavedPlacesJson(
+  lists?: readonly SavedList[],
+  store: Store | null = defaultStore(),
+): string {
+  const data = lists ? ensureDefaultLists([...lists]) : readSavedLists(store);
+  return JSON.stringify({ version: 1, lists: data }, null, 2);
+}
+
+export function importSavedPlacesJson(
+  json: string,
+  store: Store | null = defaultStore(),
+  currentLists?: readonly SavedList[],
+): { lists: SavedList[]; added: number; error?: string } {
+  const current = baseSavedLists(store, currentLists);
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(json);
+  } catch {
+    return { lists: current, added: 0, error: 'Could not parse saved places JSON.' };
+  }
+  const rawLists = Array.isArray(parsedJson)
+    ? parsedJson
+    : parsedJson && typeof parsedJson === 'object' && Array.isArray((parsedJson as { lists?: unknown }).lists)
+      ? (parsedJson as { lists: unknown[] }).lists
+      : null;
+  if (!rawLists) {
+    return { lists: current, added: 0, error: 'JSON does not contain a saved lists array.' };
+  }
+  const incoming = parseSavedListsArray(rawLists);
+  if (!incoming) {
+    return { lists: current, added: 0, error: 'Invalid saved lists format.' };
+  }
+
+  let added = 0;
+  const merged = current.map((l) => ({ ...l, places: [...l.places] }));
+  for (const inc of incoming) {
+    let target = merged.find(
+      (l) => l.id === inc.id || l.name.toLowerCase() === inc.name.toLowerCase(),
+    );
+    if (!target) {
+      target = { id: inc.id, name: inc.name, places: [] };
+      merged.push(target);
+    }
+    for (const p of inc.places) {
+      if (!target.places.some((existing) => isSameSavedPlace(existing, p))) {
+        target.places.push(p);
+        added += 1;
+      }
+    }
+  }
+  const problem = writeSavedLists(merged, store);
+  return problem ? { lists: merged, added, error: problem } : { lists: merged, added };
 }

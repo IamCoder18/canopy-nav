@@ -44,8 +44,9 @@ import { distanceBias, haversineM } from '../geo';
 import { fold, foldTokens, tokenForms } from './text';
 import { fuzzyTolerance, editDistance } from './fuzzy';
 import { parseCoordinateQuery, type CoordinateQuery } from './results';
+import { decodePlusCode, type PlusCodeResult } from './pluscode';
 
-export { parseCoordinateQuery, type CoordinateQuery };
+export { parseCoordinateQuery, type CoordinateQuery, decodePlusCode, type PlusCodeResult };
 
 /** Score for an explicit coordinate query, above any name match. */
 export const COORDINATE_SCORE = 1200;
@@ -256,7 +257,15 @@ export interface SearchIndex {
   vocab: string[];
   /** Token -> entry indices, ascending. */
   post: Map<string, number[]>;
+  /** 2-char prefix buckets + `""` short bucket (<2 chars). */
+  byPrefix: Map<string, string[]>;
+  /** Token length -> vocabulary tokens of that length. */
+  byLen: Map<number, string[]>;
+  /** 2-char substring buckets for fast exact/substring lookup without full scans. */
+  byBigram: Map<string, string[]>;
 }
+
+export type GazIndex = SearchIndex;
 
 /**
  * One index per gazetteer array, built on first use and kept for the life of
@@ -290,7 +299,34 @@ export function searchIndex(gaz: readonly GazEntry[]): SearchIndex {
       list.push(i);
     }
   }
-  const idx: SearchIndex = { gaz, norm, toks, vocab: [...post.keys()].sort(), post };
+  const vocab = [...post.keys()].sort();
+  const byPrefix = new Map<string, string[]>();
+  const byLen = new Map<number, string[]>();
+  const byBigram = new Map<string, string[]>();
+  const pushBucket = <K>(map: Map<K, string[]>, key: K, tok: string) => {
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(tok);
+  };
+  for (const vt of vocab) {
+    const prefixes = new Set<string>();
+    const lengths = new Set<number>();
+    const bigrams = new Set<string>();
+    for (const nf of tokenForms(vt)) {
+      prefixes.add(nf.length < 2 ? '' : nf.slice(0, 2));
+      lengths.add(nf.length);
+      for (let i = 0; i + 1 < nf.length; i++) {
+        bigrams.add(nf.slice(i, i + 2));
+      }
+    }
+    for (const p of prefixes) pushBucket(byPrefix, p, vt);
+    for (const l of lengths) pushBucket(byLen, l, vt);
+    for (const b of bigrams) pushBucket(byBigram, b, vt);
+  }
+  const idx: SearchIndex = { gaz, norm, toks, vocab, post, byPrefix, byLen, byBigram };
   INDEX_CACHE.set(gaz, idx);
   return idx;
 }
@@ -301,12 +337,48 @@ export function searchIndex(gaz: readonly GazEntry[]): SearchIndex {
  * gazetteer. Uses the *same* token matcher as scoring, so candidate
  * generation cannot disagree with ranking (the failure mode where a result is
  * rankable but unreachable).
+ *
+ * Scans prefix-matching buckets first, then substring bigram buckets and
+ * length-compatible buckets for fuzzy fallback, avoiding full-vocabulary scans
+ * on large extracts while preserving identical results.
  */
 function candidatesFor(idx: SearchIndex, qt: string, out: Set<number>): void {
   const qf = tokenForms(qt);
-  for (const vt of idx.vocab) {
-    if (!matchForms(qf, tokenForms(vt))) continue;
+  const seen = new Set<string>();
+  const consider = (vt: string) => {
+    if (seen.has(vt)) return;
+    seen.add(vt);
+    if (!matchForms(qf, tokenForms(vt))) return;
     for (const id of idx.post.get(vt)!) out.add(id);
+  };
+
+  for (const f of qf) {
+    if (f.length < 2) {
+      const shortList = idx.byPrefix.get('');
+      if (shortList) for (const vt of shortList) consider(vt);
+      for (const [k, list] of idx.byPrefix) {
+        if (k.length === 2 && k[0] === f) {
+          for (const vt of list) consider(vt);
+        }
+      }
+    } else {
+      const list = idx.byPrefix.get(f.slice(0, 2));
+      if (list) for (const vt of list) consider(vt);
+    }
+  }
+
+  for (const f of qf) {
+    if (f.length >= 2) {
+      const subList = idx.byBigram.get(f.slice(0, 2));
+      if (subList) for (const vt of subList) consider(vt);
+    }
+    const tol = fuzzyTolerance(f.length);
+    if (tol > 0) {
+      for (let len = Math.max(1, f.length - tol); len <= f.length + tol; len++) {
+        const list = idx.byLen.get(len);
+        if (list) for (const vt of list) consider(vt);
+      }
+    }
   }
 }
 
@@ -328,7 +400,7 @@ export function scoreGazetteer<T extends GazEntry>(
   near?: LatLng,
   limit = 12,
 ): ScoredHit<T>[] {
-  const coord = parseCoordinateQuery(q);
+  const coord = parseCoordinateQuery(q) ?? decodePlusCode(q, near);
   if (coord) {
     return limit > 0 ? [{ entry: coordinateGazEntry(coord) as T, score: COORDINATE_SCORE }] : [];
   }
@@ -366,8 +438,9 @@ export function scoreGazetteer<T extends GazEntry>(
     let s = scoreName(query, idx.norm[i], idx.toks[i]);
     for (const alt of e.alt ?? []) {
       const n = fold(alt);
-      const candidate = scoreName(query,n,n.split(' '));
-      if (candidate != null) s = Math.max(s ?? -Infinity,candidate);
+      if (!n) continue;
+      const candidate = scoreName(query, n, n.split(' '));
+      if (candidate != null) s = Math.max(s ?? -Infinity, candidate);
     }
     const boost = houseBoost(e, query, idx.toks[i]);
     if (boost != null) s = Math.max(s ?? 0, boost);

@@ -6,7 +6,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Request, State},
+    extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -97,6 +97,11 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
             .await;
         drop(permit);
         r
+    } else if parts.method == axum::http::Method::POST {
+        parts.extensions.insert(auth);
+        let limited = http_body_util::Limited::new(body, 64 * 1024);
+        next.run(Request::from_parts(parts, Body::new(limited)))
+            .await
     } else {
         parts.extensions.insert(auth);
         next.run(Request::from_parts(parts, body)).await
@@ -111,6 +116,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/builds/{id}/artifacts", get(manifest))
         .route("/v1/builds/{id}/artifacts/{name}", get(artifact))
         .route("/v1/builds/{id}/bundle", get(bundle))
+        .route("/v1/incidents", get(list_incidents).post(create_incident))
         .layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"ok":true})) }))
@@ -441,4 +447,83 @@ async fn bundle(
         Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
     )
         .into_response())
+}
+#[derive(serde::Deserialize)]
+struct IncidentQuery {
+    bbox: Option<String>,
+}
+fn parse_bbox(raw: &str) -> Result<[f64; 4]> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::new("invalid_request", "Invalid bbox; expected w,s,e,n"))?;
+    if parts.len() != 4 || parts.iter().any(|v| !v.is_finite()) {
+        return Err(Error::new(
+            "invalid_request",
+            "Invalid bbox; expected w,s,e,n",
+        ));
+    }
+    let [w, s, e, n] = [parts[0], parts[1], parts[2], parts[3]];
+    if !(-180.0..=180.0).contains(&w)
+        || !(-180.0..=180.0).contains(&e)
+        || !(-90.0..=90.0).contains(&s)
+        || !(-90.0..=90.0).contains(&n)
+        || w > e
+        || s > n
+    {
+        return Err(Error::new("invalid_request", "Invalid bbox coordinates"));
+    }
+    Ok([w, s, e, n])
+}
+async fn list_incidents(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<IncidentQuery>,
+) -> Result<Json<Value>> {
+    let bbox = q
+        .bbox
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(parse_bbox)
+        .transpose()?;
+    Ok(Json(json!({ "incidents": s.list_incidents(bbox) })))
+}
+#[derive(serde::Deserialize)]
+struct CreateIncident {
+    kind: String,
+    lat: f64,
+    lon: f64,
+    note: Option<String>,
+}
+async fn create_incident(
+    State(s): State<Arc<AppState>>,
+    payload: std::result::Result<Json<CreateIncident>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response> {
+    let Json(body) = payload.map_err(|e| Error::new("invalid_request", e.body_text()))?;
+    let kind = body.kind.trim().to_owned();
+    if kind.is_empty() || kind.len() > 128 {
+        return Err(Error::new(
+            "invalid_request",
+            "Incident kind must be non-empty",
+        ));
+    }
+    if !body.lat.is_finite() || !(-90.0..=90.0).contains(&body.lat) {
+        return Err(Error::new("invalid_request", "lat must be in [-90, 90]"));
+    }
+    if !body.lon.is_finite() || !(-180.0..=180.0).contains(&body.lon) {
+        return Err(Error::new("invalid_request", "lon must be in [-180, 180]"));
+    }
+    let note = body
+        .note
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    if note.as_ref().is_some_and(|n| n.len() > 512) {
+        return Err(Error::new(
+            "invalid_request",
+            "Incident note exceeds 512 characters",
+        ));
+    }
+    let incidents = s.add_incident(kind, body.lat, body.lon, note);
+    Ok((StatusCode::CREATED, Json(json!({ "incidents": incidents }))).into_response())
 }

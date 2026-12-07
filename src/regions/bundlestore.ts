@@ -1,5 +1,5 @@
 import type { BundleManifest } from './bundle';
-export interface BundleRecord { id: string; manifest: BundleManifest; }
+export interface BundleRecord { id: string; manifest: BundleManifest; regionKey?: string; }
 function db(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const r = indexedDB.open('canopy-bundles', 1);

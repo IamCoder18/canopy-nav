@@ -823,4 +823,26 @@ describe('resolveRoute — the two offline sources', () => {
       alternates: 1,
     }));
   });
+
+  it('skips deprecated local graph fallback when costing is multimodal', async () => {
+    fetchMock.mockRejectedValue(new Error('network down'));
+    await expect(
+      resolveRoute(
+        {
+          from: FROM,
+          to: TO,
+          costing: 'multimodal',
+          alternates: 2,
+          provider: 'valhalla-fossgis',
+          plan: ['valhalla-fossgis', 'local'],
+        },
+        dataset(),
+        {},
+      ),
+    ).rejects.toThrow();
+    // Ensure online request omitted alternates and emitted date_time: { type: 0 }
+    expect(body().costing).toBe('multimodal');
+    expect(body().alternates).toBeUndefined();
+    expect(body().date_time).toEqual({ type: 0 });
+  });
 });

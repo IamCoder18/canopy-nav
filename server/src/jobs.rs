@@ -40,6 +40,24 @@ pub struct Rate {
     pub active: usize,
     pub times: VecDeque<Instant>,
 }
+pub const INCIDENT_TTL_SECS: u64 = 2700;
+pub const INCIDENT_MAX_ENTRIES: usize = 500;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Incident {
+    pub id: String,
+    pub kind: String,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip)]
+    pub created: Instant,
+}
 pub struct State {
     pub config: Config,
     pub jobs: Mutex<HashMap<String, Job>>,
@@ -47,6 +65,7 @@ pub struct State {
     pub builds: Arc<Semaphore>,
     /// Prevent TTL/prune racing an upload or a bundle stream.
     pub leases: Mutex<HashMap<String, usize>>,
+    pub incidents: Arc<Mutex<Vec<Incident>>>,
 }
 pub struct Lease {
     state: Arc<State>,
@@ -83,7 +102,54 @@ impl State {
             jobs: Mutex::new(HashMap::new()),
             rates: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
+            incidents: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+    fn prune_incidents(incidents: &mut Vec<Incident>, now: Instant) {
+        let ttl = Duration::from_secs(INCIDENT_TTL_SECS);
+        incidents.retain(|inc| now.saturating_duration_since(inc.created) < ttl);
+    }
+    pub fn add_incident(
+        &self,
+        kind: String,
+        lat: f64,
+        lon: f64,
+        note: Option<String>,
+    ) -> Vec<Incident> {
+        let now = Instant::now();
+        let utc_now = chrono::Utc::now();
+        let incident = Incident {
+            id: crate::auth::random_id("inc_"),
+            kind,
+            lat,
+            lon,
+            note,
+            created_at: utc_now,
+            expires_at: utc_now + chrono::Duration::seconds(INCIDENT_TTL_SECS as i64),
+            created: now,
+        };
+        let mut list = self.incidents.lock().unwrap();
+        Self::prune_incidents(&mut list, now);
+        if list.len() >= INCIDENT_MAX_ENTRIES {
+            let excess = list.len() + 1 - INCIDENT_MAX_ENTRIES;
+            list.drain(..excess);
+        }
+        list.push(incident);
+        list.iter().rev().cloned().collect()
+    }
+    pub fn list_incidents(&self, bbox: Option<[f64; 4]>) -> Vec<Incident> {
+        let now = Instant::now();
+        let mut list = self.incidents.lock().unwrap();
+        Self::prune_incidents(&mut list, now);
+        list.iter()
+            .rev()
+            .filter(|inc| {
+                bbox.is_none_or(|[w, s, e, n]| {
+                    inc.lon >= w && inc.lon <= e && inc.lat >= s && inc.lat <= n
+                })
+            })
+            .cloned()
+            .collect()
     }
     pub fn dir(&self, id: &str) -> PathBuf {
         self.config.data_dir.join("builds").join(id)

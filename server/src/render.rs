@@ -40,6 +40,11 @@ fn interesting(t: &Tags) -> bool {
         "leisure",
         "natural",
         "boundary",
+        "building",
+        "place",
+        "amenity",
+        "shop",
+        "tourism",
     ]
     .iter()
     .any(|k| t.contains_key(*k))
@@ -183,7 +188,7 @@ pub struct Feature {
     pub name: String,
     pub points: Vec<Point>,
     pub holes: Vec<Vec<Point>>,
-    pub polygon: bool,
+    pub geom_type: crate::mvt::GeomType,
     pub min_zoom: u8,
 }
 pub fn road_zoom(s: &str) -> Option<u8> {
@@ -198,15 +203,16 @@ pub fn road_zoom(s: &str) -> Option<u8> {
         _ => return None,
     })
 }
-fn classification(t: &Tags) -> Option<(&'static str, String, bool, u8)> {
+fn classification(t: &Tags) -> Option<(&'static str, String, crate::mvt::GeomType, u8)> {
+    use crate::mvt::GeomType;
     if let Some(h) = t.get("highway") {
-        return road_zoom(h).map(|z| ("roads", h.clone(), false, z));
+        return road_zoom(h).map(|z| ("roads", h.clone(), GeomType::Line, z));
     }
     if let Some(w) = t.get("waterway") {
-        return Some(("water", w.clone(), false, 5));
+        return Some(("water", w.clone(), GeomType::Line, 5));
     }
     if t.get("natural").is_some_and(|s| s == "water") || t.contains_key("water") {
-        return Some(("water", "water".into(), true, 5));
+        return Some(("water", "water".into(), GeomType::Polygon, 5));
     }
     for k in ["landuse", "leisure", "natural"] {
         if let Some(c) = t.get(k) {
@@ -225,19 +231,53 @@ fn classification(t: &Tags) -> Option<(&'static str, String, bool, u8)> {
             ]
             .contains(&c.as_str())
             {
-                return Some(("green", c.clone(), true, 5));
+                return Some(("green", c.clone(), GeomType::Polygon, 5));
             }
+        }
+    }
+    if let Some(c) = t.get("landuse").filter(|s| !s.is_empty()) {
+        return Some(("landuse", c.clone(), GeomType::Polygon, 10));
+    }
+    if let Some(c) = t.get("building").filter(|s| !s.is_empty() && *s != "no") {
+        return Some(("building", c.clone(), GeomType::Polygon, 14));
+    }
+    None
+}
+fn point_classification(t: &Tags) -> Option<(&'static str, String, String, u8)> {
+    let name = t.get("name").filter(|s| !s.is_empty())?;
+    if let Some(c) = t.get("place").filter(|s| {
+        matches!(
+            s.as_str(),
+            "city" | "town" | "village" | "suburb" | "neighbourhood"
+        )
+    }) {
+        return Some(("place", c.clone(), name.clone(), 5));
+    }
+    for k in ["amenity", "shop", "tourism"] {
+        if let Some(c) = t.get(k).filter(|s| !s.is_empty()) {
+            return Some(("poi", c.clone(), name.clone(), 14));
         }
     }
     None
 }
+fn polygon_centroid(points: &[Point]) -> Option<Point> {
+    use geo::Centroid;
+    geo::Polygon::new(
+        geo::LineString::from(points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>()),
+        vec![],
+    )
+    .centroid()
+    .map(|c| [c.x(), c.y()])
+}
 pub fn features(d: &Data) -> Vec<Feature> {
+    use crate::mvt::GeomType;
     let mut out = vec![];
     let mut members = BTreeSet::new();
     for r in d.relations.values() {
-        if let Some((layer, class, true, z)) = classification(&r.tags) {
+        let outer_rings = d.rings(r, false);
+        if let Some((layer, class, GeomType::Polygon, z)) = classification(&r.tags) {
             let holes = d.rings(r, true);
-            for points in d.rings(r, false) {
+            for points in &outer_rings {
                 let polygon = geo::Polygon::new(
                     geo::LineString::from(points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>()),
                     vec![],
@@ -252,29 +292,43 @@ pub fn features(d: &Data) -> Vec<Feature> {
                     layer,
                     class: class.clone(),
                     name: r.tags.get("name").cloned().unwrap_or_default(),
-                    points,
+                    points: points.clone(),
                     holes: contained,
-                    polygon: true,
+                    geom_type: GeomType::Polygon,
                     min_zoom: z,
                 });
             }
             members.extend(r.members.iter().map(|(id, _)| *id));
+        }
+        if let Some((layer @ "poi", class, name, z)) = point_classification(&r.tags) {
+            if let Some(pt) = outer_rings.first().and_then(|ring| polygon_centroid(ring)) {
+                out.push(Feature {
+                    layer,
+                    class,
+                    name,
+                    points: vec![pt],
+                    holes: vec![],
+                    geom_type: GeomType::Point,
+                    min_zoom: z,
+                });
+            }
         }
     }
     for w in d.ways.values() {
         if members.contains(&w.id) {
             continue;
         }
-        if let Some((layer, class, polygon, z)) = classification(&w.tags) {
-            let runs = if polygon {
+        if let Some((layer, class, geom_type, z)) = classification(&w.tags) {
+            let runs = if geom_type == GeomType::Polygon {
                 let points = d.line(w);
-                if points.len() != w.refs.len()
-                    || points.len() < 4
-                    || w.refs.first() != w.refs.last()
+                if points.len() == w.refs.len()
+                    && points.len() >= 4
+                    && w.refs.first() == w.refs.last()
                 {
-                    continue;
+                    vec![points]
+                } else {
+                    vec![]
                 }
-                vec![points]
             } else {
                 d.runs(w)
             };
@@ -285,10 +339,45 @@ pub fn features(d: &Data) -> Vec<Feature> {
                     name: w.tags.get("name").cloned().unwrap_or_default(),
                     points,
                     holes: vec![],
-                    polygon,
+                    geom_type,
                     min_zoom: z,
                 });
             }
+        }
+        if let Some((layer @ "poi", class, name, z)) = point_classification(&w.tags) {
+            let points = d.line(w);
+            let closed = points.len() == w.refs.len()
+                && points.len() >= 4
+                && w.refs.first() == w.refs.last();
+            let pt = if closed {
+                polygon_centroid(&points)
+            } else {
+                points.get(points.len() / 2).copied()
+            };
+            if let Some(pt) = pt {
+                out.push(Feature {
+                    layer,
+                    class,
+                    name,
+                    points: vec![pt],
+                    holes: vec![],
+                    geom_type: GeomType::Point,
+                    min_zoom: z,
+                });
+            }
+        }
+    }
+    for (p, t) in d.places.values() {
+        if let Some((layer, class, name, min_zoom)) = point_classification(t) {
+            out.push(Feature {
+                layer,
+                class,
+                name,
+                points: vec![*p],
+                holes: vec![],
+                geom_type: GeomType::Point,
+                min_zoom,
+            });
         }
     }
     out

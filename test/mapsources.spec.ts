@@ -85,7 +85,7 @@ describe('every source this app writes to is one the style declares', () => {
     // `canopy-route-travelled` and `canopy-avoid` are written elsewhere in the file
     // with `getSource(...)` rather than through this helper, so the assertion is on the
     // *sources this helper owns*: the three offline overlays.
-    for (const id of ['canopy-osm', 'canopy-osm-water', 'canopy-osm-green', 'canopy-route-alts', 'canopy-pin']) {
+    for (const id of ['canopy-osm', 'canopy-osm-water', 'canopy-osm-green', 'canopy-route-alts', 'canopy-pin', 'canopy-saved']) {
       expect(written, `${id} should receive data`).toContain(id);
     }
   });

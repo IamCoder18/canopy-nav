@@ -96,12 +96,41 @@ function simulatedFix(): Fix {
  * the browser build already exercises -- so device and desktop now share one
  * implementation instead of two that can silently diverge.
  */
-function watchDevice(onFix: (f: Fix) => void, onError: (e: string) => void): () => void {
+export function watchDevice(onFix: (f: Fix) => void, onError: (e: string) => void): () => void {
+  let cancelled = false;
+  const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+  const onNativeLocation = (ev: Event) => {
+    if (cancelled) return;
+    const detail = (ev as CustomEvent<{
+      lat?: unknown;
+      lon?: unknown;
+      heading?: unknown;
+      speed?: unknown;
+      accuracy?: unknown;
+      ts?: unknown;
+    }>).detail;
+    if (!detail || typeof detail.lat !== 'number' || typeof detail.lon !== 'number') return;
+    if (!Number.isFinite(detail.lat) || !Number.isFinite(detail.lon)) return;
+    onFix({
+      pos: [detail.lon, detail.lat],
+      speed: typeof detail.speed === 'number' && Number.isFinite(detail.speed) ? detail.speed : 0,
+      heading: typeof detail.heading === 'number' && Number.isFinite(detail.heading) ? detail.heading : 0,
+      accuracy: typeof detail.accuracy === 'number' && Number.isFinite(detail.accuracy) ? detail.accuracy : 0,
+      ts: typeof detail.ts === 'number' && Number.isFinite(detail.ts) ? detail.ts : Date.now(),
+    });
+  };
+
+  if (hasWindow) {
+    window.addEventListener('canopy:location', onNativeLocation);
+  }
+
   if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
     onError('Geolocation unsupported on this device');
-    return () => {};
+    return () => {
+      cancelled = true;
+      if (hasWindow) window.removeEventListener('canopy:location', onNativeLocation);
+    };
   }
-  let cancelled = false;
 
   /*
    * The watch id is captured, so the watch can actually be stopped.
@@ -137,6 +166,7 @@ function watchDevice(onFix: (f: Fix) => void, onError: (e: string) => void): () 
 
   return () => {
     cancelled = true;
+    if (hasWindow) window.removeEventListener('canopy:location', onNativeLocation);
     navigator.geolocation.clearWatch(watchId);
   };
 }

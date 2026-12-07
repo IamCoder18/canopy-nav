@@ -31,6 +31,13 @@ export interface TrafficOverlay {
 /** A live position: either a plain `[lon, lat]` or a fix carrying horizontal accuracy in metres. */
 export type LocationInput = LatLng | { pos: LatLng; accuracy?: number | null } | null;
 
+/** A saved place pin rendered on the map. */
+export interface SavedPin {
+  pos: LatLng;
+  label: string;
+  listId?: string;
+}
+
 /**
  * The overlay inputs `applyOverlays` reads.
  *
@@ -53,9 +60,13 @@ export interface OverlayInputs {
   destination: LatLng | null;
   /** Tapped or dropped map pin coordinate. */
   selectedPin?: LatLng | null;
+  /** User-saved place pins rendered on the map. */
+  savedPins?: SavedPin[] | null;
   location: LocationInput;
   /** Optional horizontal GPS accuracy in metres, for a true-scale accuracy ring. */
   locationAccuracy?: number | null;
+  /** Optional GPS heading in degrees clockwise from north, for a directional cone. */
+  locationHeading?: number | null;
   /** Turn-by-turn points to dot along the route. */
   maneuverPoints: LatLng[];
   /** The driver's own reports, marked where they were made. */
@@ -188,9 +199,15 @@ export function applyOverlays(m: MLMap, p: OverlayInputs) {
   set('canopy-destination', destination, () => pointsToGeoJSON(destination));
   const selectedPin = p.selectedPin ?? null;
   set('canopy-pin', selectedPin, () => pinToGeoJSON(selectedPin));
+  const savedPins = p.savedPins ?? [];
+  set('canopy-saved', savedPins, () => savedPinsToGeoJSON(savedPins));
   const resolvedLoc = resolveLocation(p.location, p.locationAccuracy);
-  const locationKey = resolvedLoc ? [resolvedLoc.pos, resolvedLoc.accuracy] : [];
-  set('canopy-location', locationKey, () => locationToGeoJSON(p.location, p.locationAccuracy));
+  const heading =
+    typeof p.locationHeading === 'number' && Number.isFinite(p.locationHeading)
+      ? p.locationHeading
+      : null;
+  const locationKey = resolvedLoc ? [resolvedLoc.pos, resolvedLoc.accuracy, heading] : [];
+  set('canopy-location', locationKey, () => locationToGeoJSON(p.location, p.locationAccuracy, heading));
 }
 
 function resolveLocation(
@@ -215,13 +232,27 @@ export function accuracyCircleRing(center: LatLng, radiusM: number, steps = 48):
   return ring;
 }
 
+/** Closed geodesic directional cone pointing along `headingDeg` from `center`. */
+export function headingConeRing(
+  center: LatLng,
+  headingDeg: number,
+  lengthM = 30,
+  halfAngleDeg = 30,
+): LatLng[] {
+  const left = destinationPoint(center, headingDeg - halfAngleDeg, lengthM);
+  const tip = destinationPoint(center, headingDeg, lengthM * 1.15);
+  const right = destinationPoint(center, headingDeg + halfAngleDeg, lengthM);
+  return [center, left, tip, right, center];
+}
+
 /**
- * GeoJSON for the live location puck and, when horizontal accuracy in metres is
- * available, a true-scale geodesic accuracy polygon.
+ * GeoJSON for the live location puck, optional horizontal accuracy polygon,
+ * and optional directional heading cone.
  */
 export function locationToGeoJSON(
   loc: LocationInput,
   accuracyProp?: number | null,
+  heading?: number | null,
 ): GeoJSON.FeatureCollection {
   const resolved = resolveLocation(loc, accuracyProp);
   if (!resolved) return { type: 'FeatureCollection', features: [] };
@@ -240,6 +271,16 @@ export function locationToGeoJSON(
       geometry: {
         type: 'Polygon',
         coordinates: [accuracyCircleRing(pos, accuracy)],
+      },
+    });
+  }
+  if (typeof heading === 'number' && Number.isFinite(heading)) {
+    features.push({
+      type: 'Feature',
+      properties: { role: 'heading' },
+      geometry: {
+        type: 'Polygon',
+        coordinates: [headingConeRing(pos, heading)],
       },
     });
   }
@@ -281,6 +322,24 @@ export function pinToGeoJSON(pin: LatLng | null | undefined): GeoJSON.FeatureCol
         geometry: { type: 'Point', coordinates: pin },
       },
     ],
+  };
+}
+
+/** GeoJSON for user-saved place pins. */
+export function savedPinsToGeoJSON(
+  pins: SavedPin[] | null | undefined,
+): GeoJSON.FeatureCollection {
+  if (!pins || pins.length === 0) return { type: 'FeatureCollection', features: [] };
+  return {
+    type: 'FeatureCollection',
+    features: pins.map((pin) => ({
+      type: 'Feature',
+      properties: {
+        label: pin.label,
+        ...(pin.listId !== undefined ? { listId: pin.listId } : {}),
+      },
+      geometry: { type: 'Point', coordinates: pin.pos },
+    })),
   };
 }
 

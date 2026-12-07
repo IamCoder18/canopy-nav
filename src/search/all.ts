@@ -20,6 +20,7 @@ import type { LatLng } from '../geo';
 import {
   COORDINATE_SCORE,
   coordinateGazEntry,
+  decodePlusCode,
   parseCoordinateQuery,
   scoreGazetteer,
   type GazEntry,
@@ -39,7 +40,7 @@ export function searchAll(
   near: LatLng,
   limit = 20,
 ): RegionHit[] {
-  const coord = parseCoordinateQuery(q);
+  const coord = parseCoordinateQuery(q) ?? decodePlusCode(q, near);
   if (coord) {
     return limit > 0
       ? [{

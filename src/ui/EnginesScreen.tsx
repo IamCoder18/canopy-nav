@@ -6,7 +6,7 @@ import {
   type EngineSelection, type EngineId, type EngineProbe,
 } from '../nav/engines';
 import { validateEndpoint } from '../settings';
-import { ink, accentNight, semantic, type as T, DP, ICON } from '../theme';
+import { type as T, DP, ICON } from '../theme';
 import { IconBack, IconTraffic, IconFile } from '../icons';
 
 export interface EnginesRouteProvenance {
@@ -89,14 +89,14 @@ export default function EnginesScreen(props: {
       <div className="settings-body">
         <div className="engine-summary" role="status">
           <span className="engine-summary-dot" aria-hidden="true"
-            style={{ background: readyNow ? semantic.ok : semantic.danger }} />
+            style={{ background: readyNow ? 'var(--semantic-ok, #7FD3A0)' : 'var(--semantic-danger, #F2B8B5)' }} />
           <div>
             <div style={T.body3m}>
               {readyNow ? 'Routing with ' : 'Preferred: '}
               {chosenStatus.label}
               {!readyNow ? '' : props.selection.allowFallback ? '' : ' only'}
             </div>
-            <div style={{ ...T.sub3, color: ink.secondary }}>
+            <div style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
               {summaryLine}
             </div>
           </div>
@@ -127,11 +127,11 @@ export default function EnginesScreen(props: {
             </span>
             <span className="result-text">
               <span style={T.body3m}>{s.label}</span>
-              <span style={{ ...T.sub3, color: s.ready ? semantic.ok : semantic.danger }}>
+              <span style={{ ...T.sub3, color: s.ready ? 'var(--semantic-ok, #7FD3A0)' : 'var(--semantic-danger, #F2B8B5)' }}>
                 {s.ready ? `Ready — ${s.subtitle}` : `Unavailable — ${s.reason}`}
               </span>
               {servedNow === s.id && props.provenance && (
-                <span style={{ ...T.sub3, color: accentNight }}>served the current route</span>
+                <span style={{ ...T.sub3, color: 'var(--accent-text, var(--accent))' }}>served the current route</span>
               )}
             </span>
             <span className={`radio ${chosen === s.id ? 'on' : ''}`} />
@@ -159,7 +159,7 @@ export default function EnginesScreen(props: {
           </button>
         </div>
         <div className="hint-card" style={{ marginTop: DP.P2 }}>
-          <div style={{ ...T.sub3, color: ink.secondary }}>
+          <div style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
             {props.selection.allowFallback
               ? 'Engines are tried in order and the first one that can route wins. The route is labelled with whichever engine actually answered.'
               : 'Only the engine above may answer. If it cannot route, the request fails instead of quietly using another one.'}
@@ -168,7 +168,7 @@ export default function EnginesScreen(props: {
 
         {(chosen === 'valhalla-simplerouting' || chosen === ANY_ONLINE) && (
           <div className="field">
-            <label htmlFor="api-key-input" style={{ ...T.sub2, color: ink.secondary }}>API key (Simplerouting.io)</label>
+            <label htmlFor="api-key-input" style={{ ...T.sub2, color: 'var(--ink-secondary)' }}>API key (Simplerouting.io)</label>
             <div className="field-row">
               <input
                 id="api-key-input"
@@ -200,7 +200,7 @@ export default function EnginesScreen(props: {
                 Remove
               </button>
             </div>
-            <span style={{ ...T.sub3, color: props.apiKey ? semantic.ok : ink.tertiary }}>
+            <span style={{ ...T.sub3, color: props.apiKey ? 'var(--semantic-ok, #7FD3A0)' : 'var(--ink-tertiary)' }}>
               {props.apiKey
                 ? 'Saved on this device. It is sent to Simplerouting.io and nowhere else.'
                 : 'Stored on this device only. It is sent to Simplerouting.io and nowhere else.'}
@@ -209,7 +209,7 @@ export default function EnginesScreen(props: {
         )}
         {(chosen === 'valhalla-custom' || chosen === ANY_ONLINE) && (
           <div className="field">
-            <label htmlFor="endpoint-input" style={{ ...T.sub2, color: ink.secondary }}>Custom endpoint</label>
+            <label htmlFor="endpoint-input" style={{ ...T.sub2, color: 'var(--ink-secondary)' }}>Custom endpoint</label>
             <div className="field-row">
               <input
                 id="endpoint-input"
@@ -236,12 +236,12 @@ export default function EnginesScreen(props: {
               </button>
             </div>
             {endpointTouched && endpointProblem && (
-              <span id="endpoint-error" role="alert" style={{ ...T.sub3, color: semantic.danger }}>
+              <span id="endpoint-error" role="alert" style={{ ...T.sub3, color: 'var(--semantic-danger, #F2B8B5)' }}>
                 {endpointProblem}
               </span>
             )}
             {endpointTouched && !endpointProblem && props.endpoint && (
-              <span style={{ ...T.sub3, color: semantic.ok }}>
+              <span style={{ ...T.sub3, color: 'var(--semantic-ok, #7FD3A0)' }}>
                 Saved on this device.
               </span>
             )}
@@ -254,23 +254,23 @@ export default function EnginesScreen(props: {
             <div style={T.body3m}>
               Answered by {describeProvenance(props.provenance.used, props.provenance.fellBack)}
             </div>
-            <div style={{ ...T.sub3, color: ink.secondary, marginBottom: DP.P2 }}>
+            <div style={{ ...T.sub3, color: 'var(--ink-secondary)', marginBottom: DP.P2 }}>
               {props.provenance.totalMs} ms total ·{' '}
               {hasManeuvers(props.provenance.used)
                 ? 'turn-by-turn available'
                 : 'no turn-by-turn from this engine'}
             </div>
             {props.provenance.attempts.map((a) => (
-              <div key={a.engine} style={{ ...T.sub3, color: ink.secondary, marginBottom: DP.P1 / 2 }}>
+              <div key={a.engine} style={{ ...T.sub3, color: 'var(--ink-secondary)', marginBottom: DP.P1 / 2 }}>
                 <span
                   style={{
                     color: a.outcome === 'served'
-                      ? semantic.ok
+                      ? 'var(--semantic-ok, #7FD3A0)'
                       : a.outcome === 'not-tried'
-                        ? ink.secondary
+                        ? 'var(--ink-secondary)'
                         : a.outcome === 'skipped'
-                          ? ink.secondary
-                          : semantic.danger,
+                          ? 'var(--ink-secondary)'
+                          : 'var(--semantic-danger, #F2B8B5)',
                   }}
                 >
                   {describeAttempt(a)}
@@ -280,7 +280,7 @@ export default function EnginesScreen(props: {
           </div>
         ) : (
           <div className="hint-card">
-            <div style={{ ...T.sub3, color: ink.secondary }}>
+            <div style={{ ...T.sub3, color: 'var(--ink-secondary)' }}>
               No route requested yet, so no engine has proven itself.
             </div>
           </div>
@@ -297,7 +297,7 @@ export default function EnginesScreen(props: {
                 role="status"
                 style={{
                   ...T.sub3,
-                  color: !probe ? ink.tertiary : probe.ok ? semantic.ok : semantic.danger,
+                  color: !probe ? 'var(--ink-tertiary)' : probe.ok ? 'var(--semantic-ok, #7FD3A0)' : 'var(--semantic-danger, #F2B8B5)',
                 }}
               >
                 {!probe

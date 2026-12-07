@@ -54,6 +54,14 @@ const sw = globalThis as unknown as ServiceWorkerGlobalScope;
 
 const VERSION = typeof __CANOPY_BUILD__ === 'string' ? __CANOPY_BUILD__ : 'dev';
 const CACHE = `canopy-shell-${VERSION}`;
+const TTS_CACHE = 'canopy-tts-v1';
+
+function isCapacitorOrigin(loc: WorkerLocation): boolean {
+  return (
+    loc.protocol === 'capacitor:' ||
+    (loc.hostname === 'localhost' && loc.protocol === 'https:' && loc.port === '')
+  );
+}
 
 /**
  * The shell, minus the hashed assets.
@@ -184,12 +192,22 @@ sw.addEventListener('fetch', (event) => {
   if (url.origin !== sw.location.origin) return;
 
   // The speech model (`tts/`) is not the shell and must not enter its cache:
-  // it is ~110 MB that the APK already serves from its own package, and a copy
-  // in `CacheStorage` would double its footprint on the device for nothing. On
-  // the web build the host's HTTP cache is the right layer for it — a model
-  // pinned by hash in `tools/fetch-tts.mjs` is immutable content, so a cached
-  // hit and a network hit are the same bytes. Passed through untouched.
-  if (url.pathname.includes('/tts/')) return;
+  // on Capacitor Android (`https://localhost` with no port) the APK already
+  // serves it from its own package, so pass through untouched. On PWA/web
+  // origins, serve cache-first from `TTS_CACHE` when populated on demand via
+  // `CACHE_TTS`, otherwise fall through to the network.
+  if (url.pathname.includes('/tts/')) {
+    if (isCapacitorOrigin(sw.location)) return;
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(TTS_CACHE);
+        const hit = await cache.match(req, { ignoreVary: true, ignoreSearch: true });
+        if (hit) return hit;
+        return fetch(req);
+      })(),
+    );
+    return;
+  }
 
   /**
    * Look a request up by URL alone.
@@ -268,6 +286,52 @@ sw.addEventListener('fetch', (event) => {
       const res = await fetch(req);
       if (res.ok) await cache.put(req, res.clone());
       return res;
+    })(),
+  );
+});
+
+sw.addEventListener('message', (event) => {
+  const data = event.data as { type?: unknown; urls?: unknown } | null;
+  if (!data || data.type !== 'CACHE_TTS' || !Array.isArray(data.urls)) return;
+  if (isCapacitorOrigin(sw.location)) return;
+  const urls = data.urls.filter((u): u is string => typeof u === 'string' && u.length > 0);
+  const replyTo = event.source;
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(TTS_CACHE);
+      let cached = 0;
+      let failed = 0;
+      for (const raw of urls) {
+        try {
+          const target = new URL(raw, sw.location.href);
+          if (target.origin !== sw.location.origin || !target.pathname.includes('/tts/')) {
+            failed++;
+            continue;
+          }
+          const existing = await cache.match(target.href, { ignoreVary: true, ignoreSearch: true });
+          if (existing) {
+            cached++;
+            continue;
+          }
+          const res = await fetch(target.href);
+          const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+          if (res.ok && !ct.includes('text/html')) {
+            await cache.put(target.href, res);
+            cached++;
+          } else {
+            failed++;
+          }
+        } catch {
+          failed++;
+        }
+      }
+      const msg = { type: 'CACHE_TTS_DONE', cached, failed, total: urls.length };
+      if (replyTo && 'postMessage' in replyTo) {
+        replyTo.postMessage(msg);
+      } else {
+        const clients = await sw.clients.matchAll({ type: 'window' });
+        for (const client of clients) client.postMessage(msg);
+      }
     })(),
   );
 });
