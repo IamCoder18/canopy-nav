@@ -444,4 +444,35 @@ describe('multi-region index isolation', () => {
     }
     void mkRegion;
   });
+
+  it('indexes named building POIs with brand and street address on raw OSM imports', () => {
+    const xml = `<osm>
+  <node id="1" lat="50.9829" lon="-114.0345"/>
+  <node id="2" lat="50.9829" lon="-114.0335"/>
+  <node id="3" lat="50.9835" lon="-114.0335"/>
+  <node id="4" lat="50.9835" lon="-114.0345"/>
+  <way id="177854505">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+    <tag k="building" v="yes"/>
+    <tag k="shop" v="supermarket"/>
+    <tag k="name" v="Walmart Supercentre"/>
+    <tag k="brand" v="Walmart"/>
+    <tag k="addr:housenumber" v="7979"/>
+    <tag k="addr:street" v="11 Street SE"/>
+    <tag k="addr:city" v="Calgary"/>
+    <tag k="addr:postcode" v="T2H 0B8"/>
+  </way>
+</osm>`;
+    const { nodes, ways } = parseOsmXml(xml);
+    const ds = buildDataset(nodes, ways);
+    const poi = ds.gaz.find((e) => e.name === 'Walmart Supercentre');
+    expect(poi).toBeDefined();
+    expect(poi?.id).toBe('way/177854505');
+    expect(poi?.cat).toBe('supermarket');
+    expect(poi?.brand).toBe('Walmart');
+    expect(poi?.house).toBe('7979');
+    expect(poi?.street).toBe('11 Street SE');
+    expect(poi?.city).toBe('Calgary');
+    expect(poi?.postcode).toBe('T2H 0B8');
+  });
 });

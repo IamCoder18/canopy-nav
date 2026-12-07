@@ -38,8 +38,20 @@ export function scoreOnlineHit(
   importance: number | undefined,
   pos: LatLng,
   near: LatLng,
+  brand?: string,
 ): number {
-  const base = scoreText(q, name) ?? 480;
+  const nameScore = scoreText(q, name);
+  const brandScore = brand ? scoreText(q, brand) : null;
+  let base: number;
+  if (nameScore != null && brandScore != null) {
+    base = Math.max(nameScore, brandScore - 5);
+  } else if (nameScore != null) {
+    base = nameScore;
+  } else if (brandScore != null) {
+    base = brandScore - 5;
+  } else {
+    base = 480;
+  }
   const imp = Math.min(120, (importance ?? 0.25) * 120);
   return base + imp - distanceBias(near, pos);
 }

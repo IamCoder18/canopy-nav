@@ -100,6 +100,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(PackFilesPlugin.class);
+        registerPlugin(PackSearchPlugin.class);
         super.onCreate(savedInstanceState);
         audioHelper = new CanopyAudioHelper(getApplicationContext());
         applyImmersiveMode();

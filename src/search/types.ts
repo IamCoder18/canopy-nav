@@ -11,6 +11,15 @@ export function searchType(e: Pick<GazEntry, 'cat' | 'type' | 'osm'>): { label: 
   return { label: label[0]?.toUpperCase()+label.slice(1), icon: 'poi' };
 }
 export function searchContext(e: GazEntry, region?: string): string {
-  const admin = [e.city,e.state,e.country].filter(Boolean);
-  return [searchType(e).label, ...(admin.length ? [...new Set(admin)] : region ? [region] : [])].join(' · ');
+  const t = e.type ?? e.cat;
+  const isStreetOrHouse = t === 'house' || t === 'address' || t === 'street' || e.cat === 'street' || e.cat === 'address';
+  const addr = !isStreetOrHouse
+    ? [e.house != null ? String(e.house) : '', e.street].filter(Boolean).join(' ').trim()
+    : '';
+  const admin = [e.suburb, e.city, e.state, e.country].filter(Boolean);
+  return [
+    searchType(e).label,
+    ...(addr ? [addr] : []),
+    ...(admin.length ? [...new Set(admin)] : region ? [region] : []),
+  ].join(' · ');
 }

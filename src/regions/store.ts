@@ -385,6 +385,13 @@ export async function removeRegion(id: string): Promise<string | null> {
   regionLib.remove(id);
   engines.get(id)?.dispose();
   engines.delete(id);
+  try {
+    const { closeNativeSearchIndex } = await import('../search/nativeSearch');
+    await closeNativeSearchIndex(id);
+  } catch { /* ignore */ }
+  try {
+    (await import('../search/client')).getSearchClient().removeRegion(id);
+  } catch { /* ignore */ }
   // The pack is the region's too: leaving it would keep routing (and keep
   // spending its bytes) for a map the driver has deleted.
   let problem: string | null = null;

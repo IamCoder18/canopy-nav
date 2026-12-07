@@ -49,7 +49,7 @@ for (;;) {
   await new Promise((r) => setTimeout(r, 500));
 }
 const manifest = await (await fetch(`${base}/v1/builds/${id}/artifacts`, { headers })).json();
-check(manifest.format === 'canopy-bundle/1' && manifest.artifacts.length === 3, 'manifest');
+check(manifest.format === 'canopy-bundle/1' && manifest.artifacts.length === 4, 'manifest');
 for (const a of manifest.artifacts) {
   const r = await fetch(`${base}/v1/builds/${id}/artifacts/${a.name}`, { headers });
   const bytes = await r.arrayBuffer();

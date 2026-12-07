@@ -74,6 +74,10 @@ export interface OsmDataset {
   /** Stored PMTiles archive key; portable styles consume it as vector data. */
   basemap?: string;
   buildId?: string;
+  /** Stored SQLite FTS4 search index region id on Android native packs. */
+  searchDb?: string;
+  /** Total indexed place count when `gaz` is backed by native SQLite. */
+  gazCount?: number;
   gaz: GazEntry[];
   roads: RenderLine[];
   water: RenderPoly[];
@@ -468,10 +472,16 @@ export function buildDataset(
     return i;
   };
 
-  // Pass 1 — collect tagged nodes (junctions, place markers, POIs).
+  // Pass 1 — collect tagged nodes (junctions, place markers, POIs, addresses).
   for (const n of nodes.values()) {
     const t = (n as RawNode & { tags?: Record<string, string> }).tags;
-    if (t && (t.place || t.amenity || t.shop || t.tourism || t.leisure || t.highway)) {
+    if (
+      t && (
+        t.name || t.place || t.amenity || t.shop || t.tourism || t.leisure ||
+        t.highway || t.office || t.craft || t.healthcare || t.historic ||
+        t.aeroway || t.railway || t['addr:housenumber']
+      )
+    ) {
       nodeTags.set(n.id, t);
     }
   }
@@ -693,17 +703,79 @@ let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
     if (lat < south) south = lat; if (lat > north) north = lat;
   }
 
-  // Place / POI nodes.
+  const splitVals = (raw: string | undefined): string[] =>
+    raw ? raw.split(';').map((s) => s.trim()).filter(Boolean) : [];
+  const collectAlt = (t: Record<string, string>, primaryName: string): string[] | undefined => {
+    const alts = new Set<string>();
+    for (const k of ['alt_name', 'official_name', 'short_name', 'old_name', 'loc_name', 'brand', 'branch', 'operator', 'ref']) {
+      for (const v of splitVals(t[k])) {
+        if (v !== primaryName) alts.add(v);
+      }
+    }
+    return alts.size ? [...alts] : undefined;
+  };
+  const extraFields = (t: Record<string, string>, primaryName?: string): Partial<GazEntry> => {
+    const out: Partial<GazEntry> = {};
+    if (t['addr:housenumber']) out.house = t['addr:housenumber'].trim();
+    if (t['addr:street']) out.street = t['addr:street'].trim();
+    if (t['addr:city']) out.city = t['addr:city'].trim();
+    const state = t['addr:state'] ?? t['addr:province'];
+    if (state) out.state = state.trim();
+    const suburb = t['addr:suburb'] ?? t['addr:neighbourhood'];
+    if (suburb) out.suburb = suburb.trim();
+    if (t['addr:postcode']) out.postcode = t['addr:postcode'].trim();
+    if (t.brand) out.brand = t.brand.trim();
+    if (t.branch) out.branch = t.branch.trim();
+    if (t.cuisine) out.cuisine = t.cuisine.trim();
+    if (primaryName) {
+      const alt = collectAlt(t, primaryName);
+      if (alt) out.alt = alt;
+    }
+    return out;
+  };
+
+  // Place / POI / address nodes.
   for (const [osmId, tags] of nodeTags) {
-    if (!tags.name) continue;
     const n = nodes.get(osmId);
     if (!n) continue;
-    const cat = tags.place ?? tags.amenity ?? tags.shop ?? tags.tourism ?? tags.leisure ??
-      tags.historic ?? tags.railway ?? tags.natural ?? 'place';
-    const rank = tags.place === 'city' || tags.place === 'town' ? 100 :
-      tags.place === 'village' ? 90 : tags.place === 'suburb' || tags.place === 'neighbourhood' ? 60 :
-      PLACE_CATS[tags.amenity ?? ''] ? 70 : 50;
-    gaz.push({ name: tags.name, lat: n.lat, lon: n.lon, cat, rank });
+    const hasPoiTag = !!(
+      tags.amenity || tags.shop || tags.tourism || tags.leisure ||
+      tags.office || tags.craft || tags.healthcare || tags.historic ||
+      tags.aeroway || tags.railway
+    );
+    const primaryName = tags.name?.trim() || (hasPoiTag ? tags.brand?.trim() : undefined);
+    if (primaryName) {
+      const cat = tags.place ?? tags.amenity ?? tags.shop ?? tags.tourism ?? tags.leisure ??
+        tags.office ?? tags.craft ?? tags.healthcare ?? tags.historic ?? tags.aeroway ?? tags.railway ?? tags.natural ?? 'place';
+      const rank = tags.place === 'city' || tags.place === 'town' ? 100 :
+        tags.place === 'village' ? 90 : tags.place === 'suburb' || tags.place === 'neighbourhood' ? 60 :
+        PLACE_CATS[tags.amenity ?? ''] ? 70 : 50;
+      gaz.push({
+        id: `node/${osmId}`,
+        name: primaryName,
+        lat: n.lat,
+        lon: n.lon,
+        cat,
+        rank,
+        ...extraFields(tags, primaryName),
+      });
+    } else if (tags['addr:housenumber'] && tags['addr:street']) {
+      const hn = tags['addr:housenumber'].trim();
+      const st = tags['addr:street'].trim();
+      if (hn && st) {
+        const houseVal: number | string = /^\d+$/.test(hn) ? Number(hn) : hn;
+        gaz.push({
+          id: `node/${osmId}`,
+          name: `${st} ${hn}`,
+          lat: n.lat,
+          lon: n.lon,
+          cat: 'address',
+          rank: 40,
+          ...extraFields(tags),
+          house: houseVal,
+        });
+      }
+    }
   }
 
   // Streets: keep their geometry so house numbers can be projected onto them.
@@ -729,34 +801,48 @@ let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
       });
     }
 
-    // Named areas worth searching.
-    if (t.name && !t.highway) {
-      const cat = t.amenity ?? t.shop ?? t.tourism ?? t.leisure ?? t.landuse ?? t.natural ??
-        t.historic ?? t.building ?? t.office ?? t.craft ?? t.healthcare;
-      if (!cat) continue;
-      let cx = 0, cy = 0;
-      const pts: LatLng[] = [];
-      for (const ref of w.refs) {
-        const n = nodes.get(ref);
-        if (n) { pts.push([n.lon, n.lat]); cx += n.lon; cy += n.lat; }
+    // Named areas and building POIs worth searching (including Walmart, IKEA, malls, hospitals).
+    const hasWayPoi = !!(
+      t.amenity || t.shop || t.tourism || t.leisure || t.office ||
+      t.craft || t.healthcare || t.historic || t.aeroway || t.railway
+    );
+    const wayName = t.name?.trim() || (hasWayPoi ? t.brand?.trim() : undefined);
+    if (wayName && !t.highway) {
+      const cat = t.amenity ?? t.shop ?? t.tourism ?? t.leisure ??
+        t.office ?? t.craft ?? t.healthcare ?? t.historic ?? t.aeroway ?? t.railway ??
+        t.landuse ?? t.natural ?? t.building;
+      if (cat) {
+        let cx = 0, cy = 0;
+        const pts: LatLng[] = [];
+        for (const ref of w.refs) {
+          const n = nodes.get(ref);
+          if (n) { pts.push([n.lon, n.lat]); cx += n.lon; cy += n.lat; }
+        }
+        if (pts.length) {
+          gaz.push({
+            id: `way/${w.id}`,
+            name: wayName, lon: cx / pts.length, lat: cy / pts.length, cat,
+            rank: (t.landuse || t.natural) && !hasWayPoi ? 20 : 65,
+            ...extraFields(t, wayName),
+          });
+        }
       }
-      if (!pts.length) continue;
-      if (t.building) continue; // far too many to index
-      gaz.push({
-        name: t.name, lon: cx / pts.length, lat: cy / pts.length, cat,
-        rank: t.landuse || t.natural ? 20 : 65,
-      });
     }
 
-    // House numbers, for "123 Main St".
-    if (t['addr:housenumber'] && t['addr:street']) {
-      const hn = parseInt(t['addr:housenumber'], 10);
-      if (!isNaN(hn)) {
+    // House numbers, for "123 Main St" (only emit bare address rows when unnamed).
+    if (!wayName && t['addr:housenumber'] && t['addr:street']) {
+      const rawHn = t['addr:housenumber'].trim();
+      const hn = parseInt(rawHn, 10);
+      if (rawHn) {
         const n = nodes.get(w.refs[0]);
         if (n) {
+          const houseVal: number | string = !isNaN(hn) && String(hn) === rawHn ? hn : rawHn;
           gaz.push({
-            name: `${t['addr:street']} ${hn}`, lat: n.lat, lon: n.lon,
-            cat: 'address', rank: 40, street: t['addr:street'], house: hn,
+            id: `way/${w.id}`,
+            name: `${t['addr:street'].trim()} ${rawHn}`, lat: n.lat, lon: n.lon,
+            cat: 'address', rank: 40,
+            ...extraFields(t),
+            house: houseVal,
           });
         }
       }

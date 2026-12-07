@@ -14,7 +14,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { fold, foldTokens, tokenForms } from '../src/search/text';
+import { fold, foldTokens, tokenForms, charMask, popcount32 } from '../src/search/text';
 import { fuzzyTolerance, editDistance } from '../src/search/fuzzy';
 import {
   parseQuery, parseCoordinateQuery, scoreName, scoreText, scoreGazetteer, searchGazetteer,
@@ -120,11 +120,10 @@ describe('scoreName tiers', () => {
     expect(fuzzy).toBeGreaterThan(0);
   });
 
-  it('keeps the pre-fuzzy score identities for exact and prefix', () => {
-    // These two constants are load-bearing: they are the ordering drivers have
-    // already learned from the app, and `test/regions.spec.ts` mirrors them.
+  it('keeps score identities for exact, word-boundary prefix, and mid-word prefix', () => {
     expect(score('banff', 'Banff')).toBe(1000);
-    expect(score('banff', 'Banff Springs')).toBe(800 - (13 - 5));
+    expect(score('banff', 'Banff Springs')).toBe(900 - Math.min(40, 13 - 5));
+    expect(score('banff', 'Banffshire')).toBe(800 - (10 - 5));
   });
 
   it('tolerates a dropped letter', () => {
@@ -438,6 +437,116 @@ describe('parseCoordinateQuery and coordinate search', () => {
     expect(idx.byLen.get(1)).toEqual(['a']);
     expect(idx.byLen.get(7)).toEqual(['calgary']);
     expect(idx.byLen.get(5)).toEqual(['banff']);
+  });
+
+  it('ranks nearby Walmart Supercentre (7979 11 St SE) ahead of distant bare Walmart from IKEA Calgary', () => {
+    const ikeaCalgary: [number, number] = [-114.0419, 50.9803];
+    const deerfootWalmart: GazEntry = {
+      id: 'way/177854505',
+      name: 'Walmart Supercentre',
+      brand: 'Walmart',
+      cat: 'supermarket',
+      type: 'poi',
+      osm: 'way/supermarket',
+      rank: 40,
+      house: '7979',
+      street: '11 Street SE',
+      suburb: 'Deerfoot Meadows',
+      city: 'Calgary',
+      state: 'Alberta',
+      postcode: 'T2H 0B8',
+      lat: 50.9829,
+      lon: -114.0345,
+    };
+    const farBareWalmart: GazEntry = {
+      id: 'node/999000',
+      name: 'Walmart',
+      brand: 'Walmart',
+      cat: 'supermarket',
+      type: 'poi',
+      osm: 'node/supermarket',
+      rank: 40,
+      lat: 51.0900,
+      lon: -114.2000, // ~16.5 km away
+    };
+    const hits = scoreGazetteer([farBareWalmart, deerfootWalmart], 'Walmart', ikeaCalgary, 10);
+    expect(hits).toHaveLength(2);
+    expect(hits[0].entry.id).toBe('way/177854505');
+  });
+
+  it('matches composite queries across name, brand, address, postcode, and cuisine', () => {
+    const gaz: GazEntry[] = [
+      {
+        id: 'way/177854505',
+        name: 'Walmart Supercentre',
+        brand: 'Walmart',
+        cat: 'supermarket',
+        rank: 40,
+        house: '7979',
+        street: '11 Street SE',
+        city: 'Calgary',
+        state: 'AB',
+        postcode: 'T2H 0B8',
+        lat: 50.9829,
+        lon: -114.0345,
+      },
+      {
+        id: 'node/555',
+        name: 'Chandigarh Curry House',
+        cat: 'restaurant',
+        cuisine: 'indian;curry',
+        rank: 35,
+        house: '915',
+        street: '6 Ave SW',
+        city: 'Calgary',
+        lat: 51.0478,
+        lon: -114.0825,
+      },
+    ];
+
+    expect(scoreGazetteer(gaz, 'Walmart 11 St', NEAR, 5)[0]?.entry.id).toBe('way/177854505');
+    expect(scoreGazetteer(gaz, 'Walmart Calgary', NEAR, 5)[0]?.entry.id).toBe('way/177854505');
+    expect(scoreGazetteer(gaz, '7979 11 St SE Calgary', NEAR, 5)[0]?.entry.id).toBe('way/177854505');
+    expect(scoreGazetteer(gaz, 'T2H 0B8', NEAR, 5)[0]?.entry.id).toBe('way/177854505');
+    expect(scoreGazetteer(gaz, 'indian restaurant', NEAR, 5)[0]?.entry.id).toBe('node/555');
+  });
+
+  it('keeps the 28-bit charMask fuzzy filter sound relative to full Levenshtein', () => {
+    const vocab = [
+      'calgary', 'currie', 'curry', 'walmart', 'supercentre', 'hwy1', 'highway',
+      'memorial', 'chandigarh', 'restaurant', 'sainte', 'lakeside', 't2h', '7979',
+    ];
+    const gaz = vocab.map((w, i) => entry(w, 50, { lat: NEAR[1] + i * 0.0001 }));
+    const idx = searchIndex(gaz);
+
+    const probes = ['calgry', 'walmrt', 'suprecenter', 'resturant', 'hwyy1', 'chandigrh', 'memoral'];
+    for (const q of probes) {
+      const tol = fuzzyTolerance(q.length);
+      const qMask = charMask(q);
+
+      // Direct charMask invariant check against brute-force edit distance:
+      for (const [len, toks] of idx.byLen) {
+        if (Math.abs(len - q.length) > tol) continue;
+        const masks = idx.byLenMask.get(len)!;
+        for (let i = 0; i < toks.length; i++) {
+          const d = editDistance(q, toks[i], tol);
+          if (d <= tol) {
+            expect(popcount32(qMask & ~masks[i])).toBeLessThanOrEqual(tol);
+            expect(popcount32(masks[i] & ~qMask)).toBeLessThanOrEqual(tol);
+          }
+        }
+      }
+
+      // End-to-end recall parity vs brute force on the typo query:
+      const pq = parseQuery(q)!;
+      const expected = gaz
+        .filter((e) => scoreName(pq, fold(e.name), foldTokens(e.name)) != null)
+        .map((e) => e.name);
+      const got = scoreGazetteer(gaz, q, NEAR, 20).map((h) => h.entry.name);
+      for (const name of expected) {
+        expect(got).toContain(name);
+      }
+    }
   });
 });
 

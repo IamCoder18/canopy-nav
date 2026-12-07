@@ -30,7 +30,18 @@ export function isInterestingTag(k: string): boolean {
     k === 'aeroway' ||
     k === 'historic' ||
     k === 'man_made' ||
+    k === 'brand' ||
+    k === 'branch' ||
+    k === 'operator' ||
+    k === 'cuisine' ||
+    k === 'alt_name' ||
+    k === 'short_name' ||
     k === 'addr:housenumber' ||
-    k === 'addr:street'
+    k === 'addr:street' ||
+    k === 'addr:city' ||
+    k === 'addr:postcode' ||
+    k === 'addr:suburb' ||
+    k === 'addr:province' ||
+    k === 'addr:state'
   );
 }

@@ -45,6 +45,13 @@ fn interesting(t: &Tags) -> bool {
         "amenity",
         "shop",
         "tourism",
+        "office",
+        "healthcare",
+        "craft",
+        "historic",
+        "aeroway",
+        "railway",
+        "brand",
     ]
     .iter()
     .any(|k| t.contains_key(*k))

@@ -148,7 +148,9 @@ export function haversineM(lon1: number, lat1: number, lon2: number, lat2: numbe
  */
 export function distanceBias(near: LatLng, pos: LatLng): number {
   const d = haversineM(near[0], near[1], pos[0], pos[1]);
-  return Math.min(120, d / 500) + Math.min(350, Math.max(0, d - 200_000) / 3000);
+  const local = (140 * Math.log1p(d / 2000)) / Math.log1p(50);
+  const regional = Math.min(350, Math.max(0, d - 200_000) / 3000);
+  return local + regional;
 }
 
 export function bearing(a: LatLng, b: LatLng): number {

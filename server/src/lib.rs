@@ -49,6 +49,11 @@ impl From<serde_json::Error> for Error {
         Self::new("internal", e.to_string())
     }
 }
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::new("internal", e.to_string())
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]

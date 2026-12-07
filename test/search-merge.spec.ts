@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { distanceBias } from '../src/geo';
 import {
   mergeHits, labelKey, scoreOnlineHit, scoreSavedHit, highlightRanges,
   type RankedHit,
@@ -84,14 +85,30 @@ describe('mergeHits', () => {
     expect(mergeHits([a, sameSource])).toHaveLength(2);
   });
 
-  it('collapses a repeated name to its best-ranked row', () => {
-    // By design (see `mergeHits`): "Safeway, Safeway, Safeway" is not a list of
-    // three places to a driver picking one destination. The ranking decides
-    // which copy is shown — the nearest, best match — and the rest are noise.
+  it('collapses a repeated name to its best-ranked row unless identities differ', () => {
+    // Same name without distinct identities collapses so legacy entries stay deduped.
     const near = hit({ label: 'Safeway', source: 'offline', score: 800, pos: at(0) });
     const far = hit({ label: 'Safeway', source: 'offline', score: 700, pos: at(0.2) });
     expect(mergeHits([near, far])).toHaveLength(1);
     expect(mergeHits([near, far])[0].pos).toEqual(near.pos);
+
+    // Distinct chain branches (>250 m apart) with distinct identities must both survive.
+    const branchA = hit({
+      label: 'Walmart Supercentre', identity: 'way/177854505',
+      source: 'offline', score: 900, pos: [-114.0345, 50.9829],
+    });
+    const branchB = hit({
+      label: 'Walmart Supercentre', identity: 'way/999000111',
+      source: 'online', score: 850, pos: [-114.1500, 51.0900],
+    });
+    expect(mergeHits([branchA], [branchB])).toHaveLength(2);
+
+    // The same branch within 250 m from two providers still collapses to one row.
+    const onlineDup = hit({
+      label: 'Walmart Supercentre', identity: 'osm/other',
+      source: 'online', score: 880, pos: [-114.0346, 50.9830],
+    });
+    expect(mergeHits([branchA], [onlineDup])).toHaveLength(1);
   });
 });
 
@@ -115,7 +132,14 @@ describe('scoreOnlineHit', () => {
   it('applies the same distance bias as offline ranking', () => {
     const near = scoreOnlineHit('museum', 'Museum', 0.5, at(0), NEAR);
     const far = scoreOnlineHit('museum', 'Museum', 0.5, at(1), NEAR);
-    expect(near - far).toBeCloseTo(120, 6); // the gentle term caps at 120
+    expect(near - far).toBeCloseTo(distanceBias(NEAR, at(1)), 6);
+  });
+
+  it('scores an online hit on its brand when the POI name omits the brand', () => {
+    const brandHit = scoreOnlineHit('walmart', 'Supercentre', 0.5, at(0), NEAR, 'Walmart');
+    const unrelatedFloor = scoreOnlineHit('walmart', 'Supercentre', 0.5, at(0), NEAR);
+    expect(brandHit).toBeGreaterThan(unrelatedFloor);
+    expect(brandHit).toBeGreaterThan(900);
   });
 
   it('does not let a name match across the continent beat the street down the road', () => {

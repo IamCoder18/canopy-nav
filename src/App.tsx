@@ -9,9 +9,7 @@ import {
   mergeHits, highlightRanges,
   type RankedHit, type HitSource,
 } from './search/results';
-import { searchPlaces, reverseGeocode, searchCategoryOnline, CATEGORIES, type Place } from './nav/geocode';
-import { reverseGeocodeOffline } from './search/reverse';
-import { parseGeoUri } from './nav/geoUri';
+import type { Place } from './nav/geocode';
 import {
   resolveRoute, isOnline, watchConnectivity, PROVIDERS, localToRoute,
   NoRouteError, type ProviderId, type EngineAttempt,
@@ -54,7 +52,9 @@ import {
   readBluetoothSco, writeBluetoothSco,
   readSavedLists, savePlaceToList, removePlaceFromList, createSavedList, importSavedPlacesJson,
   readPackServers, readActivePackServerId,
+  readSearchSettings, writeSearchSettings,
   type PlaceSlot, type SavedPlace, type SavedList, type RecentSearch, type StoredAvoidances, type AudioMode,
+  type SearchSettings,
 } from './settings';
 import { describeError } from './errors';
 import { useTextScale } from './textscale';
@@ -288,6 +288,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   });
   const [apiKey, setApiKey] = useState(() => readApiKey());
   const [endpoint, setEndpoint] = useState(() => readEndpoint());
+  const [searchSettings, setSearchSettings] = useState<SearchSettings>(() => readSearchSettings());
 
   const [dataset, setDataset] = useState<OsmDataset | null>(null);
   const regions = useRegions();
@@ -558,11 +559,12 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       writeThemeMode(themeMode),
       writeBasemapMode(basemapMode),
       writeBluetoothSco(bluetoothSco),
+      writeSearchSettings(searchSettings),
     ].filter((p): p is string => p !== null);
     setSettingsNotice(problems.length ? problems[0] : null);
   }, [
     selection.preferred, selection.allowFallback, units, apiKey, endpoint,
-    avoidances, audioMode, themeMode, basemapMode, bluetoothSco,
+    avoidances, audioMode, themeMode, basemapMode, bluetoothSco, searchSettings,
   ]);
   // Valhalla expects km/miles; our formatters expect metric/imperial.
   const valhallaUnits: 'km' | 'miles' = units === 'imperial' ? 'miles' : 'km';
@@ -1894,23 +1896,29 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   const dropPin = useCallback((pos: LatLng, presetLabel?: string) => {
     const seq = ++pinReqSeq.current;
     setSelectedPin(pos);
-    const gaz = regionLib.bestFor(pos)?.dataset.gaz ?? dataset?.gaz ?? [];
-    const off = reverseGeocodeOffline(pos, gaz);
-    setPinPlace(
-      presetLabel
-        ? { label: presetLabel, detail: off?.detail, category: off?.category }
-        : off
-          ? { label: off.label, detail: off.detail, category: off.category }
-          : null,
-    );
+    setPinPlace(presetLabel ? { label: presetLabel } : null);
+    let onlineSettled = false;
+    void import('./search/client')
+      .then(({ getSearchClient }) => getSearchClient().reverseGeocode(regions, dataset, pos))
+      .then((asyncOff) => {
+        if (seq !== pinReqSeq.current || onlineSettled || !asyncOff) return;
+        setPinPlace(
+          presetLabel
+            ? { label: presetLabel, detail: asyncOff.detail, category: asyncOff.category }
+            : { label: asyncOff.label, detail: asyncOff.detail, category: asyncOff.category },
+        );
+      })
+      .catch(() => { /* keep coords fallback */ });
     if (!online) {
       setPinLoading(false);
       return;
     }
     setPinLoading(true);
-    void reverseGeocode(pos)
+    void import('./nav/geocode')
+      .then(({ reverseGeocode }) => reverseGeocode(pos))
       .then((res) => {
         if (seq !== pinReqSeq.current || !res[0]) return;
+        onlineSettled = true;
         const p = res[0];
         setPinPlace({
           label: presetLabel || p.name || p.displayName.split(',')[0],
@@ -1922,20 +1930,22 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       .finally(() => {
         if (seq === pinReqSeq.current) setPinLoading(false);
       });
-  }, [dataset, online]);
+  }, [dataset, online, regions]);
 
   const handleOpenUrl = useCallback((raw: string) => {
-    const parsed = parseGeoUri(raw);
-    if (!parsed) return;
-    if (parsed.pos) {
-      setFocus({ center: parsed.pos, zoom: 15, nonce: Date.now() });
-      go('home');
-      dropPin(parsed.pos, parsed.label ?? parsed.query);
-    } else if (parsed.query) {
-      setPendingInitialQuery(parsed.query);
-      setSearchFrom('home');
-      go('search');
-    }
+    void import('./nav/geoUri').then(({ parseGeoUri }) => {
+      const parsed = parseGeoUri(raw);
+      if (!parsed) return;
+      if (parsed.pos) {
+        setFocus({ center: parsed.pos, zoom: 15, nonce: Date.now() });
+        go('home');
+        dropPin(parsed.pos, parsed.label ?? parsed.query);
+      } else if (parsed.query) {
+        setPendingInitialQuery(parsed.query);
+        setSearchFrom('home');
+        go('search');
+      }
+    });
   }, [go, dropPin]);
 
   useEffect(() => {
@@ -2562,6 +2572,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           online={online}
           location={location}
           units={units}
+          searchSettings={searchSettings}
           places={places}
           recents={recents}
           onClearRecents={onClearRecents}
@@ -2652,6 +2663,8 @@ const banner = rerouteNotice ?? routeError ?? null;
           setBluetoothSco={setBluetoothSco}
           avoidances={avoidances}
           setAvoidances={setAvoidances}
+          searchSettings={searchSettings}
+          setSearchSettings={setSearchSettings}
           provenance={provenance}
           storageNotice={settingsNotice}
           headingRef={headingRef}
@@ -3969,24 +3982,6 @@ function laneArrow(dirs: string[]): string {
 
 /* ---------------------------- SearchScreen -------------------------- */
 
-/** Categories to offer, derived from what the downloaded map actually contains. */
-function categoriesFor(regions: ReturnType<typeof useRegions>, dataset: OsmDataset | null) {
-  const counts = new Map<string, number>();
-  const gaz = regions.length ? regions.flatMap((r) => r.dataset.gaz) : (dataset?.gaz ?? []);
-  for (const g of gaz) {
-    if (g.cat === 'street' || g.cat === 'address' || g.cat === 'place') continue;
-    counts.set(g.cat, (counts.get(g.cat) ?? 0) + 1);
-  }
-  const label: Record<string, string> = {
-    amenity: 'Amenities', shop: 'Shops', tourism: 'Attractions', leisure: 'Leisure',
-    office: 'Offices', healthcare: 'Healthcare', historic: 'Historic', craft: 'Craft',
-  };
-  return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 8)
-    .map(([cat, n]) => ({ key: cat, label: label[cat] ?? cat, count: n }));
-}
-
 /* ---------------------------- search hits --------------------------- */
 
 /**
@@ -4039,18 +4034,26 @@ function HighlightedLabel({ label, q }: { label: string; q: string }) {
   return <>{out}</>;
 }
 
+function formatOnlineSub(p: Place, distStr: string): string {
+  const streetLine = [p.house, p.street].filter(Boolean).join(' ').trim();
+  const placeLine = [streetLine, p.city ?? p.suburb ?? p.state].filter(Boolean).join(', ');
+  const fallback = p.displayName.split(',').slice(1, 3).join(',').trim();
+  const addr = placeLine || fallback;
+  return [addr, distStr].filter(Boolean).join(SEP);
+}
+
 /** The badge text for a source. */
 const SOURCE_LABEL: Record<HitSource, string> = {
   offline: 'Offline', online: 'Online', saved: 'Saved',
 };
 
 const QUICK_CATEGORIES: { key: string; label: string }[] = [
-  { key: CATEGORIES.find((c) => c.key === 'fuel')?.key ?? 'fuel', label: 'Gas' },
-  { key: CATEGORIES.find((c) => c.key === 'restaurant')?.key ?? 'restaurant', label: 'Food' },
-  { key: CATEGORIES.find((c) => c.key === 'cafe')?.key ?? 'cafe', label: 'Coffee' },
-  { key: CATEGORIES.find((c) => c.key === 'parking')?.key ?? 'parking', label: 'Parking' },
+  { key: 'fuel', label: 'Gas' },
+  { key: 'restaurant', label: 'Food' },
+  { key: 'cafe', label: 'Coffee' },
+  { key: 'parking', label: 'Parking' },
   { key: 'supermarket', label: 'Groceries' },
-  { key: CATEGORIES.find((c) => c.key === 'hospital')?.key ?? 'hospital', label: 'Hospitals' },
+  { key: 'hospital', label: 'Hospitals' },
 ];
 
 function SearchScreen(props: {
@@ -4064,6 +4067,7 @@ function SearchScreen(props: {
   mapCenter?: LatLng;
   /** Unit system, for the distance shown on every row. */
   units: 'metric' | 'imperial';
+  searchSettings: SearchSettings;
   /** Saved Home/Work: a search source of its own, and listed before typing. */
   places: Partial<Record<PlaceSlot, SavedPlace>>;
   recents: RecentSearch[];
@@ -4083,10 +4087,25 @@ function SearchScreen(props: {
   onPick: (pos: LatLng, label: string) => void;
   onBack: () => void;
 }) {
-  const categories = useMemo(
-    () => categoriesFor(props.regions, props.dataset),
-    [props.regions, props.dataset],
-  );
+  const [categories, setCategories] = useState<{ key: string; label: string; count: number }[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!props.regions.length && !props.dataset) {
+      setCategories([]);
+      return;
+    }
+    void import('./search/client')
+      .then(({ getSearchClient }) => getSearchClient().categories(props.regions, props.dataset))
+      .then((list) => {
+        if (!cancelled) setCategories(list);
+      })
+      .catch(() => {
+        if (!cancelled) setCategories([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [props.regions, props.dataset]);
   const [q, setQ] = useState(props.initialQuery ?? '');
   const [bias,setBias] = useState<'me' | 'map'>('me');
   // Adopt a keyboard-seeded query whenever the screen is reopened.
@@ -4167,13 +4186,16 @@ function SearchScreen(props: {
       return;
     }
     let cancelled = false;
-    void import('./search/gaz').then(({ suggestName }) => {
-      const gaz = props.regions.length
-        ? props.regions.flatMap((r) => r.dataset.gaz)
-        : (props.dataset?.gaz ?? []);
-      const s = suggestName(gaz, searchedTerm);
-      if (!cancelled) setSuggestion(s);
-    });
+    void import('./search/client')
+      .then(({ getSearchClient }) =>
+        getSearchClient().suggest(props.regions, props.dataset, searchedTerm, locationRef.current),
+      )
+      .then((s) => {
+        if (!cancelled) setSuggestion(s);
+      })
+      .catch(() => {
+        if (!cancelled) setSuggestion(null);
+      });
     return () => {
       cancelled = true;
     };
@@ -4225,59 +4247,76 @@ function SearchScreen(props: {
   };
 
   useEffect(() => {
-    // Category browse: combine offline gazetteer matches with online category search.
+    // Category browse: combine offline gazetteer/SQLite matches with online category search.
     if (cat) {
-      const gaz = props.regions.length
-        ? props.regions.flatMap((r) => r.dataset.gaz)
-        : (props.dataset?.gaz ?? []);
       const near = locationRef.current;
+      const multi = props.regions.length > 1;
       const dist = (pos: LatLng) =>
         formatDistance(haversineM(near[0], near[1], pos[0], pos[1]), props.units);
       const distScore = (pos: LatLng) =>
         1000 / (1 + haversineM(near[0], near[1], pos[0], pos[1]) / 1000);
-      const localHits: SearchHit[] = gaz
-        .filter((g) => g.cat === cat)
-        .map((g) => ({
-          label: displayGazName(g),
-          identity: g.id,
-          sub: `${searchContext(g)}${SEP}${dist([g.lon, g.lat])}`,
-          typeIcon: searchType(g).icon,
-          pos: [g.lon, g.lat] as LatLng,
-          source: 'offline' as const,
-          score: distScore([g.lon, g.lat]),
-        }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 20);
-      setResults(mergeHits(localHits));
-      setErr(null);
-      if (!props.online) {
-        setBusy(false);
-        return;
-      }
+
       let cancelled = false;
       const aborted = new AbortController();
+      let latestLocalHits: SearchHit[] = [];
+      let latestOnlineHits: SearchHit[] = [];
       setBusy(true);
-      void searchCategoryOnline(cat, near, 10, aborted.signal)
-        .then((places) => {
+      setErr(null);
+
+      const offlineTask = import('./search/client')
+        .then(({ getSearchClient }) =>
+          getSearchClient().browseCategory(props.regions, props.dataset, cat, near, 25),
+        )
+        .then((hits) => {
           if (cancelled) return;
-          const onlineHits: SearchHit[] = places.map((p: Place) => ({
-            label: p.name,
-            sub: [p.displayName.split(',').slice(1, 3).join(',').trim(), dist([p.lon, p.lat])]
-              .filter(Boolean).join(SEP),
-            pos: [p.lon, p.lat] as LatLng,
-            source: 'online' as const,
-            score: distScore([p.lon, p.lat]) + (p.importance ?? 0),
+          latestLocalHits = hits.map((h) => ({
+            label: displayGazName(h.entry),
+            identity: h.entry.id,
+            sub: `${searchContext(h.entry, multi ? h.regionName : props.regions[0]?.name)}${SEP}${dist([h.entry.lon, h.entry.lat])}`,
+            typeIcon: searchType(h.entry).icon,
+            pos: [h.entry.lon, h.entry.lat] as LatLng,
+            source: 'offline' as const,
+            score: h.score,
           }));
-          setResults(mergeHits(localHits, onlineHits));
+          setResults(mergeHits(latestLocalHits, latestOnlineHits));
         })
-        .catch((e) => {
-          if (!cancelled && (e as { name?: string } | null)?.name !== 'AbortError') {
-            setErr('Online category search unavailable — showing offline results only.');
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setBusy(false);
+        .catch(() => {
+          if (!cancelled) setResults(mergeHits(latestLocalHits, latestOnlineHits));
         });
+
+      const tasks: Promise<unknown>[] = [offlineTask];
+      if (props.online) {
+        const onlineTask = import('./nav/searchProviders')
+          .then(({ searchCategoryOnlineWithProvider }) =>
+            searchCategoryOnlineWithProvider(cat, near, {
+              limit: 12,
+              signal: aborted.signal,
+              config: props.searchSettings,
+            }),
+          )
+          .then((places) => {
+            if (cancelled) return;
+            latestOnlineHits = places.map((p: Place) => ({
+              label: p.name,
+              identity: p.id,
+              sub: formatOnlineSub(p, dist([p.lon, p.lat])),
+              pos: [p.lon, p.lat] as LatLng,
+              source: 'online' as const,
+              score: distScore([p.lon, p.lat]) + (p.importance ?? 0),
+            }));
+            setResults(mergeHits(latestLocalHits, latestOnlineHits));
+          })
+          .catch((e) => {
+            if (!cancelled && (e as { name?: string } | null)?.name !== 'AbortError') {
+              setErr('Online category search unavailable — showing offline results only.');
+            }
+          });
+        tasks.push(onlineTask);
+      }
+
+      void Promise.allSettled(tasks).then(() => {
+        if (!cancelled) setBusy(false);
+      });
       return () => { cancelled = true; aborted.abort(); };
     }
     const term = q.trim();
@@ -4287,123 +4326,132 @@ function SearchScreen(props: {
     // two-character query.
     if (term.length < 2) { setResults([]); setBusy(false); setErr(null); setSearchedTerm(''); return; }
     let cancelled = false;
-    // The in-flight Nominatim request, aborted when the query is superseded.
-    // The `cancelled` flag kept stale *answers* off the screen, but the request
-    // itself ran to completion — costing the shared 1 req/s throttle budget on
-    // answers nobody would see. Aborting is also what keeps a fast typist from
-    // queueing four dead requests behind one live one.
+    // The in-flight online request, aborted when the query is superseded.
     const aborted = new AbortController();
     const here = locationRef.current;
-    const t = setTimeout(async () => {
-      setBusy(true); setErr(null);
-      setSearchedTerm(term);
+    const multi = props.regions.length > 1;
+    const dist = (pos: LatLng) =>
+      formatDistance(haversineM(here[0], here[1], pos[0], pos[1]), props.units);
 
-      // The search engine — matcher, token index, cross-source scoring — loads
-      // here, not at boot. Nothing searches until someone types, and the entry
-      // bundle (parsed on the main thread before the app is interactive) should
-      // not carry a matcher for a query that may never come. First use pays one
-      // module load; after that it is the same instance.
-      const [gaz, merge, all] = await Promise.all([
-        import('./search/gaz'),
-        import('./search/merge'),
-        import('./search/all'),
-      ]);
-      if (cancelled) return;
-      const query = gaz.parseQuery(term);
+    let latestLocalHits: SearchHit[] = [];
+    let latestSavedHits: SearchHit[] = [];
+    let latestOnlineHits: SearchHit[] = [];
+    let offlineSettled = false;
+    let onlineSettled = !props.online;
 
-      // Distance on every row, in the driver's units: "1.2 km · street" answers
-      // "which of these two Fifth Avenues" before the tap, not after.
-      const dist = (pos: LatLng) =>
-        formatDistance(haversineM(here[0], here[1], pos[0], pos[1]), props.units);
+    setBusy(true);
+    setErr(null);
+    setSearchedTerm(term);
 
-      // Offline gazetteer first — instant, no network. Matching, fuzzy
-      // tolerance and ranking all live in `search/gaz.ts`, one engine shared
-      // with the multi-region search.
-      // With more than one region loaded, search every gazetteer and label the
-      // result with its region, otherwise a hit in the "other" province looks
-      // identical to one underfoot.
-      const multi = props.regions.length > 1;
-      const localHits: SearchHit[] = multi
-        ? all.searchAll(regionLib, term, here, 20).map((h) => ({
-            label: displayGazName(h.entry),
-            identity: h.entry.id,
-            sub: `${searchContext(h.entry,h.regionName)}${SEP}${dist([h.entry.lon,h.entry.lat])}`,
-            typeIcon: searchType(h.entry).icon,
-            pos: [h.entry.lon, h.entry.lat] as LatLng,
-            source: 'offline' as const,
-            score: h.score,
-          }))
-        : gaz.scoreGazetteer(props.dataset?.gaz ?? [], term, here, 12).map((h) => ({
-            label: displayGazName(h.entry),
-            identity: h.entry.id,
-            sub: `${searchContext(h.entry,props.regions[0]?.name)}${SEP}${dist([h.entry.lon, h.entry.lat])}`,
-            typeIcon: searchType(h.entry).icon,
-            pos: [h.entry.lon, h.entry.lat] as LatLng,
-            source: 'offline' as const,
-            score: h.score,
-          }));
+    const finishIfDone = () => {
+      if (!cancelled && offlineSettled && onlineSettled) {
+        setBusy(false);
+      }
+    };
 
-      // The driver's own saved places rank on the same scale, with an intent
-      // boost (see `search/merge.ts`): searching "home" is their home before it
-      // is a furniture shop across town — and when the query does not touch a
-      // saved label at all, it is not in the list.
-      const savedHits: SearchHit[] = [];
-      if (query) {
-        for (const [slot, p] of Object.entries(props.places) as [PlaceSlot, SavedPlace][]) {
-          const s = merge.scoreSavedHit(query, p.label, p.pos, here);
-          if (s != null) {
-            savedHits.push({
-              label: p.label,
-              sub: slot === 'home' ? 'Home' : 'Work',
-              pos: p.pos,
-              source: 'saved' as const,
-              score: s,
+    const offlineTimer = setTimeout(async () => {
+      try {
+        const [gaz, merge, clientMod] = await Promise.all([
+          import('./search/gaz'),
+          import('./search/merge'),
+          import('./search/client'),
+        ]);
+        if (cancelled) return;
+        const query = gaz.parseQuery(term);
+        const workerHits = await clientMod
+          .getSearchClient()
+          .search(props.regions, props.dataset, term, here, multi ? 20 : 12);
+        if (cancelled) return;
+
+        latestLocalHits = workerHits.map((h) => ({
+          label: displayGazName(h.entry),
+          identity: h.entry.id,
+          sub: `${searchContext(h.entry, multi ? h.regionName : props.regions[0]?.name)}${SEP}${dist([h.entry.lon, h.entry.lat])}`,
+          typeIcon: searchType(h.entry).icon,
+          pos: [h.entry.lon, h.entry.lat] as LatLng,
+          source: 'offline' as const,
+          score: h.score,
+        }));
+
+        latestSavedHits = [];
+        if (query) {
+          for (const [slot, p] of Object.entries(props.places) as [PlaceSlot, SavedPlace][]) {
+            const s = merge.scoreSavedHit(query, p.label, p.pos, here);
+            if (s != null) {
+              latestSavedHits.push({
+                label: p.label,
+                sub: slot === 'home' ? 'Home' : 'Work',
+                pos: p.pos,
+                source: 'saved' as const,
+                score: s,
+              });
+            }
+          }
+        }
+
+        setResults(mergeHits(latestLocalHits, latestSavedHits, latestOnlineHits));
+      } catch {
+        // Keep any online or saved hits if offline search fails unexpectedly.
+      } finally {
+        offlineSettled = true;
+        finishIfDone();
+      }
+    }, 60);
+
+    const onlineTimer = props.online
+      ? setTimeout(async () => {
+          try {
+            const [gaz, merge, providers] = await Promise.all([
+              import('./search/gaz'),
+              import('./search/merge'),
+              import('./nav/searchProviders'),
+            ]);
+            if (cancelled) return;
+            const query = gaz.parseQuery(term);
+            const places = await providers.searchOnline(term, {
+              near: here,
+              limit: 15,
+              signal: aborted.signal,
+              config: props.searchSettings,
             });
+            if (!cancelled && query) {
+              latestOnlineHits = places.map((p: Place) => ({
+                label: p.name,
+                identity: p.id,
+                sub: formatOnlineSub(p, dist([p.lon, p.lat])),
+                pos: [p.lon, p.lat] as LatLng,
+                source: 'online' as const,
+                score: merge.scoreOnlineHit(query, p.name, p.importance, [p.lon, p.lat], here, p.brand),
+              }));
+              setResults(mergeHits(latestLocalHits, latestSavedHits, latestOnlineHits));
+            }
+          } catch (e) {
+            // A superseded request is not a failure to apologise for: the newer
+            // query is already on screen, and the card would describe a problem
+            // the driver cannot see and did not cause.
+            if (!cancelled && (e as { name?: string } | null)?.name !== 'AbortError') {
+              setErr('Online search unavailable — showing offline results only.');
+            }
+          } finally {
+            onlineSettled = true;
+            finishIfDone();
           }
-        }
-      }
+        }, 300)
+      : undefined;
 
-      // One ranked list across sources, duplicates collapsed (`search/results.ts`).
-      if (!cancelled) setResults(mergeHits(localHits, savedHits));
-
-      // Enrich with Nominatim when there's a network. Online hits are scored on
-      // the same scale and *merged*, not appended — the two lists used to be
-      // concatenated offline-first, so an exact online match could never
-      // surface above a weak offline one. The row's badge still says which
-      // server the hit came from; only the ordering is unified.
-      if (props.online) {
-        try {
-          const places = await searchPlaces(term, { near: here, limit: 8, signal: aborted.signal });
-          if (!cancelled && query) {
-            const extra = places.map((p: Place) => ({
-              label: p.name,
-              sub: [p.displayName.split(',').slice(1, 3).join(',').trim(), dist([p.lon, p.lat])]
-                .filter(Boolean).join(SEP),
-              pos: [p.lon, p.lat] as LatLng,
-              source: 'online' as const,
-              score: merge.scoreOnlineHit(query, p.name, p.importance, [p.lon, p.lat], here),
-            }));
-            setResults(mergeHits(localHits, savedHits, extra));
-          }
-        } catch (e) {
-          // A superseded request is not a failure to apologise for: the newer
-          // query is already on screen, and the card would describe a problem
-          // the driver cannot see and did not cause.
-          if (!cancelled && (e as { name?: string } | null)?.name !== 'AbortError') {
-            setErr('Online search unavailable — showing offline results only.');
-          }
-        }
-      }
-      if (!cancelled) setBusy(false);
-    }, 250);
-    return () => { cancelled = true; aborted.abort(); clearTimeout(t); };
+    return () => {
+      cancelled = true;
+      aborted.abort();
+      clearTimeout(offlineTimer);
+      if (onlineTimer !== undefined) clearTimeout(onlineTimer);
+    };
     // `props.location` is intentionally NOT a dependency and `locationKey` is
     // its stand-in; the body reads the live value from `locationRef`. Adding
     // `props.location` here is exactly the bug this note exists to prevent — see
     // `locationKey` above — and `test/audit-regressions.spec.ts` asserts the raw
     // array stays out of this dependency list. (The list is complete without a
     // lint suppression now, which is itself worth keeping true.)
-  }, [q, cat, props.dataset, props.online, locationKey, props.regions, props.places, props.units, locationRef, bias]);
+  }, [q, cat, props.dataset, props.online, locationKey, props.regions, props.places, props.units, props.searchSettings, locationRef, bias]);
 
   return (
     <div className="search-root">

@@ -41,7 +41,7 @@
 
 import type { LatLng } from '../geo';
 import { distanceBias, haversineM } from '../geo';
-import { fold, foldTokens, tokenForms } from './text';
+import { fold, foldTokens, tokenForms, charMask, popcount32 } from './text';
 import { fuzzyTolerance, editDistance } from './fuzzy';
 import { parseCoordinateQuery, type CoordinateQuery } from './results';
 import { decodePlusCode, type PlusCodeResult } from './pluscode';
@@ -71,6 +71,11 @@ export interface GazEntry {
   city?: string;
   state?: string;
   country?: string;
+  suburb?: string;
+  postcode?: string;
+  brand?: string;
+  branch?: string;
+  cuisine?: string;
   alt?: string[];
   name: string;
   lat: number;
@@ -163,7 +168,8 @@ const isNumeric = (t: string) => /^\d+$/.test(t);
  */
 export function scoreName(q: ParsedQuery, norm: string, toks: string[]): number | null {
   if (norm === q.norm) return 1000;
-  if (norm.startsWith(q.norm)) return 800 - (norm.length - q.norm.length);
+  if (norm.startsWith(`${q.norm} `)) return 900 - Math.min(40, norm.length - q.norm.length);
+  if (norm.startsWith(q.norm)) return 800 - Math.min(80, norm.length - q.norm.length);
 
   // Token tiers. Every non-numeric query token must land on some name token;
   // an unmatched *numeric* token is droppable when the rest matched, because
@@ -224,25 +230,198 @@ export function scoreText(q: string | ParsedQuery, text: string): number | null 
   return scoreName(query, norm, norm ? norm.split(' ') : []);
 }
 
-/** The house-number side: `123 main` should find the address `Main Street 123`. */
+/** The house-number side: `123 main` should find the address `Main Street 123`,
+ *  and `7979 11 St SE Calgary` should find a named POI or address at that location. */
 function houseBoost(e: GazEntry, q: ParsedQuery, toks: string[]): number | null {
   if (e.house == null) return null;
+  const houseFold = fold(String(e.house));
+  if (!houseFold) return null;
+  const streetToks = e.street ? foldTokens(e.street) : toks;
+  const adminToks = [
+    ...(e.suburb ? foldTokens(e.suburb) : []),
+    ...(e.city ? foldTokens(e.city) : []),
+    ...(e.state ? foldTokens(e.state) : []),
+    ...(e.country ? foldTokens(e.country) : []),
+    ...(e.postcode ? foldTokens(e.postcode) : []),
+  ];
   for (let i = 0; i < q.toks.length; i++) {
-    if (q.toks[i] !== fold(String(e.house))) continue;
+    if (q.toks[i] !== houseFold) continue;
     const rest = q.toks.filter((_, j) => j !== i);
     if (!rest.length) return 900;
     // The street part must fit this entry's street; the right number on the
-    // wrong street is the wrong address and gets no boost at all.
-    const target = e.street ? foldTokens(e.street) : toks;
+    // wrong street is the wrong address and gets no boost at all. Trailing
+    // city/state/postcode qualifiers are permitted when at least one street
+    // token lands on the street itself.
     let cost = 0;
+    let streetHits = 0;
+    let ok = true;
     for (const rt of rest) {
-      const m = bestTokenMatch(rt, target);
-      if (!m || m.kind > 1) return null;
-      cost += m.cost;
+      const sm = bestTokenMatch(rt, streetToks);
+      if (sm && sm.kind <= 1) {
+        cost += sm.cost;
+        streetHits++;
+        continue;
+      }
+      const am = adminToks.length ? bestTokenMatch(rt, adminToks) : null;
+      if (am && am.kind <= 1) {
+        cost += am.cost;
+        continue;
+      }
+      ok = false;
+      break;
     }
-    return 930 - 2 * cost;
+    if (ok && (streetHits > 0 || !e.street)) {
+      return 930 - 2 * cost;
+    }
   }
   return null;
+}
+
+const GENERIC_CATS = new Set(['place', 'area', 'address', 'street', 'water', 'coordinates']);
+
+function catTokensOf(e: GazEntry): string[] {
+  const out: string[] = [];
+  if (e.cat && !GENERIC_CATS.has(e.cat)) {
+    for (const t of foldTokens(e.cat.replace(/_/g, ' '))) out.push(t);
+  }
+  if (e.cuisine) {
+    for (const t of foldTokens(e.cuisine.replace(/[;_]/g, ' '))) out.push(t);
+  }
+  return out;
+}
+
+function scoreComposite(e: GazEntry, q: ParsedQuery, nameNorm: string, nameToks: string[]): number | null {
+  const hasContext = !!(
+    e.house != null || e.street || e.suburb || e.city || e.state || e.country ||
+    e.postcode || e.cuisine || e.brand || e.branch || (e.cat && !GENERIC_CATS.has(e.cat))
+  );
+  if (!hasContext) return null;
+
+  const primaryFields: { norm: string; toks: string[]; penalty: number }[] = [
+    { norm: nameNorm, toks: nameToks, penalty: 0 },
+  ];
+  const primarySet = new Set<string>(nameToks);
+  const pushPrimary = (raw?: string) => {
+    if (!raw) return;
+    const n = fold(raw);
+    if (!n) return;
+    const toks = n.split(' ');
+    primaryFields.push({ norm: n, toks, penalty: 5 });
+    for (const t of toks) primarySet.add(t);
+  };
+  if (e.alt?.length) for (const alt of e.alt) pushPrimary(alt);
+  pushPrimary(e.brand);
+  pushPrimary(e.branch);
+  const primaryToks = [...primarySet];
+
+  const addrToks: string[] = [];
+  for (const raw of [e.house != null ? String(e.house) : undefined, e.street, e.suburb, e.city, e.state, e.country]) {
+    if (raw) for (const t of foldTokens(raw)) addrToks.push(t);
+  }
+  const postcodeToks = e.postcode ? foldTokens(e.postcode) : [];
+  const catToks = catTokensOf(e);
+
+  const primaryMatched: string[] = [];
+  let ctxMatchedCount = 0;
+  let ctxCost = 0;
+  let sawPostcode = false;
+  let sawCatOrCuisine = false;
+  let dropped = 0;
+
+  for (const qt of q.toks) {
+    const pm = bestTokenMatch(qt, primaryToks);
+    if (pm) {
+      primaryMatched.push(qt);
+      continue;
+    }
+    const pcm = postcodeToks.length ? bestTokenMatch(qt, postcodeToks) : null;
+    const cm = catToks.length ? bestTokenMatch(qt, catToks) : null;
+    const am = addrToks.length ? bestTokenMatch(qt, addrToks) : null;
+    const bestCtx = pcm ?? cm ?? am;
+    if (bestCtx) {
+      ctxMatchedCount++;
+      ctxCost += bestCtx.cost + (bestCtx.kind === 2 ? 25 * bestCtx.edits : 0);
+      if (pcm) sawPostcode = true;
+      else if (cm) sawCatOrCuisine = true;
+    } else if (isNumeric(qt) && q.toks.length >= 2) {
+      dropped += 60;
+    } else {
+      return null;
+    }
+  }
+
+  if (primaryMatched.length > 0 && ctxMatchedCount > 0) {
+    const subQuery: ParsedQuery = { norm: primaryMatched.join(' '), toks: primaryMatched };
+    let bestPrimary: number | null = null;
+    for (const pf of primaryFields) {
+      const ps = scoreName(subQuery, pf.norm, pf.toks);
+      if (ps != null) {
+        const adj = ps - pf.penalty;
+        if (bestPrimary == null || adj > bestPrimary) bestPrimary = adj;
+      }
+    }
+    if (bestPrimary == null) {
+      // Tokens split across name + branch/brand/alt: score across union.
+      const fallback = scoreName(subQuery, primaryToks.join(' '), primaryToks);
+      if (fallback == null) return null;
+      bestPrimary = Math.min(620, fallback) - 5;
+    }
+    return bestPrimary - 20 - Math.min(80, ctxCost * 2) - dropped;
+  }
+
+  if (primaryMatched.length === 0 && ctxMatchedCount > 0 && (sawPostcode || sawCatOrCuisine)) {
+    const base = sawPostcode ? 600 : 540;
+    return base - Math.min(80, ctxCost * 2) - dropped;
+  }
+
+  return null;
+}
+
+/** Score one gazetteer entry against a parsed query, including brand/alt/address/composite matching. */
+export function scoreEntry(
+  e: GazEntry,
+  query: ParsedQuery,
+  near?: LatLng,
+  preNorm?: string,
+  preToks?: string[],
+): number | null {
+  const nameNorm = preNorm ?? fold(e.name);
+  const nameToks = preToks ?? (nameNorm ? nameNorm.split(' ') : []);
+  let s = scoreName(query, nameNorm, nameToks);
+
+  if (e.alt?.length) {
+    for (const alt of e.alt) {
+      const n = fold(alt);
+      if (!n) continue;
+      const candidate = scoreName(query, n, n.split(' '));
+      if (candidate != null) s = Math.max(s ?? -Infinity, candidate - 5);
+    }
+  }
+  if (e.brand) {
+    const n = fold(e.brand);
+    if (n) {
+      const candidate = scoreName(query, n, n.split(' '));
+      if (candidate != null) s = Math.max(s ?? -Infinity, candidate - 5);
+    }
+  }
+  if (e.branch) {
+    const n = fold(e.branch);
+    if (n) {
+      const candidate = scoreName(query, n, n.split(' '));
+      if (candidate != null) s = Math.max(s ?? -Infinity, candidate - 5);
+    }
+  }
+
+  const boost = houseBoost(e, query, nameToks);
+  if (boost != null) s = Math.max(s ?? -Infinity, boost);
+  if (s == null) s = scoreComposite(e, query, nameNorm, nameToks);
+  if (s == null) return null;
+
+  // Rank first, then the distance bias: the order is part of the score's
+  // arithmetic identity, and `test/regions.spec.ts` mirrors it to the ulp.
+  s += e.importance == null ? e.rank : Math.max(0, Math.min(1, e.importance)) * 100;
+  if (near) s -= distanceBias(near, [e.lon, e.lat]);
+  return s;
 }
 
 /* ------------------------------- index ------------------------------ */
@@ -261,6 +440,8 @@ export interface SearchIndex {
   byPrefix: Map<string, string[]>;
   /** Token length -> vocabulary tokens of that length. */
   byLen: Map<number, string[]>;
+  /** Parallel 28-bit character presence masks for each `byLen` bucket. */
+  byLenMask: Map<number, Uint32Array>;
   /** 2-char substring buckets for fast exact/substring lookup without full scans. */
   byBigram: Map<string, string[]>;
 }
@@ -285,19 +466,49 @@ export function searchIndex(gaz: readonly GazEntry[]): SearchIndex {
   const norm: string[] = new Array(gaz.length);
   const toks: string[][] = new Array(gaz.length);
   const post = new Map<string, number[]>();
+  const addPost = (w: string, i: number) => {
+    const list = post.get(w);
+    if (!list) {
+      post.set(w, [i]);
+    } else if (list[list.length - 1] !== i) {
+      // Entries are iterated in ascending `i` order, so checking the tail
+      // guarantees uniqueness per entry without allocating a `Set` unless
+      // tokens repeat out of order across fields (handled below).
+      list.push(i);
+    }
+  };
   for (let i = 0; i < gaz.length; i++) {
-    const n = fold(gaz[i].name);
+    const e = gaz[i];
+    const n = fold(e.name);
     norm[i] = n;
     const t = n ? n.split(' ') : [];
     toks[i] = t;
-    for (const w of new Set([...t, ...(gaz[i].alt ?? []).flatMap(foldTokens)])) {
-      let list = post.get(w);
-      if (!list) {
-        list = [];
-        post.set(w, list);
+    const hasExtra = !!(
+      e.alt?.length || e.brand || e.branch || e.house != null || e.street ||
+      e.suburb || e.city || e.state || e.country || e.postcode || e.cuisine ||
+      (e.cat && !GENERIC_CATS.has(e.cat))
+    );
+    if (!hasExtra) {
+      if (t.length === 1) {
+        addPost(t[0], i);
+      } else {
+        for (const w of new Set(t)) addPost(w, i);
       }
-      list.push(i);
+      continue;
     }
+    const bag = new Set<string>(t);
+    if (e.alt?.length) for (const a of e.alt) for (const w of foldTokens(a)) bag.add(w);
+    if (e.brand) for (const w of foldTokens(e.brand)) bag.add(w);
+    if (e.branch) for (const w of foldTokens(e.branch)) bag.add(w);
+    if (e.house != null) for (const w of foldTokens(String(e.house))) bag.add(w);
+    if (e.street) for (const w of foldTokens(e.street)) bag.add(w);
+    if (e.suburb) for (const w of foldTokens(e.suburb)) bag.add(w);
+    if (e.city) for (const w of foldTokens(e.city)) bag.add(w);
+    if (e.state) for (const w of foldTokens(e.state)) bag.add(w);
+    if (e.country) for (const w of foldTokens(e.country)) bag.add(w);
+    if (e.postcode) for (const w of foldTokens(e.postcode)) bag.add(w);
+    for (const w of catTokensOf(e)) bag.add(w);
+    for (const w of bag) addPost(w, i);
   }
   const vocab = [...post.keys()].sort();
   const byPrefix = new Map<string, string[]>();
@@ -326,7 +537,24 @@ export function searchIndex(gaz: readonly GazEntry[]): SearchIndex {
     for (const l of lengths) pushBucket(byLen, l, vt);
     for (const b of bigrams) pushBucket(byBigram, b, vt);
   }
-  const idx: SearchIndex = { gaz, norm, toks, vocab, post, byPrefix, byLen, byBigram };
+  const byLenMask = new Map<number, Uint32Array>();
+  for (const [len, list] of byLen) {
+    const masks = new Uint32Array(list.length);
+    for (let k = 0; k < list.length; k++) {
+      let mask = 0;
+      let multi = false;
+      for (const nf of tokenForms(list[k])) {
+        if (nf.length === len) {
+          const m = charMask(nf);
+          if (mask === 0) mask = m;
+          else if (mask !== m) { multi = true; break; }
+        }
+      }
+      masks[k] = multi ? 0 : mask;
+    }
+    byLenMask.set(len, masks);
+  }
+  const idx: SearchIndex = { gaz, norm, toks, vocab, post, byPrefix, byLen, byLenMask, byBigram };
   INDEX_CACHE.set(gaz, idx);
   return idx;
 }
@@ -339,8 +567,8 @@ export function searchIndex(gaz: readonly GazEntry[]): SearchIndex {
  * rankable but unreachable).
  *
  * Scans prefix-matching buckets first, then substring bigram buckets and
- * length-compatible buckets for fuzzy fallback, avoiding full-vocabulary scans
- * on large extracts while preserving identical results.
+ * length-compatible buckets with an exact 28-bit char-mask pre-filter for
+ * fuzzy fallback, avoiding full-vocabulary DP scans while preserving identical results.
  */
 function candidatesFor(idx: SearchIndex, qt: string, out: Set<number>): void {
   const qf = tokenForms(qt);
@@ -374,9 +602,18 @@ function candidatesFor(idx: SearchIndex, qt: string, out: Set<number>): void {
     }
     const tol = fuzzyTolerance(f.length);
     if (tol > 0) {
+      const qm = charMask(f);
       for (let len = Math.max(1, f.length - tol); len <= f.length + tol; len++) {
         const list = idx.byLen.get(len);
-        if (list) for (const vt of list) consider(vt);
+        if (!list) continue;
+        const masks = idx.byLenMask.get(len);
+        for (let k = 0; k < list.length; k++) {
+          if (masks) {
+            const vm = masks[k];
+            if (vm !== 0 && (popcount32(qm & ~vm) > tol || popcount32(vm & ~qm) > tol)) continue;
+          }
+          consider(list[k]);
+        }
       }
     }
   }
@@ -435,24 +672,40 @@ export function scoreGazetteer<T extends GazEntry>(
   const scored: ScoredHit<T>[] = [];
   for (const i of candidates) {
     const e = gaz[i];
-    let s = scoreName(query, idx.norm[i], idx.toks[i]);
-    for (const alt of e.alt ?? []) {
-      const n = fold(alt);
-      if (!n) continue;
-      const candidate = scoreName(query, n, n.split(' '));
-      if (candidate != null) s = Math.max(s ?? -Infinity, candidate);
-    }
-    const boost = houseBoost(e, query, idx.toks[i]);
-    if (boost != null) s = Math.max(s ?? 0, boost);
+    const s = scoreEntry(e, query, near, idx.norm[i], idx.toks[i]);
     if (s == null) continue;
-    // Rank first, then the distance bias: the order is part of the score's
-    // arithmetic identity, and `test/regions.spec.ts` mirrors it to the ulp.
-    s += e.importance == null ? e.rank : Math.max(0, Math.min(1, e.importance)) * 100;
-    if (near) s -= distanceBias(near, [e.lon, e.lat]);
     scored.push({ entry: e, score: s });
   }
   // Deterministic order for equal scores: a result list that reshuffles on
   // re-render for no reason reads as a glitch.
+  scored.sort((a, b) => b.score - a.score || (a.entry.name < b.entry.name ? -1 : a.entry.name > b.entry.name ? 1 : 0));
+  return scored.slice(0, limit);
+}
+
+/**
+ * Score and rank a pre-filtered candidate array (for example, FTS4 results
+ * returned from native Android SQLite) using the exact same scoring model as
+ * `scoreGazetteer`.
+ */
+export function scoreCandidateEntries<T extends GazEntry>(
+  entries: readonly T[],
+  q: string,
+  near?: LatLng,
+  limit = 12,
+): ScoredHit<T>[] {
+  const coord = parseCoordinateQuery(q) ?? decodePlusCode(q, near);
+  if (coord) {
+    return limit > 0 ? [{ entry: coordinateGazEntry(coord) as T, score: COORDINATE_SCORE }] : [];
+  }
+  const query = parseQuery(q);
+  if (!query) return [];
+  const scored: ScoredHit<T>[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const s = scoreEntry(e, query, near);
+    if (s == null) continue;
+    scored.push({ entry: e, score: s });
+  }
   scored.sort((a, b) => b.score - a.score || (a.entry.name < b.entry.name ? -1 : a.entry.name > b.entry.name ? 1 : 0));
   return scored.slice(0, limit);
 }

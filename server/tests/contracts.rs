@@ -792,7 +792,8 @@ async fn pipeline_api_artifact_hashes_and_bundle_roundtrip() {
             "manifest.json",
             "map.pmtiles",
             "routing.valhalla.tar",
-            "search.gazetteer.jsonl.gz"
+            "search.gazetteer.jsonl.gz",
+            "search.sqlite"
         ]
     );
     let r = app.oneshot(get("/bundle")).await.unwrap();
@@ -1234,4 +1235,116 @@ async fn incidents_auth_validation_bbox_ttl_and_capacity() {
     assert_eq!(active.len(), jobs::INCIDENT_MAX_ENTRIES);
     assert_eq!(active[0].kind, "k509");
     assert_eq!(active[499].kind, "k10");
+}
+
+#[test]
+fn poi_with_housenumber_keeps_name_category_and_writes_searchable_sqlite() {
+    let mut d = Data {
+        ways: BTreeMap::new(),
+        nodes: BTreeMap::new(),
+        places: BTreeMap::new(),
+        relations: BTreeMap::new(),
+    };
+    for (id, p) in [
+        (1, [-114.046, 50.984]),
+        (2, [-114.045, 50.984]),
+        (3, [-114.045, 50.985]),
+        (4, [-114.046, 50.985]),
+    ] {
+        d.nodes.insert(id, p);
+    }
+    d.ways.insert(
+        177854505,
+        Way {
+            id: 177854505,
+            refs: vec![1, 2, 3, 4, 1],
+            tags: tags(&[
+                ("name", "Walmart Supercentre"),
+                ("shop", "supermarket"),
+                ("brand", "Walmart"),
+                ("building", "retail"),
+                ("addr:housenumber", "7979"),
+                ("addr:street", "11 Street SE"),
+                ("addr:city", "Calgary"),
+                ("addr:province", "AB"),
+                ("addr:postcode", "T2H 0B8"),
+            ]),
+        },
+    );
+    d.places.insert(
+        5600842273,
+        (
+            [-114.0817, 51.0478],
+            tags(&[
+                ("addr:housenumber", "12A"),
+                ("addr:street", "Main Street"),
+            ]),
+        ),
+    );
+    d.places.insert(
+        9001,
+        (
+            [-114.08, 51.05],
+            tags(&[
+                ("name", "Chandigarh Curry House"),
+                ("amenity", "restaurant"),
+                ("cuisine", "indian"),
+                ("addr:housenumber", "915"),
+                ("addr:street", "6 Ave SW"),
+            ]),
+        ),
+    );
+
+    let entries = gaz::entries(&d, 0);
+    let walmart = entries.iter().find(|e| e.id == "way/177854505").unwrap();
+    assert_eq!(walmart.name, "Walmart Supercentre");
+    assert_eq!(walmart.kind, "poi");
+    assert_eq!(walmart.osm, "shop/supermarket");
+    assert_eq!(walmart.house.as_deref(), Some("7979"));
+    assert_eq!(walmart.street.as_deref(), Some("11 Street SE"));
+    assert_eq!(walmart.brand.as_deref(), Some("Walmart"));
+    assert_eq!(walmart.state.as_deref(), Some("AB"));
+    assert_eq!(walmart.postcode.as_deref(), Some("T2H 0B8"));
+    assert!(walmart.alt.iter().any(|a| a == "Walmart"));
+
+    let house = entries.iter().find(|e| e.id == "node/5600842273").unwrap();
+    assert_eq!(house.kind, "house");
+    assert_eq!(house.name, "12A Main Street");
+
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("search.sqlite");
+    gaz::write_sqlite(&entries, &sqlite_path).unwrap();
+
+    let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+    let fts_match = |q: &str| -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT p.osm_id FROM places_fts f JOIN places p ON p.rowid = f.docid WHERE f.search_text MATCH ?1")
+            .unwrap();
+        stmt.query_map([q], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    assert_eq!(fts_match("walmart*"), vec!["way/177854505"]);
+    assert_eq!(fts_match("11* st* se*"), vec!["way/177854505"]);
+    assert_eq!(fts_match("7979* 11* street*"), vec!["way/177854505"]);
+    assert_eq!(fts_match("t2h* 0b8*"), vec!["way/177854505"]);
+    assert_eq!(fts_match("indian* restaurant*"), vec!["node/9001"]);
+
+    let (gx, gy): (i64, i64) = conn
+        .query_row("SELECT gx, gy FROM places WHERE osm_id = 'way/177854505'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(gx, (-114.0455f64 * 20.0).floor() as i64);
+    assert_eq!(gy, (50.9845f64 * 20.0).floor() as i64);
+
+    let (len, mask): (i64, i64) = conn
+        .query_row("SELECT len, mask FROM vocab WHERE tok = 'walmart'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(len, 7);
+    assert_eq!(mask as u32, gaz::char_mask("walmart"));
 }

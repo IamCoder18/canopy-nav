@@ -10,6 +10,7 @@ pub fn write<W: Write>(dir: &Path, out: W) -> Result<()> {
         "map.pmtiles",
         "routing.valhalla.tar",
         "search.gazetteer.jsonl.gz",
+        "search.sqlite",
     ] {
         pack::append(&mut tar, name, &dir.join(name))?;
     }

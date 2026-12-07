@@ -114,7 +114,11 @@ const BUDGET = {
   // the entry grows 4 kB (the prompt vocabulary). None of it is boot work: it
   // is fetched at navigation start, behind a dynamic import, and the number
   // above is what the *build* emits, not what a cold visit pays.
-  totalJs: 1250,
+  //
+  // Offline/online search v2: 1250 -> 1280 for the deferred Search Worker,
+  // SearchClient, native bridge, pluggable online search providers, and
+  // SettingsScreen online search controls (~18-20 kB gzip total).
+  totalJs: 1280,
 };
 
 let failed = false;

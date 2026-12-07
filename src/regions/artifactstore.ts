@@ -86,6 +86,20 @@ export async function getArtifact(id: string, name: string): Promise<Blob> {
   for (let o = 0; o < stat.size; o += 1024 * 1024) chunks.push(await readRange(id, name, o, Math.min(1024 * 1024, stat.size - o)));
   return new Blob(chunks);
 }
+export async function hasArtifact(id: string, name: string): Promise<boolean> {
+  const p = path(id, name);
+  try {
+    if (native()) {
+      await Filesystem.stat({ path: p, directory: Directory.Data });
+      return true;
+    }
+    await (await dir(id)).getFileHandle(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteArtifacts(id: string): Promise<void> {
   path(id, 'check');
   if (native()) await Filesystem.rmdir({ path: `canopy-bundles/${id}`, directory: Directory.Data, recursive: true });

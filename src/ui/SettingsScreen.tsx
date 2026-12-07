@@ -15,7 +15,8 @@ import type { SimulatorState } from '../nav/simulator';
 import { formatDistance, type LatLng } from '../geo';
 import { type as T, DP, ICON, type ThemeMode } from '../theme';
 import type { Fix } from '../nav/location';
-import type { StoredAvoidances } from '../settings';
+import { validateEndpoint, type SearchSettings, type StoredAvoidances } from '../settings';
+import { ONLINE_SEARCH_PROVIDERS } from '../nav/searchProviders';
 import { IconBack, IconChevronRight } from '../icons';
 import type { EnginesRouteProvenance } from './EnginesScreen';
 
@@ -47,6 +48,7 @@ export default function SettingsScreen(props: {
   themeMode: ThemeMode; setThemeMode: (m: ThemeMode) => void;
   bluetoothSco: boolean; setBluetoothSco: (on: boolean) => void;
   avoidances: StoredAvoidances; setAvoidances: (a: StoredAvoidances) => void;
+  searchSettings: SearchSettings; setSearchSettings: (s: SearchSettings) => void;
   provenance: EnginesRouteProvenance | null;
   storageNotice?: string | null;
   onBack: () => void; onImport: () => void; onRegions: () => void;
@@ -84,6 +86,13 @@ export default function SettingsScreen(props: {
     !Capacitor.isNativePlatform();
   const [ttsCaching, setTtsCaching] = useState(false);
   const [ttsCacheStatus, setTtsCacheStatus] = useState<string | null>(null);
+  const [showSearchKey, setShowSearchKey] = useState(false);
+  const [searchEpTouched, setSearchEpTouched] = useState(false);
+  const activeSearchMeta =
+    ONLINE_SEARCH_PROVIDERS.find((p) => p.id === props.searchSettings.provider) ??
+    ONLINE_SEARCH_PROVIDERS[0];
+  const searchEndpointProblem =
+    props.searchSettings.provider === 'custom' ? validateEndpoint(props.searchSettings.endpoint) : null;
 
   useEffect(() => {
     if (!canCacheTts) return;
@@ -299,6 +308,100 @@ export default function SettingsScreen(props: {
           </div>
         )}
 
+        <div className="section-head" style={T.body3m}>Online search</div>
+        <div className="hint-card">
+          <div className="choice-row" role="radiogroup" aria-label="Online search provider">
+            {ONLINE_SEARCH_PROVIDERS.map((p) => {
+              const on = props.searchSettings.provider === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={`choice ${on ? 'on' : ''}`}
+                  onClick={() => props.setSearchSettings({ ...props.searchSettings, provider: p.id })}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ ...T.sub3, color: 'var(--ink-secondary)', marginTop: DP.P2 }}>
+            {activeSearchMeta.description}
+          </div>
+          {activeSearchMeta.needsEndpoint && (
+            <div className="field" style={{ marginTop: DP.P3 }}>
+              <label htmlFor="search-endpoint-input" style={{ ...T.sub2, color: 'var(--ink-secondary)' }}>
+                Search endpoint URL
+              </label>
+              <div className="field-row">
+                <input
+                  id="search-endpoint-input"
+                  value={props.searchSettings.endpoint}
+                  onChange={(e) => props.setSearchSettings({ ...props.searchSettings, endpoint: e.target.value })}
+                  onBlur={() => setSearchEpTouched(true)}
+                  placeholder="https://photon.example.com/api"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  inputMode="url"
+                  aria-label="Custom online search endpoint URL"
+                  aria-invalid={searchEpTouched && searchEndpointProblem ? true : undefined}
+                />
+              </div>
+              {searchEpTouched && searchEndpointProblem && (
+                <div role="status" style={{ ...T.sub3, color: 'var(--semantic-err, #F28B82)', marginTop: DP.P1 }}>
+                  {searchEndpointProblem}
+                </div>
+              )}
+            </div>
+          )}
+          {activeSearchMeta.needsKey && (
+            <div className="field" style={{ marginTop: DP.P3 }}>
+              <label htmlFor="search-api-key-input" style={{ ...T.sub2, color: 'var(--ink-secondary)' }}>
+                {props.searchSettings.provider === 'mapbox'
+                  ? 'Mapbox access token'
+                  : props.searchSettings.provider === 'here'
+                    ? 'HERE API key'
+                    : 'API key (optional for custom)'}
+              </label>
+              <div className="field-row">
+                <input
+                  id="search-api-key-input"
+                  type={showSearchKey ? 'text' : 'password'}
+                  value={props.searchSettings.apiKey}
+                  onChange={(e) => props.setSearchSettings({ ...props.searchSettings, apiKey: e.target.value })}
+                  placeholder={props.searchSettings.provider === 'mapbox' ? 'pk.…' : 'API key…'}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  aria-label="Online search API key"
+                />
+                <button
+                  type="button"
+                  className="pill-btn ghost"
+                  onClick={() => setShowSearchKey((s) => !s)}
+                  aria-pressed={showSearchKey}
+                >
+                  {showSearchKey ? 'Hide' : 'Show'}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn ghost"
+                  onClick={() => props.setSearchSettings({ ...props.searchSettings, apiKey: '' })}
+                  disabled={!props.searchSettings.apiKey}
+                >
+                  Remove
+                </button>
+              </div>
+              <span style={{ ...T.sub3, color: props.searchSettings.apiKey ? 'var(--semantic-ok, #7FD3A0)' : 'var(--ink-tertiary)' }}>
+                Stored on this device only and sent solely to the chosen search provider.
+              </span>
+            </div>
+          )}
+        </div>
+
         <div className="section-head" style={T.body3m}>Theme</div>
         <div className="seg" role="radiogroup" aria-label="Theme">
           {([
@@ -362,7 +465,7 @@ export default function SettingsScreen(props: {
         <div className="section-head" style={T.body3m}>Offline map</div>
         <div className="hint-card">
           <div style={T.body3m}>
-            {props.dataset ? `${props.dataset.counts.ways.toLocaleString()} ways, ${props.dataset.gaz.length.toLocaleString()} places indexed` : 'No map loaded'}
+            {props.dataset ? `${props.dataset.counts.ways.toLocaleString()} ways, ${(props.dataset.gazCount ?? props.dataset.gaz.length).toLocaleString()} places indexed` : 'No map loaded'}
           </div>
           <div style={{ ...T.sub3, color: 'var(--ink-secondary)', margin: `${DP.P1}px 0 ${DP.P3}px` }}>
             {props.dataset

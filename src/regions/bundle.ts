@@ -1,5 +1,7 @@
+import { Capacitor } from '@capacitor/core';
 import type { OsmDataset } from '../osm/engine.worker';
 import type { GazEntry } from '../search/gaz';
+import { openNativeSearchIndex, closeNativeSearchIndex } from '../search/nativeSearch';
 import type { Region, RegionMeta } from '../osm/regions';
 import { parseTarIndex, getLocalValhalla } from '../nav/valhalla-local';
 import { savePack, deletePack } from './packstore';
@@ -13,7 +15,7 @@ export interface BundleProgress {
 const yieldFrame = () => new Promise<void>((r) => setTimeout(r, 0));
 
 export interface BundleArtifact {
-  name: string; role: 'routing' | 'search' | 'basemap'; format: string; bytes: number; sha256: string;
+  name: string; role: 'routing' | 'search' | 'search-index' | 'basemap'; format: string; bytes: number; sha256: string;
   'content-type': string; tiles?: number; entries?: number; minzoom?: number; maxzoom?: number;
 }
 export interface BundleManifest {
@@ -23,7 +25,13 @@ export interface BundleManifest {
   inputs: { filename: string; bytes: number; sha256: string; sorted: boolean; resorted: boolean }[];
   artifacts: BundleArtifact[];
 }
-const FORMATS = { 'routing.valhalla.tar': ['routing', 'valhalla-gph-tar/1'], 'search.gazetteer.jsonl.gz': ['search', 'canopy-gazetteer/1'], 'map.pmtiles': ['basemap', 'pmtiles/3'] } as const;
+const FORMATS = {
+  'routing.valhalla.tar': ['routing', 'valhalla-gph-tar/1'],
+  'search.gazetteer.jsonl.gz': ['search', 'canopy-gazetteer/1'],
+  'search.sqlite': ['search-index', 'sqlite-fts4/1'],
+  'map.pmtiles': ['basemap', 'pmtiles/3'],
+} as const;
+const REQUIRED_ARTIFACTS = ['routing.valhalla.tar', 'search.gazetteer.jsonl.gz', 'map.pmtiles'] as const;
 export function validateManifest(value: unknown): BundleManifest {
   if (!value || typeof value !== 'object') throw new Error('Invalid bundle manifest');
   const m = value as BundleManifest;
@@ -32,7 +40,7 @@ export function validateManifest(value: unknown): BundleManifest {
   if (w < -180 || e > 180 || s < -90 || n > 90 || w > e || s > n || !m.region.counts || !['nodes','ways','routable'].every((k) => Number.isSafeInteger(m.region.counts[k as keyof OsmDataset['counts']]) && m.region.counts[k as keyof OsmDataset['counts']] >= 0)) throw new Error('Invalid bundle region');
   if (!Number.isFinite(Date.parse(m.build.created)) || typeof m.build.valhalla !== 'string' || typeof m.build.packserver !== 'string') throw new Error('Invalid bundle build provenance');
   if (!Array.isArray(m.inputs) || !m.inputs.length || m.inputs.some((i) => !i || !/^[a-f0-9]{64}$/.test(i.sha256) || typeof i.filename !== 'string' || !Number.isSafeInteger(i.bytes) || i.bytes < 0 || typeof i.sorted !== 'boolean' || typeof i.resorted !== 'boolean')) throw new Error('Invalid bundle input provenance');
-  if (!Array.isArray(m.artifacts) || m.artifacts.length !== 3) throw new Error('Bundle must contain routing, search and map artifacts');
+  if (!Array.isArray(m.artifacts) || m.artifacts.length < 3 || m.artifacts.length > 4) throw new Error('Bundle must contain routing, search and map artifacts');
   const seen = new Set<string>();
   for (const a of m.artifacts) {
     if (!a || typeof a.name !== 'string' || !Object.prototype.hasOwnProperty.call(FORMATS,a.name)) throw new Error('Invalid bundle artifact');
@@ -40,6 +48,7 @@ export function validateManifest(value: unknown): BundleManifest {
     if (!f || seen.has(a.name) || f[0] !== a.role || f[1] !== a.format || !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || !/^[a-f0-9]{64}$/.test(a.sha256)) throw new Error('Invalid bundle artifact');
     seen.add(a.name);
   }
+  if (!REQUIRED_ARTIFACTS.every((name) => seen.has(name))) throw new Error('Bundle must contain routing, search and map artifacts');
   if (!Number.isSafeInteger(m.artifacts.reduce((n,a) => n+a.bytes,0))) throw new Error('Invalid bundle size');
   return m;
 }
@@ -184,13 +193,43 @@ export async function unpackBundle(blob: Blob, onProgress?: (p: BundleProgress) 
     // Drain gzip to validate its CRC/trailer too. Only zero tar padding allowed.
     if (chunk.subarray(offset).some((b) => b !== 0)) throw new Error('Trailing data in bundle');
     for (;;) { const r = await reader.read(); if (r.done) break; if (r.value.some((b) => b !== 0)) throw new Error('Trailing data in bundle'); }
-    if (!manifest || artifacts.size !== 3) throw new Error('Incomplete bundle');
+    if (!manifest || artifacts.size !== manifest.artifacts.length) throw new Error('Incomplete bundle');
     emit(lastStage || 'Verifying bundle…', 100);
     return { manifest, artifacts };
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
-function metadata(m: BundleManifest, id: string, gaz: GazEntry[]): { meta: RegionMeta; dataset: OsmDataset } {
-  return { meta: { id, name: m.region.name, code: 'service', bbox: m.region.bbox, counts: m.region.counts, bytes: m.artifacts.reduce((n,a) => n+a.bytes,0), loadedAt: Date.parse(m.build.created), gazetteerSize: gaz.length, buildId: m.build.id, inputHashes: m.inputs.map((i) => i.sha256) }, dataset: { gaz, bbox: m.region.bbox, counts: m.region.counts, roads: [], water: [], green: [], basemap: id, buildId: m.build.id } };
+function metadata(
+  m: BundleManifest,
+  id: string,
+  gaz: GazEntry[],
+  opts?: { searchDb?: string; gazCount?: number },
+): { meta: RegionMeta; dataset: OsmDataset } {
+  const count = opts?.gazCount ?? gaz.length;
+  return {
+    meta: {
+      id,
+      name: m.region.name,
+      code: 'service',
+      bbox: m.region.bbox,
+      counts: m.region.counts,
+      bytes: m.artifacts.reduce((n, a) => n + a.bytes, 0),
+      loadedAt: Date.parse(m.build.created),
+      gazetteerSize: count,
+      buildId: m.build.id,
+      inputHashes: m.inputs.map((i) => i.sha256),
+    },
+    dataset: {
+      gaz,
+      ...(opts?.searchDb ? { searchDb: opts.searchDb, gazCount: count } : {}),
+      bbox: m.region.bbox,
+      counts: m.region.counts,
+      roads: [],
+      water: [],
+      green: [],
+      basemap: id,
+      buildId: m.build.id,
+    },
+  };
 }
 export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) => void): Promise<Region> {
   let lastPct = -1;
@@ -210,20 +249,30 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
   const { regionLib } = await import('./store');
   // Unique generation key: failed replacements cannot corrupt installed files.
   const id = `service-${m.build.id}-${crypto.randomUUID()}`;
+  const sqliteBlob = artifacts.get('search.sqlite') ?? null;
+  const expectedEntries =
+    m.artifacts.find((a) => a.name === 'search.sqlite')?.entries ??
+    m.artifacts.find((a) => a.name === 'search.gazetteer.jsonl.gz')?.entries;
+  const canTryNativeSqlite = !!sqliteBlob && Capacitor.isNativePlatform();
+
   emit('Loading search index…', 45);
   await yieldFrame();
-  const expectedEntries = m.artifacts.find((a) => a.name === 'search.gazetteer.jsonl.gz')?.entries;
-  const gaz = await loadGazetteer(
-    artifacts.get('search.gazetteer.jsonl.gz')!,
-    onProgress
-      ? (loaded) => {
-          const frac = typeof expectedEntries === 'number' && Number.isFinite(expectedEntries) && expectedEntries > 0
-            ? Math.min(1, loaded / expectedEntries)
-            : loaded / (loaded + 5000);
-          emit('Loading search index…', 45 + frac * 20);
-        }
-      : undefined,
-  );
+  let gaz: GazEntry[] = [];
+  let searchDb: string | undefined;
+  let gazCount: number | undefined;
+  if (!canTryNativeSqlite) {
+    gaz = await loadGazetteer(
+      artifacts.get('search.gazetteer.jsonl.gz')!,
+      onProgress
+        ? (loaded) => {
+            const frac = typeof expectedEntries === 'number' && Number.isFinite(expectedEntries) && expectedEntries > 0
+              ? Math.min(1, loaded / expectedEntries)
+              : loaded / (loaded + 5000);
+            emit('Loading search index…', 45 + frac * 20);
+          }
+        : undefined,
+    );
+  }
   const data = await artifacts.get('routing.valhalla.tar')!.arrayBuffer();
   const bytes = new Uint8Array(data);
   const tiles = parseTarIndex((into, at) => { const b = bytes.subarray(at,at+into.length); into.set(b); return b.length; },bytes.length).filter((e) => /^\d+\/(?:\d+\/)*\d+\.gph$/.test(e.name)).length;
@@ -240,6 +289,16 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
   let region: Region;
   try {
     await artifactStore.putArtifact(id,'search.gazetteer.jsonl.gz',artifacts.get('search.gazetteer.jsonl.gz')!);
+    if (canTryNativeSqlite && sqliteBlob) {
+      await artifactStore.putArtifact(id, 'search.sqlite', sqliteBlob);
+      const opened = await openNativeSearchIndex(id);
+      if (opened?.ok) {
+        searchDb = id;
+        gazCount = expectedEntries ?? opened.entries;
+      } else {
+        gaz = await loadGazetteer(artifacts.get('search.gazetteer.jsonl.gz')!);
+      }
+    }
     emit('Saving offline map & pack…', 70);
     await artifactStore.putArtifact(id,'map.pmtiles',artifacts.get('map.pmtiles')!);
     emit('Saving offline map & pack…', 77);
@@ -249,15 +308,25 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
     await getLocalValhalla().mount(id,data);
     emit('Mounting routing engine…', 95);
     await writeBundleRecord({ id, manifest: m, regionKey }, id);
-    const { meta, dataset } = metadata(m,id,gaz);
+    const { meta, dataset } = metadata(m, id, gaz, searchDb ? { searchDb, gazCount } : undefined);
     region = regionLib.add(meta,dataset); regionLib.setPack(id,info);
   } catch (e) {
-    await Promise.allSettled([getLocalValhalla().unmount(id),artifactStore.deleteArtifacts(id),deletePack(id),writeBundleRecord(null,id)]); throw e;
+    await Promise.allSettled([
+      closeNativeSearchIndex(id),
+      getLocalValhalla().unmount(id),
+      artifactStore.deleteArtifacts(id),
+      deletePack(id),
+      writeBundleRecord(null,id),
+    ]);
+    throw e;
   }
   for (const old of superseded) {
     regionLib.remove(old.id);
-    const cleanupSteps = ['unmount', 'deleteArtifacts', 'deletePack', 'writeBundleRecord'] as const;
+    const cleanupSteps = ['closeSearch', 'unmount', 'deleteArtifacts', 'deletePack', 'writeBundleRecord'] as const;
+    await closeNativeSearchIndex(old.id);
+    try { (await import('../search/client')).getSearchClient().removeRegion(old.id); } catch { /* headless / test */ }
     const results = await Promise.allSettled([
+      Promise.resolve(),
       getLocalValhalla().unmount(old.id),
       artifactStore.deleteArtifacts(old.id),
       deletePack(old.id),
@@ -269,8 +338,8 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
       }
     });
     try { (await import('../map/pmtiles')).detachStoredMap(old.id); } catch { /* headless / test */ }
-    if (results[3].status === 'rejected') {
-      throw results[3].reason;
+    if (results[4].status === 'rejected') {
+      throw results[4].reason;
     }
   }
   emit('Mounting routing engine…', 100);
@@ -279,7 +348,26 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
 export async function restoreBundles(): Promise<Region[]> {
   const { regionLib } = await import('./store'); const out: Region[] = [];
   for (const { id, manifest } of await bundleRecords()) {
-    try { const m = validateManifest(manifest); const gaz = await loadGazetteer(await artifactStore.getArtifact(id,'search.gazetteer.jsonl.gz')); const { meta,dataset } = metadata(m,id,gaz); out.push(regionLib.add(meta,dataset)); }
+    try {
+      const m = validateManifest(manifest);
+      const hasSqlite =
+        Capacitor.isNativePlatform() &&
+        typeof artifactStore.hasArtifact === 'function' &&
+        (await artifactStore.hasArtifact(id, 'search.sqlite'));
+      if (hasSqlite) {
+        const opened = await openNativeSearchIndex(id);
+        if (opened?.ok) {
+          const expectedEntries =
+            m.artifacts.find((a) => a.name === 'search.sqlite')?.entries ?? opened.entries;
+          const { meta, dataset } = metadata(m, id, [], { searchDb: id, gazCount: expectedEntries });
+          out.push(regionLib.add(meta, dataset));
+          continue;
+        }
+      }
+      const gaz = await loadGazetteer(await artifactStore.getArtifact(id,'search.gazetteer.jsonl.gz'));
+      const { meta,dataset } = metadata(m,id,gaz);
+      out.push(regionLib.add(meta,dataset));
+    }
     catch (e) { console.warn('Could not restore service region', id, e); }
   } return out;
 }

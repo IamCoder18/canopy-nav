@@ -28,6 +28,7 @@ import {
   readThemeMode, writeThemeMode, DEFAULT_THEME_MODE,
   readBasemapMode, writeBasemapMode, DEFAULT_BASEMAP_MODE,
   readBluetoothSco, writeBluetoothSco,
+  DEFAULT_SEARCH_SETTINGS, readSearchSettings, writeSearchSettings,
   readSavedLists, writeSavedLists, savePlaceToList, removePlaceFromList,
   createSavedList, exportSavedPlacesJson, importSavedPlacesJson,
   validateEndpoint, isEndpointUsable,
@@ -560,5 +561,36 @@ describe('saved place lists persistence', () => {
     lists = createSavedList('Camping', null, lists, (msg) => { errMsg = msg; });
     expect(lists.map((l) => l.name)).toEqual(['Favorites', 'Want to go', 'Road Trips', 'Camping']);
     expect(errMsg).toMatch(/save|reset/i);
+  });
+});
+
+describe('online search settings', () => {
+  it('defaults to photon and persists trimmed provider, key, and endpoint', () => {
+    const s = memStore();
+    expect(readSearchSettings(s)).toEqual(DEFAULT_SEARCH_SETTINGS);
+    expect(readSearchSettings(null)).toEqual(DEFAULT_SEARCH_SETTINGS);
+
+    const err = writeSearchSettings({
+      provider: 'here',
+      apiKey: '  here-key-123\n',
+      endpoint: '  https://example.org/search  ',
+    }, s);
+    expect(err).toBeNull();
+    expect(readSearchSettings(s)).toEqual({
+      provider: 'here',
+      apiKey: 'here-key-123',
+      endpoint: 'https://example.org/search',
+    });
+
+    writeSearchSettings({ provider: 'photon', apiKey: '  ', endpoint: '' }, s);
+    expect(readSearchSettings(s)).toEqual(DEFAULT_SEARCH_SETTINGS);
+    expect(s.data.has(SETTINGS_KEYS.searchApiKey)).toBe(false);
+    expect(s.data.has(SETTINGS_KEYS.searchEndpoint)).toBe(false);
+  });
+
+  it('falls back to photon when stored provider is unknown', () => {
+    const s = memStore();
+    s.setItem(SETTINGS_KEYS.searchProvider, 'unknown-vendor');
+    expect(readSearchSettings(s).provider).toBe('photon');
   });
 });

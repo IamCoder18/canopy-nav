@@ -91,6 +91,7 @@ pub fn run(s: &Arc<State>, id: &str, options: Options, mut paths: Vec<PathBuf>) 
         let data = crate::render::extract(&paths)?;
         let entries = crate::gaz::entries(&data, options.gazcap);
         crate::gaz::write(&entries, &dir.join("search.gazetteer.jsonl.gz"))?;
+        crate::gaz::write_sqlite(&entries, &dir.join("search.sqlite"))?;
         s.update(id, |j| j.progress["entries"] = json!(entries.len()));
         Ok((data, entries.len()))
     })?;
@@ -119,6 +120,13 @@ pub fn run(s: &Arc<State>, id: &str, options: Options, mut paths: Vec<PathBuf>) 
                 "search",
                 "canopy-gazetteer/1",
                 "application/gzip",
+                json!({"entries":data.1}),
+            ),
+            (
+                "search.sqlite",
+                "search-index",
+                "sqlite-fts4/1",
+                "application/vnd.sqlite3",
                 json!({"entries":data.1}),
             ),
             (

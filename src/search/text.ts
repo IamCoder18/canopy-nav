@@ -74,9 +74,11 @@ const EXPANSIONS: Record<string, string[]> = {
   ter: ['terrace'], terr: ['terrace'],
   trl: ['trail'],
   cir: ['circle'],
-  ctr: ['center'],
+  ctr: ['center', 'centre'],
+  centre: ['center'],
   plz: ['plaza'],
-  hbr: ['harbor'],
+  hbr: ['harbor', 'harbour'],
+  harbour: ['harbor'],
   mt: ['mount'],
   ft: ['fort'],
   n: ['north'], s: ['south'], e: ['east'], w: ['west'],
@@ -101,4 +103,27 @@ export function tokenForms(tok: string): string[] {
     FORMS.set(tok, f);
   }
   return f;
+}
+
+/**
+ * 28-bit character presence mask over a folded token:
+ * bits 0..25 for `a`..`z`, bit 26 for digits `0`..`9`, bit 27 for non-ASCII.
+ */
+export function charMask(s: string): number {
+  let m = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 97 && c <= 122) m |= 1 << (c - 97);
+    else if (c >= 48 && c <= 57) m |= 1 << 26;
+    else m |= 1 << 27;
+  }
+  return m;
+}
+
+/** Population count (number of set bits) in a 32-bit integer. */
+export function popcount32(v: number): number {
+  let x = v | 0;
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
 }

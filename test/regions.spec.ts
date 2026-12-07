@@ -22,7 +22,7 @@ import {
 } from '../src/osm/regions';
 import { searchAll } from '../src/search/all';
 import { parseOsmXml, buildDataset, type GazEntry, type OsmDataset, type RoadGraph } from '../src/osm/engine.worker';
-import { haversineM } from '../src/geo';
+import { distanceBias, haversineM } from '../src/geo';
 
 const EMPTY_GRAPH: RoadGraph = {
   coords: new Float64Array(0),
@@ -719,16 +719,17 @@ describe('searchAll', () => {
     // the search ranked with; the search now uses the same great-circle
     // distance as routing, and this mirror followed.)
     const dist = (off: number) => haversineM(NEAR[0], NEAR[1], NEAR[0] + off, NEAR[1] + off);
+    const bias = (off: number) => distanceBias(NEAR, [NEAR[0] + off, NEAR[1] + off]);
     expect(dist(0.05)).toBeCloseTo(6566, 0);
-    expect(dist(0.05) / 500).toBeCloseTo(13.15, 1);
-    expect(dist(0.6) / 500).toBeGreaterThan(120); // the cap bites past 60 km
+    expect(bias(0.05)).toBeGreaterThan(20);
+    expect(bias(0.6)).toBeGreaterThan(100);
 
     const hits = searchAll(lib, 'banff', NEAR, 10);
     expect(hits.map((h) => h.score)).toEqual([
       1000 + 100,
-      1000 + 100 - dist(0.05) / 500,
+      1000 + 100 - bias(0.05),
       1000 + 40,
-      1000 + 100 - Math.min(120, dist(0.6) / 500),
+      1000 + 100 - bias(0.6),
     ]);
   });
 
@@ -756,9 +757,9 @@ describe('searchAll', () => {
     expect(hits[0].score).toBeGreaterThan(hits[1].score);
     // penalty is the great-circle distance in metres / 500 (see the mirror in
     // the scoring test above)
-    const dist = (off: number) => haversineM(NEAR[0], NEAR[1], NEAR[0] + off, NEAR[1] + off);
-    expect(hits[0].score - hits[1].score).toBeCloseTo((dist(0.05) - dist(0.01)) / 500, 9);
-    expect(hits[0].score).toBeCloseTo(1090 - dist(0.01) / 500, 9);
+    const bias = (off: number) => distanceBias(NEAR, [NEAR[0] + off, NEAR[1] + off]);
+    expect(hits[0].score - hits[1].score).toBeCloseTo(bias(0.05) - bias(0.01), 9);
+    expect(hits[0].score).toBeCloseTo(1090 - bias(0.01), 9);
   });
 
   it('searches every region and labels the hits', () => {
@@ -801,11 +802,11 @@ describe('searchAll', () => {
     const lib = libWith(
       stubRegion('ab', [-1, -1, 1, 1], [gaz('Calgary Trail', 100), gaz('Calgary Road', 100)]),
     );
-    // Both are prefix matches: 800 - (name.length - needle.length) + rank.
+    // Both are prefix matches at a word boundary: 900 - Math.min(40, name.length - needle.length) + rank.
     // 'Calgary Road' is 12 chars vs 'Calgary Trail' at 13, so it wins by 1.
     const hits = searchAll(lib, 'calgary', NEAR, 10);
     expect(hits.map((h) => h.entry.name)).toEqual(['Calgary Road', 'Calgary Trail']);
-    expect(hits.map((h) => h.score)).toEqual([800 - (12 - 7) + 100, 800 - (13 - 7) + 100]);
+    expect(hits.map((h) => h.score)).toEqual([900 - (12 - 7) + 100, 900 - (13 - 7) + 100]);
   });
 
   it('matches house-number queries the way single-region search does', () => {
@@ -842,9 +843,8 @@ describe('searchAll', () => {
     );
     const hits = searchAll(lib, 'banff', NEAR, 10);
     expect(hits[0].entry.lat).toBeCloseTo(NEAR[1], 9);
-    // mirror both terms of the bias exactly (same haversine, same arithmetic)
-    const d = haversineM(NEAR[0], NEAR[1], NEAR[0] + 5, NEAR[1] + 5);
-    const bias = Math.min(120, d / 500) + Math.min(350, Math.max(0, d - 200_000) / 3000);
+    // mirror `distanceBias` exactly (same haversine, same arithmetic)
+    const bias = distanceBias(NEAR, [NEAR[0] + 5, NEAR[1] + 5]);
     expect(bias).toBeGreaterThan(200); // well past the gentle term's cap
     expect(hits[1].score).toBeCloseTo(1100 - bias, 9);
   });

@@ -35,6 +35,13 @@ export interface Place {
   /** Pre-computed bounding box, if the API returned one. */
   bbox?: [number, number, number, number];
   importance?: number;
+  brand?: string;
+  street?: string;
+  house?: string;
+  suburb?: string;
+  city?: string;
+  state?: string;
+  postcode?: string;
 }
 
 let lastRequest = 0;
@@ -156,9 +163,31 @@ interface NominatimPlace {
   boundingbox?: [string, string, string, string];
   importance?: number;
   addresstype?: string;
+  namedetails?: { brand?: string; [k: string]: string | undefined };
+  address?: {
+    road?: string;
+    street?: string;
+    house_number?: string;
+    suburb?: string;
+    neighbourhood?: string;
+    quarter?: string;
+    city?: string;
+    town?: string;
+    village?: string;
+    municipality?: string;
+    state?: string;
+    province?: string;
+    postcode?: string;
+    [k: string]: string | undefined;
+  };
 }
 
 function toPlace(p: NominatimPlace): Place {
+  const addr = p.address;
+  const street = addr?.road ?? addr?.street;
+  const suburb = addr?.suburb ?? addr?.neighbourhood ?? addr?.quarter;
+  const city = addr?.city ?? addr?.town ?? addr?.village ?? addr?.municipality;
+  const state = addr?.state ?? addr?.province;
   return {
     id: `${p.osm_type}/${p.osm_id}`,
     // Nominatim's `name` is often blank for buildings; fall back to the tail of display_name.
@@ -184,6 +213,13 @@ function toPlace(p: NominatimPlace): Place {
         ]
       : undefined,
     importance: p.importance,
+    brand: p.namedetails?.brand || undefined,
+    street: street || undefined,
+    house: addr?.house_number || undefined,
+    suburb: suburb || undefined,
+    city: city || undefined,
+    state: state || undefined,
+    postcode: addr?.postcode || undefined,
   };
 }
 

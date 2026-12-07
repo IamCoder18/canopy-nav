@@ -123,6 +123,15 @@ describe('Photon presentation and ranking inputs', () => {
   it('exposes admin context and the unified type vocabulary', () => {
     const e = {name:'Main',cat:'street',type:'street',rank:0,lat:0,lon:0,city:'Calgary',state:'Alberta',country:'Canada'};
     expect(searchContext(e,'fallback')).toBe('Street · Calgary · Alberta · Canada');expect(searchType(e).icon).toBe('street');
+
+    const poi: GazEntry = {
+      name: 'Walmart Supercentre', cat: 'supermarket', type: 'poi', osm: 'way/supermarket',
+      rank: 40, lat: 50.9829, lon: -114.0345, house: '7979', street: '11 St SE',
+      suburb: 'Deerfoot Meadows', city: 'Calgary',
+    };
+    const ctx = searchContext(poi, 'ab');
+    expect(ctx).toContain('7979 11 St SE');
+    expect(ctx).toContain('Calgary');
   });
 });
 

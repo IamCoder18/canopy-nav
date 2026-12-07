@@ -45,6 +45,9 @@ export const SETTINGS_KEYS = {
   basemap: 'canopy.map.basemap',
   bluetoothSco: 'canopy.audio.bluetooth_sco',
   savedLists: `${PREFIX}savedLists`,
+  searchProvider: `${PREFIX}searchProvider`,
+  searchApiKey: `${PREFIX}searchApiKey`,
+  searchEndpoint: `${PREFIX}searchEndpoint`,
 } as const;
 
 /** The fallback policy is part of the engine selection object. */
@@ -895,4 +898,51 @@ export function importSavedPlacesJson(
   }
   const problem = writeSavedLists(merged, store);
   return problem ? { lists: merged, added, error: problem } : { lists: merged, added };
+}
+
+/* ----------------------------- online search ----------------------------- */
+
+export type OnlineSearchProvider = 'photon' | 'nominatim' | 'here' | 'mapbox' | 'custom';
+
+export interface SearchSettings {
+  provider: OnlineSearchProvider;
+  apiKey: string;
+  endpoint: string;
+}
+
+export const DEFAULT_SEARCH_SETTINGS: SearchSettings = {
+  provider: 'photon',
+  apiKey: '',
+  endpoint: '',
+};
+
+const SEARCH_PROVIDERS: ReadonlySet<OnlineSearchProvider> = new Set([
+  'photon', 'nominatim', 'here', 'mapbox', 'custom',
+]);
+
+export function readSearchSettings(store: Store | null = defaultStore()): SearchSettings {
+  const rawProvider = (safeGet(store, SETTINGS_KEYS.searchProvider) ?? '').trim();
+  const provider: OnlineSearchProvider = SEARCH_PROVIDERS.has(rawProvider as OnlineSearchProvider)
+    ? (rawProvider as OnlineSearchProvider)
+    : DEFAULT_SEARCH_SETTINGS.provider;
+  return {
+    provider,
+    apiKey: (safeGet(store, SETTINGS_KEYS.searchApiKey) ?? '').trim(),
+    endpoint: (safeGet(store, SETTINGS_KEYS.searchEndpoint) ?? '').trim(),
+  };
+}
+
+export function writeSearchSettings(
+  next: SearchSettings,
+  store: Store | null = defaultStore(),
+): string | null {
+  const provider: OnlineSearchProvider = SEARCH_PROVIDERS.has(next.provider)
+    ? next.provider
+    : DEFAULT_SEARCH_SETTINGS.provider;
+  const key = next.apiKey.trim();
+  const ep = next.endpoint.trim();
+  const err1 = persist(store, SETTINGS_KEYS.searchProvider, provider);
+  const err2 = key ? persist(store, SETTINGS_KEYS.searchApiKey, key) : clearThen(store, SETTINGS_KEYS.searchApiKey);
+  const err3 = ep ? persist(store, SETTINGS_KEYS.searchEndpoint, ep) : clearThen(store, SETTINGS_KEYS.searchEndpoint);
+  return err1 ?? err2 ?? err3;
 }

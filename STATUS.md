@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1841 unit tests across 99 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1854 unit tests across 100 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,7 +199,7 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1841 passing**, 99 files |
+| Unit tests | `npm test` | **1854 passing**, 100 files |
 | End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **99 files, 1841 tests**. The previous
+retyped by hand. The table is the complete set: **100 files, 1854 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -289,8 +289,8 @@ it reports 47; count its own `it(` calls and there are 13. `13 + 34 = 47`.
 
 This was established by subtraction rather than assumed, and the table carries the number
 the audit compares against — the **run's** count, not the file's own. The consequence is
-that **the 1841 total double-counts contrast's 34 tests**: 1807 distinct test cases are
-declared across 99 files. Both figures are recorded rather than reconciled by lowering the
+that **the 1854 total double-counts contrast's 34 tests**: 1820 distinct test cases are
+declared across 100 files. Both figures are recorded rather than reconciled by lowering the
 total, because `tools/status-audit.mjs` checks the sum a run reports and a "corrected"
 total would fail it for the right reason on the wrong number.
 
@@ -334,15 +334,16 @@ reading it.
 | `packserver.spec.ts` | 31 | Rust/JS bundle, gazetteer, PMTiles and WASM contracts; verified ingestion, checksums, storage gate, real addresses and alts, service-only routing policy, IPv6 URL/key settings, authenticated client, multi-server settings with legacy migration, the upload path: filename preflight, multipart submit, progress/cancel, redirect refusal and error translation, setup-wizard validation (`/healthz`, `/v1/me`) and transfer rate/ETA + download progress |
 | `merge.spec.ts` | 37 | node-ID union, direction permissions, dead-edge sweep, >2^21 node regression |
 | `download.spec.ts` | 37 | streaming, progress, abort, retry/resume, HTML-error detection, truncation, disk cache, poisoned part files |
-| `engine.spec.ts` | 35 | OSM parsing, graph construction, one-ways, A\* route quality, geometry continuity, index isolation and keying, and that `buildDataset` consumes its inputs |
+| `engine.spec.ts` | 36 | OSM parsing, graph construction, one-ways, A\* route quality, geometry continuity, index isolation and keying, building POIs with brand/address, and that `buildDataset` consumes its inputs |
 | `contrast.spec.ts` | 34 | every ink token against every dark surface, printed as a table |
 | `stream.spec.ts` | 30 | streaming XML parse ≡ whole-file parse across chunk sizes, incl. 1-char and seeded fuzz |
 | `geocode.spec.ts` | 35 | throttle serialisation and 1 req/s spacing, viewbox, place mapping, and cancellation: a superseded request never reaches the network, an in-flight one aborts as `AbortError`, and a dead server still reads as a deadline (§18.4) |
-| `search-match.spec.ts` | 40 | the search matcher (§18): fold/abbreviation/fuzzy primitives, the tier identities, house numbers, index caching, brute-force parity of candidate generation against the matcher, order-independent results, `suggestName` |
-| `search-merge.spec.ts` | 19 | cross-source ranking (§18.3): one score scale for offline/online/saved, dedupe by canonical label and by place, saved-place boost, the continent-beats-street regression, and word-boundary highlight ranges |
+| `search-match.spec.ts` | 43 | the search matcher (§18): fold/abbreviation/fuzzy primitives, the tier identities, house numbers, brand/composite queries, `charMask` parity, index caching, brute-force parity of candidate generation against the matcher, order-independent results, `suggestName` |
+| `search-merge.spec.ts` | 20 | cross-source ranking (§18.3): one score scale for offline/online/saved, dedupe by canonical label, identity, and place, saved-place boost, brand match, the continent-beats-street regression, and word-boundary highlight ranges |
 | `search-perf.spec.ts` | 3 | search performance measured, not claimed (§18.2): index built once per 60k-name gazetteer, queries in milliseconds, the everything-matches worst case |
+| `search-providers.spec.ts` | 6 | pluggable online search providers: Photon GeoJSON & Nominatim fallback (never on `AbortError`), HERE Discover/Geocode, Mapbox Search Box, custom endpoint validation & auto-detection, and provider-routed category browse |
 | `progress.spec.ts` | 29 | the three ETA properties as properties: monotone, never zero before arrival, last-good-kept |
-| `settings.spec.ts` | 50 | every setting round-trips, a malformed endpoint is not "Ready", quota failures reported |
+| `settings.spec.ts` | 52 | every setting round-trips (incl. online search provider/key/endpoint), a malformed endpoint is not "Ready", quota failures reported |
 | `audit-regressions.spec.ts` | 35 | source-level guards for the §10/§11 defects, each verified to fail when reintroduced, the multi-zoom basemap shape, and the map-boot ordering and deadline pins |
 | `xmlentities.spec.ts` | 24 | entity expansion structurally impossible; hostile documents terminate |
 | `reroute.spec.ts` | 23 | off-route confirmation window, storm guards, backoff growth, tracker reset semantics, banner content |
@@ -1819,24 +1820,24 @@ checked. Treat this table as a snapshot with a date, not a fact.
 
 ```
 src/
-  App.tsx 4717  screens, navigation state, focus + announcements,
+  App.tsx 4765  screens, navigation state, focus + announcements,
                                 keyboard shortcuts, request gates, Home/Work places
   textscale.ts            252  detects the platform's font scale, whichever way it is applied (§12.7, §14.8)
   shellcheck.ts            77  is this document the app? (the service worker's guard)
   sw.ts                   336  offline shell service worker
   errors.ts                54  describeError: a message for any thrown value
-  settings.ts             898  typed, validated, quota-safe persistence,
+  settings.ts             948  typed, validated, quota-safe persistence,
                                 + the pack-server list model with legacy migration (§19)
   theme.ts 478  AAOS design tokens (colour, type, layout, shape)
   icons.tsx               430  29 maneuver kinds + system icons, hand-drawn SVG
-  geo.ts                  688  polyline codec, haversine, formatting, snapping,
+  geo.ts                  690  polyline codec, haversine, formatting, snapping,
                                 + snapAlong (metres along a line) and vertexAt,
                                 + headingAlong and lookAheadMetres (camera geometry),
                                 + lookAheadAlongRoute over a cached cumulative table
   styles.css 4283  layout, insets, responsive rules
 
   osm/
-    engine.worker.ts     1268  parse (whole + streaming) -> graph -> index -> gazetteer, + A*
+    engine.worker.ts     1354  parse (whole + streaming) -> graph -> index -> gazetteer, + A*
     pbf.ts               1007  .osm.pbf protobuf reader, whole-buffer and streaming
     engine.ts             461  worker client, format sniff, GeoJSON mirroring,
                               + buildStageStep (which pipeline phase a stage is)
@@ -1845,20 +1846,24 @@ src/
     merge.ts              319  union-find merge of adjacent extracts
     mergeguard.ts         201  can a merge be afforded here? three outcomes
     importguard.ts        352  can a parse be afforded here? three outcomes (§15.2)
-    tags.ts                36  shared node-tag filter
+    tags.ts                47  shared node-tag filter
 
   search/              the search engine: one matcher for every source (§18).
                        text + results render and stay in the entry bundle;
                        fuzzy + gaz + merge + all load on the first search
-    search/text.ts      104  fold, abbreviation equivalence classes
+    search/text.ts      129  fold, abbreviation equivalence classes, 28-bit charMask
     search/results.ts   182  the result row: types, cross-source merge, dedupe,
                               + highlight ranges (word-boundary, abbrev-aware)
     search/fuzzy.ts      57  tolerance policy and bounded OSA edit distance
-    search/gaz.ts       497  the token index + tiered ranking + house numbers,
+    search/gaz.ts       750  the token index + tiered/composite ranking + charMask filter,
                               + suggestName ("did you mean") for the zero-result path
-    search/merge.ts      61  online and saved hits scored on the shared scale
+    search/merge.ts      73  online and saved hits scored on the shared scale
     search/all.ts        66  the one matcher, looped over every region
-    search/types.ts      16  the Photon type vocabulary + admin-context rows (§19)
+    search/types.ts      25  the Photon type vocabulary + admin-context rows (§19)
+    search/categories.ts 48  grouped POI Quick Categories + POI category filter
+    search/nativeSearch.ts 180  Capacitor bridge to PackSearchPlugin (`search.sqlite`)
+    search/search.worker.ts 187 Dedicated search Web Worker (off-main-thread search)
+    search/client.ts    404  unified async search coordinator (SQLite + Worker)
 
   audio/               the sound engine (§20): an on-device neural voice,
                        not the system TTS. Everything under here runs in the
@@ -1917,7 +1922,8 @@ src/
     engines.ts 295  engine selection, readiness, provenance,
                               + per-source readiness (pack vs map) and the
                                 turn-by-turn capability on the provider table
-    geocode.ts            325  Nominatim client, 1 req/s throttle, cancellable (§18.4)
+    geocode.ts            361  Nominatim client, 1 req/s throttle, cancellable (§18.4)
+    searchProviders.ts    587  pluggable online search (Photon, Nominatim, HERE, Mapbox, Custom)
     location.ts           287  device/browser/simulated location
     offroute.ts           120  deviation detection primitives, reroute origin
     progress.ts           126  ETA policy: monotone, never zero, keep last good
@@ -1948,14 +1954,14 @@ src/
     RegionsScreen.tsx    1303  manage, catalogue, cross-region route test, pack import
     persist.ts            658  IndexedDB caching of parsed datasets
     packstore.ts          155  routing-pack persistence (its own database, its own failure policy)
-    store.ts              594  RegionLibrary singleton, per-region workers, memory gate,
+    store.ts              601  RegionLibrary singleton, per-region workers, memory gate,
                               + pack import/restore and the engine mount lifecycle
     service.ts           535  packserver client: URL/key validation, health check,
                               upload/download progress with rate+ETA, poll,
                               /v1/me key validation and /v1/builds listing (§19)
-    bundle.ts            285  verified bundle ingest: streaming tar, sha256, route stores (§19)
+    bundle.ts            373  verified bundle ingest: streaming tar, sha256, route stores (§19)
     bundlestore.ts        22  bundle-manifest records (its own IDB database)
-    artifactstore.ts      97  random-access artifacts: OPFS / Android private files (§19)
+    artifactstore.ts     111  random-access artifacts: OPFS / Android private files (§19)
     packservers.ts        58  the configured server list as screen state (§19)
     PackSetup.tsx        317  pack server setup: address -> health -> key -> validate,
                               the manager list and the server picker (§19)
@@ -1965,7 +1971,7 @@ src/
                               and retrieve-by-id installs (§19)
     PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1841 unit tests, 99 files
+test/            1854 unit tests, 100 files
 test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
@@ -1975,7 +1981,7 @@ tools/build-pack.mjs     132  extract -> Valhalla routing pack (.tar of .gph til
                              the supply chain's smallest instance (§17)
 tools/serve.mjs         306 LAN static server for on-device manual testing
 tools/offline-smoke.mjs 253 device smoke: install the APK, go offline, import a fixture through the WebView DevTools socket, and scan logcat
-tools/bundle-budget.mjs 257 gzip size budget per role (entry, map vendor, engines, speech, totals); fails on regression
+tools/bundle-budget.mjs 261 gzip size budget per role (entry, map vendor, engines, speech, totals); fails on regression
 tools/fetch-tts.mjs   195  fetch the speech model + voices + runtime wasm
                              into public/tts/, every byte pinned by sha256
 tools/verify.mjs 149 every gate in one command: local and CI run this same list
@@ -2507,7 +2513,7 @@ three cold-start console warnings (§3.15).
 npm install
 npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1841 unit tests
+npm test             # 1854 unit tests
 npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle

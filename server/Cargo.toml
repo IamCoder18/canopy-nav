@@ -27,6 +27,8 @@ walkdir = "2"
 fs2 = "0.4"
 geo = "0.32"
 rstar = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+unicode-normalization = "0.1"
 tempfile = "3"
 thiserror = "2"
 http-body-util = "0.1"
