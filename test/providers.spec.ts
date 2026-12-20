@@ -228,6 +228,49 @@ describe('localToRoute', () => {
     expect(Number.isFinite(r.summary.min_lon)).toBe(true);
     expect(Number.isFinite(r.summary.max_lat)).toBe(true);
   });
+
+  it('carries tagged-limit spans onto the Route for the HUD', () => {
+    const r = localToRoute(
+      {
+        geometry: [[0, 0], [0.001, 0]],
+        time: 10,
+        metres: 111,
+        steps: [],
+        engine: 'osm-local',
+        speedLimitSegments: [{ fromM: 0, toM: 111, kph: 30 }],
+      },
+      'km',
+    );
+    expect(r.speedLimitSegments).toEqual([{ fromM: 0, toM: 111, kph: 30 }]);
+  });
+});
+
+describe('resolveRoute — offline graph speed limits', () => {
+  // Two stretches at different tagged limits with the waypoint on the seam:
+  // the joined route must re-base the second leg's span and keep both.
+  const LIMIT_XML = `<osm>
+    <node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="0.001"/><node id="3" lat="0" lon="0.002"/>
+    <way id="10"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/><tag k="maxspeed" v="30"/></way>
+    <way id="11"><nd ref="2"/><nd ref="3"/><tag k="highway" v="residential"/><tag k="maxspeed" v="50"/></way>
+  </osm>`;
+  const limitDataset = (): OsmDataset => {
+    const { nodes, ways } = parseOsmXml(LIMIT_XML);
+    return buildDataset(nodes, ways, () => {});
+  };
+
+  it('re-bases leg spans across a waypoint and merges equal limits', async () => {
+    const out = await resolveRoute(
+      { from: [0, 0], to: [0.002, 0], provider: 'local', waypoints: [[0.001, 0]] },
+      limitDataset(),
+      {},
+    );
+    expect(out.route.engine).toBe('osm-local');
+    const segs = out.route.speedLimitSegments!;
+    expect(segs.map((s) => s.kph)).toEqual([30, 50]);
+    expect(segs[0].fromM).toBe(0);
+    expect(Math.abs(segs[1].fromM - segs[0].toM)).toBeLessThan(1);
+    expect(segs[1].toM).toBeGreaterThan(segs[1].fromM);
+  });
 });
 
 describe('resolveRoute — local provider', () => {

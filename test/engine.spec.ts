@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
-  parseOsmXml, buildDataset, routeOnGraph, searchGazetteer,
+  parseOsmXml, buildDataset, routeOnGraph, searchGazetteer, parseMaxspeedKph,
   FLAG_ONEWAY_B,
 } from '../src/osm/engine.worker';
 import { decodePolyline, formatDistance, formatDuration, snapToPolyline } from '../src/geo';
@@ -535,5 +535,63 @@ describe('graph avoidances (offline costing honesty)', () => {
     let tolled = 0;
     for (let e = 0; e < g.edgeTo.length; e++) if (g.edgeFlags[e] & 4) tolled++;
     expect(tolled).toBeGreaterThan(0);
+  });
+});
+
+describe('tagged speed limits on the offline graph', () => {
+  // One straight road, three stretches: 30 (untagged unit), 50 km/h, then
+  // untagged — plus a side street whose "20 mph" must read as 32 km/h.
+  const limitXml = `<osm>
+  <node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="0.001"/>
+  <node id="3" lat="0" lon="0.002"/><node id="4" lat="0" lon="0.003"/>
+  <node id="5" lat="0.001" lon="0.001"/><node id="6" lat="-0.001" lon="0.001"/>
+  <way id="20"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/><tag k="maxspeed" v="30"/></way>
+  <way id="21"><nd ref="2"/><nd ref="3"/><tag k="highway" v="residential"/><tag k="maxspeed" v="50 km/h"/></way>
+  <way id="22"><nd ref="3"/><nd ref="4"/><tag k="highway" v="residential"/></way>
+  <way id="23"><nd ref="5"/><nd ref="2"/><nd ref="6"/><tag k="highway" v="residential"/><tag k="maxspeed" v="20 mph"/></way>
+</osm>`;
+  const buildLimitGraph = () => {
+    const { nodes, ways } = parseOsmXml(limitXml);
+    return buildDataset(nodes, ways, () => {}).graph!;
+  };
+
+  it('parses the units mappers write, and refuses non-limits', () => {
+    expect(parseMaxspeedKph({ maxspeed: '50' })).toBe(50);
+    expect(parseMaxspeedKph({ maxspeed: '50 km/h' })).toBe(50);
+    expect(parseMaxspeedKph({ maxspeed: '30 mph' })).toBe(48);
+    expect(parseMaxspeedKph({ maxspeed: 'none' })).toBe(0);
+    expect(parseMaxspeedKph({ maxspeed: 'walk' })).toBe(0);
+    expect(parseMaxspeedKph({})).toBe(0);
+  });
+
+  it('stores the tagged limit per edge (mph converted, untagged = 0)', () => {
+    const g = buildLimitGraph();
+    expect(g.edgeSpeedLimit).toBeDefined();
+    expect(g.edgeSpeedLimit!.length).toBe(g.edgeTo.length);
+    const seen = new Set(g.edgeSpeedLimit);
+    expect(seen.has(30)).toBe(true);
+    expect(seen.has(50)).toBe(true);
+    expect(seen.has(32)).toBe(true); // 20 mph
+    expect(seen.has(0)).toBe(true); // the untagged stretch
+  });
+
+  it('routeOnGraph reports merged limit spans along the geometry', () => {
+    const r = routeOnGraph(buildLimitGraph(), [0, 0], [0.003, 0])!;
+    expect(r).not.toBeNull();
+    const segs = r.speedLimitSegments!;
+    expect(segs).toBeDefined();
+    expect(segs.map((s) => s.kph)).toEqual([30, 50]);
+    // Spans are contiguous, in order, and end where the tagged road ends
+    // (the third stretch is untagged, so no span covers it).
+    expect(segs[0].fromM).toBe(0);
+    expect(Math.abs(segs[1].fromM - segs[0].toM)).toBeLessThan(1);
+    expect(segs[1].toM).toBeLessThan(r.metres);
+    expect(segs[1].toM).toBeGreaterThan(segs[0].toM);
+  });
+
+  it('a route over untagged-only edges carries no spans', () => {
+    const r = routeOnGraph(buildLimitGraph(), [0.002, 0], [0.003, 0])!;
+    expect(r).not.toBeNull();
+    expect(r.speedLimitSegments).toBeUndefined();
   });
 });

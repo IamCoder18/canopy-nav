@@ -88,6 +88,8 @@ interface StoredGraph {
   edgeFlags: ArrayBuffer;
   /** Null on records written before per-edge classes existed. */
   edgeClass: ArrayBuffer | null;
+  /** Null on records written before per-edge speed limits existed. */
+  edgeSpeedLimit: ArrayBuffer | null;
   edgeName: string[];
   nodeCount: number;
   regionOf: ArrayBuffer | null;
@@ -343,6 +345,7 @@ function serializeDataset(ds: OsmDataset): StoredDataset {
       edgeCost: pack(g.edgeCost),
       edgeFlags: pack(g.edgeFlags),
       edgeClass: g.edgeClass ? pack(g.edgeClass) : null,
+      edgeSpeedLimit: g.edgeSpeedLimit ? pack(g.edgeSpeedLimit) : null,
       edgeName: packNames(g.edgeName),
       nodeCount: g.nodeCount,
       regionOf: g.regionOf ? pack(g.regionOf) : null,
@@ -390,11 +393,12 @@ function deserializeDataset(s: StoredDataset, id: string): OsmDataset {
     nodeCount: g.nodeCount,
   };
   // Only merged graphs carry `regionOf`, and only newer records carry
-  // `edgeClass`; don't invent either key.
+  // `edgeClass`/`edgeSpeedLimit`; don't invent either key.
   const graph: RoadGraph = {
     ...base,
     ...(g.regionOf ? { regionOf: unpack(g.regionOf, Int32Array, 'regionOf', id) } : {}),
     ...(g.edgeClass ? { edgeClass: unpack(g.edgeClass, Uint8Array, 'edgeClass', id) } : {}),
+    ...(g.edgeSpeedLimit ? { edgeSpeedLimit: unpack(g.edgeSpeedLimit, Uint8Array, 'edgeSpeedLimit', id) } : {}),
   };
 
   return {
@@ -438,7 +442,7 @@ export function estimateDatasetBytes(ds: OsmDataset): number {
   let n =
     g.coords.byteLength + g.osmIds.byteLength + g.edgeStart.byteLength +
     g.edgeTo.byteLength + g.edgeCost.byteLength + g.edgeFlags.byteLength +
-    (g.edgeClass?.byteLength ?? 0) + (g.regionOf?.byteLength ?? 0);
+    (g.edgeClass?.byteLength ?? 0) + (g.edgeSpeedLimit?.byteLength ?? 0) + (g.regionOf?.byteLength ?? 0);
   n += g.edgeName.length * 24;   // string headers
   n += ds.gaz.length * 160;      // object + strings + numbers
   n += linePoints(ds.roads) * 16 + polyPoints(ds.water) * 16 + polyPoints(ds.green) * 16;

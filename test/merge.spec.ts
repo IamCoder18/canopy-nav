@@ -782,3 +782,43 @@ describe('diagnoseMerge', () => {
     expect(d).toContain('nodes, 1 components · fully connected');
   });
 });
+
+describe('edgeSpeedLimit through a merge', () => {
+  it('carries each extract limits onto the merged graph (and copies in single-region merges)', () => {
+    const withLimits = (g: RoadGraph, limits: number[]): RoadGraph => {
+      g.edgeSpeedLimit = Uint8Array.from(limits);
+      return g;
+    };
+    // Region A covers nodes 1-2 at 30; region B covers the shared node 2 to
+    // node 3 at 50. Both direction records of each way carry the limit.
+    const a = makeRegion('a', withLimits(makeGraph(
+      [{ id: 1, lon: 0, lat: 0 }, { id: 2, lon: 0.001, lat: 0 }],
+      [{ from: 1, to: 2 }, { from: 2, to: 1 }],
+    ), [30, 30]));
+    const b = makeRegion('b', withLimits(makeGraph(
+      [{ id: 2, lon: 0.001, lat: 0 }, { id: 3, lon: 0.002, lat: 0 }],
+      [{ from: 2, to: 3 }, { from: 3, to: 2 }],
+    ), [50, 50]));
+
+    const single = mergeRegions([a]);
+    expect(single.graph.edgeSpeedLimit).toBeDefined();
+    expect([...new Set(single.graph.edgeSpeedLimit!)]).toEqual([30]);
+    // The copy owns its array — scribbling on it must not touch the region.
+    single.graph.edgeSpeedLimit![0] = 99;
+    expect(a.dataset.graph!.edgeSpeedLimit![0]).toBe(30);
+
+    const merged = mergeRegions([a, b]).graph;
+    expect([...new Set(merged.edgeSpeedLimit!)].sort((x, y) => x - y)).toEqual([30, 50]);
+    const r = routeOnGraph(merged, [0, 0], [0.002, 0])!;
+    expect(r.speedLimitSegments!.map((s) => s.kph)).toEqual([30, 50]);
+  });
+
+  it('fills 0 for graphs built before limits existed', () => {
+    const legacy = makeRegion('a', makeGraph(
+      [{ id: 1, lon: 0, lat: 0 }, { id: 2, lon: 0.001, lat: 0 }],
+      [{ from: 1, to: 2 }, { from: 2, to: 1 }],
+    ));
+    const g = mergeRegions([legacy]).graph;
+    expect(g.edgeSpeedLimit).toBeUndefined();
+  });
+});

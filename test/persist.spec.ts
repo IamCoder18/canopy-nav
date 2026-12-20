@@ -236,6 +236,34 @@ describe('dataset round trip', () => {
     expect(() => loaded!.dataset.counts.routable.toLocaleString()).not.toThrow();
   });
 
+  it('round-trips per-edge speed limits, and tolerates records predating them', async () => {
+    const limitXml = `<osm>
+      <node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="0.001"/>
+      <way id="10"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/><tag k="maxspeed" v="40"/></way>
+    </osm>`;
+    const { nodes, ways } = parseOsmXml(limitXml);
+    const ds = buildDataset(nodes, ways, () => {});
+    expect(ds.graph!.edgeSpeedLimit).toBeDefined();
+    expect([...new Set(ds.graph!.edgeSpeedLimit)]).toEqual([40]);
+
+    const meta = metaFor('ca-ab', 'Alberta', ds);
+    await saveRegion(meta, ds);
+    const loaded = await loadRegion('ca-ab');
+    expect(loaded!.dataset.graph!.edgeSpeedLimit).toBeInstanceOf(Uint8Array);
+    expect(Array.from(loaded!.dataset.graph!.edgeSpeedLimit!))
+      .toEqual(Array.from(ds.graph!.edgeSpeedLimit!));
+
+    // A record written before the field existed loads with it absent — the
+    // HUD hides, navigation does not break.
+    await corruptRecord('ca-ab', (rec) => {
+      const g = (rec as { dataset?: { graph?: Record<string, unknown> } }).dataset?.graph;
+      if (g) delete g.edgeSpeedLimit;
+    });
+    const legacy = await loadRegion('ca-ab');
+    expect(legacy).not.toBeNull();
+    expect(legacy!.dataset.graph!.edgeSpeedLimit).toBeUndefined();
+  });
+
   it('restores a parsed dataset unchanged', async () => {
     const ds = parsed();
     const meta = metaFor('ca-ab', 'Alberta', ds);

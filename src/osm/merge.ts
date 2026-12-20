@@ -97,6 +97,7 @@ function copyGraph(g: RoadGraph): RoadGraph {
     edgeCost: g.edgeCost.slice(),
     edgeFlags: g.edgeFlags.slice(),
     edgeClass: g.edgeClass ? g.edgeClass.slice() : undefined,
+    edgeSpeedLimit: g.edgeSpeedLimit ? g.edgeSpeedLimit.slice() : undefined,
     edgeName: g.edgeName.slice(),
     nodeCount: g.nodeCount,
     regionOf: g.regionOf ? g.regionOf.slice() : undefined,
@@ -186,6 +187,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
   const flatCost: number[] = [];
   const flatFlags: number[] = [];
   const flatClass: number[] = [];
+  const flatLimit: number[] = [];
   const flatName: string[] = [];
 
   // `sharedEdges` counts roads present in more than one extract, which is a
@@ -246,6 +248,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
         flatCost.push(g.edgeCost[e]);
         flatFlags.push(g.edgeFlags[e]);
         flatClass.push(g.edgeClass ? g.edgeClass[e] : EDGE_CLASS_UNKNOWN);
+        flatLimit.push(g.edgeSpeedLimit ? g.edgeSpeedLimit[e] : 0);
         flatName.push(g.edgeName[e]);
         flatRegion.push(ri);
       }
@@ -263,6 +266,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
   const edgeCost = new Float32Array(total);
   const edgeFlags = new Uint8Array(total);
   const edgeClass = new Uint8Array(total);
+  const edgeSpeedLimit = new Uint8Array(total);
   const edgeName = new Array<string>(total);
   const cursor = Uint32Array.from(edgeStart.subarray(0, nodeCount));
 
@@ -273,6 +277,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
     edgeCost[w] = flatCost[k];
     edgeFlags[w] = flatFlags[k];
     edgeClass[w] = flatClass[k];
+    edgeSpeedLimit[w] = flatLimit[k];
     edgeName[w] = flatName[k];
   }
 
@@ -284,6 +289,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
     edgeCost,
     edgeFlags,
     edgeClass,
+    edgeSpeedLimit,
     edgeName,
     nodeCount,
     regionOf: Int32Array.from(regionOf),

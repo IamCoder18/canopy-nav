@@ -223,6 +223,7 @@ export function localToRoute(r: RouteResult, units: 'km' | 'miles'): Route {
     summary,
     units,
     engine: 'osm-local',
+    ...(r.speedLimitSegments?.length ? { speedLimitSegments: r.speedLimitSegments } : {}),
   };
 }
 
@@ -240,11 +241,24 @@ function routeGraphVia(
   const points = [from, ...waypoints, to];
   const geometry: LatLng[] = [];
   const steps: RouteResult['steps'] = [];
+  const speedLimitSegments: NonNullable<RouteResult['speedLimitSegments']> = [];
   let metres = 0;
   let time = 0;
   for (let i = 0; i < points.length - 1; i++) {
     const leg = routeOnGraph(graph, points[i], points[i + 1], opts);
     if (!leg) return null;
+    // Re-base this leg's limit spans onto the joined geometry and merge
+    // across the joint, exactly as routeOnGraph merges within a leg.
+    for (const seg of leg.speedLimitSegments ?? []) {
+      const fromM = metres + seg.fromM;
+      const toM = metres + seg.toM;
+      const prev = speedLimitSegments[speedLimitSegments.length - 1];
+      if (prev && prev.kph === seg.kph && Math.abs(prev.toM - fromM) < 1) {
+        prev.toM = toM;
+      } else {
+        speedLimitSegments.push({ fromM, toM, kph: seg.kph });
+      }
+    }
     metres += leg.metres;
     time += leg.time;
     steps.push(...leg.steps);
@@ -254,7 +268,10 @@ function routeGraphVia(
       geometry.push(leg.geometry[j]);
     }
   }
-  return { geometry, metres, time, steps, engine: 'osm-local' };
+  return {
+    geometry, metres, time, steps, engine: 'osm-local',
+    ...(speedLimitSegments.length ? { speedLimitSegments } : {}),
+  };
 }
 
 /** True if we plausibly have connectivity. Cheap, no round-trip. */

@@ -43,6 +43,13 @@ export interface RoadGraph {
    * then treats every edge as non-highway rather than failing.
    */
   edgeClass?: Uint8Array;
+  /**
+   * Tagged speed limit per edge in km/h (`maxspeed` on the way), or 0 when
+   * the way carries no finite numeric limit. Optional because graphs
+   * persisted by older builds lack it; readers treat absence as "no tagged
+   * limits anywhere" (the HUD simply stays hidden), exactly like edgeClass.
+   */
+  edgeSpeedLimit?: Uint8Array;
   /** street names, parallel to edges */
   edgeName: string[];
   nodeCount: number;
@@ -147,16 +154,31 @@ export const RENDER_MIN_ZOOM: Record<string, number> = {
   unclassified: 13, residential: 13, living_street: 14, service: 15, road: 13, track: 15,
 };
 
+/**
+ * The way's tagged speed limit in km/h, or 0 when there is no finite numeric
+ * one (`maxspeed=none` is unlimited, `walk` is a pedestrian pace, conditional
+ * limits are ignored rather than guessed at). Handles the units OSM mappers
+ * actually write: bare numbers and `km/h` are km/h, `mph` converts — the old
+ * regex-only parse read "30 mph" as 30 km/h.
+ */
+export function parseMaxspeedKph(tags: Record<string, string>): number {
+  const raw = tags.maxspeed;
+  if (!raw) return 0;
+  const m = /(\d+(?:\.\d+)?)\s*(mph)?/i.exec(raw);
+  if (!m) return 0;
+  const kph = m[2] ? parseFloat(m[1]) * 1.609344 : parseFloat(m[1]);
+  const rounded = Math.round(kph);
+  return rounded > 0 && rounded < 255 ? rounded : 0;
+}
+
 function speedOf(tags: Record<string, string>): number {
   const hw = tags.highway;
   if (!hw) return 0;
   if (tags.access === 'private' || tags.access === 'no') return 0;
   if (tags.motor_vehicle === 'no' || tags.motorcar === 'no') return 0;
   let s = SPEED[hw] ?? 0;
-  if (tags.maxspeed) {
-    const m = /(\d+)/.exec(tags.maxspeed);
-    if (m) s = Math.min(s, parseInt(m[1], 10));
-  }
+  const limit = parseMaxspeedKph(tags);
+  if (limit > 0) s = Math.min(s, limit);
   return s;
 }
 
@@ -533,7 +555,7 @@ export function buildDataset(
   }
 
   // Pass 2 — build the node graph from routable ways.
-  interface RawEdge { to: number; metres: number; flags: number; name: string; speed: number; turnPenalty: number; cls: number; toll: boolean }
+  interface RawEdge { to: number; metres: number; flags: number; name: string; speed: number; turnPenalty: number; cls: number; toll: boolean; limit: number }
   const adj = new Map<number, RawEdge[]>();
   const roads: RenderLine[] = [];
   const water: RenderPoly[] = [];
@@ -603,6 +625,7 @@ export function buildDataset(
       const toll = t.toll === 'yes' || t.toll === 'true' || t.toll === '1' ||
         Object.keys(t).some((k) => k.startsWith('toll:'));
       const cls = HIGHWAY_CLASS_INDEX[hw] ?? EDGE_CLASS_UNKNOWN;
+      const limit = parseMaxspeedKph(t);
 
       for (const refs of usable) {
         for (let i = 0; i < refs.length - 1; i++) {
@@ -618,7 +641,7 @@ export function buildDataset(
           // what makes it fast on dense networks.
           const isJ = i === 0 || i === refs.length - 2 ||
             isJunction(nodeTags.get(refs[i]) ?? {}) || isJunction(nodeTags.get(refs[i + 1]) ?? {});
-          const base = { metres, name, speed, turnPenalty: isJ ? 0 : 6, cls, toll };
+          const base = { metres, name, speed, turnPenalty: isJ ? 0 : 6, cls, toll, limit };
 
           if (allowF) addEdge(a, b, { ...base, flags: flagsF | (toll ? FLAG_TOLL : 0) });
           if (allowB) addEdge(b, a, { ...base, flags: flagsB | (toll ? FLAG_TOLL : 0) });
@@ -672,6 +695,7 @@ export function buildDataset(
   const edgeCost = new Float32Array(total);
   const edgeFlags = new Uint8Array(total);
   const edgeClass = new Uint8Array(total);
+  const edgeSpeedLimit = new Uint8Array(total);
   const edgeName: string[] = new Array(total);
 
   let k = 0;
@@ -686,6 +710,7 @@ export function buildDataset(
       edgeCost[k] = e.metres / (e.speed * 0.27778) + e.turnPenalty;
       edgeFlags[k] = e.flags;
       edgeClass[k] = e.cls;
+      edgeSpeedLimit[k] = e.limit;
       edgeName[k] = e.name;
       k++;
     }
@@ -718,6 +743,7 @@ export function buildDataset(
   const edgeCost2 = new Float32Array(edgeCost.length);
   const edgeFlags2 = new Uint8Array(edgeFlags.length);
   const edgeClass2 = new Uint8Array(edgeClass.length);
+  const edgeSpeedLimit2 = new Uint8Array(edgeSpeedLimit.length);
   const edgeName2: string[] = new Array(edgeName.length);
   let w = 0;
   for (let i = 0; i < nodeCount; i++) {
@@ -728,6 +754,7 @@ export function buildDataset(
       edgeCost2[w] = edgeCost[e];
       edgeFlags2[w] = edgeFlags[e];
       edgeClass2[w] = edgeClass[e];
+      edgeSpeedLimit2[w] = edgeSpeedLimit[e];
       edgeName2[w] = edgeName[e];
       w++;
     }
@@ -742,6 +769,7 @@ export function buildDataset(
     edgeCost: edgeCost2,
     edgeFlags: edgeFlags2,
     edgeClass: edgeClass2,
+    edgeSpeedLimit: edgeSpeedLimit2,
     edgeName: edgeName2,
     nodeCount: nodeCount2,
   };
@@ -998,6 +1026,13 @@ export interface RouteResult {
   metres: number;
   /** per-edge street names, for the turn list */
   steps: { name: string; metres: number; seconds: number; from: LatLng; to: LatLng }[];
+  /**
+   * Tagged-limit spans along the geometry, in metres — the same shape the
+   * hosted trace enrichment produces (`Route.speedLimitSegments`), so the
+   * HUD reads one field whichever engine answered. Absent when no edge on
+   * the path carries a finite numeric `maxspeed`.
+   */
+  speedLimitSegments?: { fromM: number; toM: number; kph: number }[];
   engine: 'osm-local';
 }
 
@@ -1359,6 +1394,7 @@ export function routeOnGraph(g: RoadGraph, from: LatLng, to: LatLng, opts: Graph
 
   const geometry: LatLng[] = nodePath.map((i) => [g.coords[i * 2], g.coords[i * 2 + 1]]);
   const steps: RouteResult['steps'] = [];
+  const speedLimitSegments: NonNullable<RouteResult['speedLimitSegments']> = [];
   let metres = 0;
 
   for (let i = 0; i < nodePath.length - 1; i++) {
@@ -1368,7 +1404,21 @@ export function routeOnGraph(g: RoadGraph, from: LatLng, to: LatLng, opts: Graph
       g.coords[nodePath[i] * 2], g.coords[nodePath[i] * 2 + 1],
       g.coords[nodePath[i + 1] * 2], g.coords[nodePath[i + 1] * 2 + 1],
     );
-    metres += segM;
+    // Tagged-limit span for this edge (consecutive edges at the same limit
+    // merge into one span, like the trace enrichment's output).
+    const limit = g.edgeSpeedLimit ? g.edgeSpeedLimit[e] : 0;
+    if (limit > 0 && segM > 0) {
+      const segStart = metres;
+      metres += segM;
+      const prev = speedLimitSegments[speedLimitSegments.length - 1];
+      if (prev && prev.kph === limit && Math.abs(prev.toM - segStart) < 1) {
+        prev.toM = metres;
+      } else {
+        speedLimitSegments.push({ fromM: segStart, toM: metres, kph: limit });
+      }
+    } else {
+      metres += segM;
+    }
     const name = g.edgeName[e] ?? '';
     const cost = g.edgeCost[e];
     const last = steps[steps.length - 1];
@@ -1381,7 +1431,10 @@ export function routeOnGraph(g: RoadGraph, from: LatLng, to: LatLng, opts: Graph
     }
   }
 
-  return { geometry, time: gScore[goal], metres, steps, engine: 'osm-local' };
+  return {
+    geometry, time: gScore[goal], metres, steps, engine: 'osm-local',
+    ...(speedLimitSegments.length ? { speedLimitSegments } : {}),
+  };
 }
 
 /* ------------------------------- search ---------------------------- */
