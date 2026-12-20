@@ -86,6 +86,8 @@ interface StoredGraph {
   edgeTo: ArrayBuffer;
   edgeCost: ArrayBuffer;
   edgeFlags: ArrayBuffer;
+  /** Null on records written before per-edge classes existed. */
+  edgeClass: ArrayBuffer | null;
   edgeName: string[];
   nodeCount: number;
   regionOf: ArrayBuffer | null;
@@ -340,6 +342,7 @@ function serializeDataset(ds: OsmDataset): StoredDataset {
       edgeTo: pack(g.edgeTo),
       edgeCost: pack(g.edgeCost),
       edgeFlags: pack(g.edgeFlags),
+      edgeClass: g.edgeClass ? pack(g.edgeClass) : null,
       edgeName: packNames(g.edgeName),
       nodeCount: g.nodeCount,
       regionOf: g.regionOf ? pack(g.regionOf) : null,
@@ -386,10 +389,13 @@ function deserializeDataset(s: StoredDataset, id: string): OsmDataset {
     edgeName: packNames(Array.isArray(g.edgeName) ? g.edgeName : []),
     nodeCount: g.nodeCount,
   };
-  // Only merged graphs carry `regionOf`; don't invent the key.
-  const graph: RoadGraph = g.regionOf
-    ? { ...base, regionOf: unpack(g.regionOf, Int32Array, 'regionOf', id) }
-    : base;
+  // Only merged graphs carry `regionOf`, and only newer records carry
+  // `edgeClass`; don't invent either key.
+  const graph: RoadGraph = {
+    ...base,
+    ...(g.regionOf ? { regionOf: unpack(g.regionOf, Int32Array, 'regionOf', id) } : {}),
+    ...(g.edgeClass ? { edgeClass: unpack(g.edgeClass, Uint8Array, 'edgeClass', id) } : {}),
+  };
 
   return {
     graph,
@@ -432,7 +438,7 @@ export function estimateDatasetBytes(ds: OsmDataset): number {
   let n =
     g.coords.byteLength + g.osmIds.byteLength + g.edgeStart.byteLength +
     g.edgeTo.byteLength + g.edgeCost.byteLength + g.edgeFlags.byteLength +
-    (g.regionOf?.byteLength ?? 0);
+    (g.edgeClass?.byteLength ?? 0) + (g.regionOf?.byteLength ?? 0);
   n += g.edgeName.length * 24;   // string headers
   n += ds.gaz.length * 160;      // object + strings + numbers
   n += linePoints(ds.roads) * 16 + polyPoints(ds.water) * 16 + polyPoints(ds.green) * 16;

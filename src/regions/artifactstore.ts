@@ -149,17 +149,34 @@ export async function downloadToArtifact(
   id: string,
   name: string,
   url: string,
-  opts: { headers?: Record<string, string>; maxBytes?: number; signal?: AbortSignal; onProgress?: (bytes: number) => void } = {},
+  opts: {
+    headers?: Record<string, string>; maxBytes?: number; signal?: AbortSignal;
+    onProgress?: (bytes: number) => void;
+    /** Web fetch restrictions (e.g. a public catalog URL must not carry credentials or follow redirects). Native ignores them — the Java downloader has no equivalent knobs. */
+    credentials?: RequestCredentials; redirect?: RequestRedirect; referrerPolicy?: ReferrerPolicy;
+  } = {},
 ): Promise<number | null> {
   if (native()) {
     const bytes = await downloadNativeFile(id, name, url, opts.headers, opts.maxBytes);
     if (bytes !== null) opts.onProgress?.(bytes);
     return bytes;
   }
-  const res = await fetch(url, { headers: opts.headers, signal: opts.signal });
+  const res = await fetch(url, {
+    headers: opts.headers, signal: opts.signal,
+    ...(opts.credentials !== undefined ? { credentials: opts.credentials } : {}),
+    ...(opts.redirect !== undefined ? { redirect: opts.redirect } : {}),
+    ...(opts.referrerPolicy !== undefined ? { referrerPolicy: opts.referrerPolicy } : {}),
+  });
   if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
   if (!res.body) throw new Error('Download response has no body to stream');
   return streamToArtifact(id, name, res.body, opts.onProgress, opts.maxBytes);
+}
+/** Fresh staging id for a not-yet-installed download (`dl-…`). */
+export function newStagingId(): string {
+  const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `dl-${rand}`;
 }
 export async function getArtifact(id: string, name: string): Promise<Blob> {
   if (!native()) return (await (await dir(id)).getFileHandle(name)).getFile();

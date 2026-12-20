@@ -346,6 +346,27 @@ export function snapAlongNear(
   return { along, dist: bestDist, point: bestPoint, index: bestIndex };
 }
 
+/** Shortest signed longitude delta in (-180, 180]: 179.9 -> -179.9 is +0.2, not -359.8. */
+export function wrapDeltaLon(d: number): number {
+  return ((d + 540) % 360) - 180;
+}
+/** Any longitude brought back into [-180, 180]. */
+export function normalizeLon180(lon: number): number {
+  return wrapDeltaLon(lon);
+}
+/** Interpolate longitude `a`->`b` taking the short way across the antimeridian.
+ * One conditional correction each way (a, b in [-180, 180], t in [0, 1]) —
+ * exact for ordinary longitudes, unlike routing through the modulo wrap. */
+export function lerpLon(a: number, b: number, t: number): number {
+  let d = b - a;
+  if (d > 180) d -= 360;
+  else if (d < -180) d += 360;
+  let lon = a + d * t;
+  if (lon > 180) lon -= 360;
+  else if (lon < -180) lon += 360;
+  return lon;
+}
+
 /**
  * Project `p` onto segment `a`–`b`, returning the point and the parameter `t`
  * along the segment (0 at `a`, 1 at `b`, clamped).
@@ -358,14 +379,25 @@ function projectOnSegment(p: LatLng, a: LatLng, b: LatLng): [number, number, num
   const mPerDegLat = 111320;
   const mPerDegLon = 111320 * Math.cos((a[1] * Math.PI) / 180);
   const mLat = (p[1] - a[1]) * mPerDegLat;
-  const mLon = (p[0] - a[0]) * mPerDegLon;
-  const bx = (b[0] - a[0]) * mPerDegLon;
+  // Wrapped deltas: a segment crossing the antimeridian (179.9 -> -179.9) is
+  // 0.2° long, not 359.8° — raw differences once made snap quantise to the
+  // nearer endpoint and report ~half the segment as distance off-route.
+  // Conditional ±360 correction rather than the modulo wrap: the modulo's
+  // rounding broke exact endpoint arithmetic (a fix on the final vertex
+  // projected a hair short, leaving a phantom 1 m of "remaining").
+  const dLonPA = p[0] - a[0];
+  const mLon = (dLonPA > 180 ? dLonPA - 360 : dLonPA < -180 ? dLonPA + 360 : dLonPA) * mPerDegLon;
+  const dLonBA = b[0] - a[0];
+  const bx = (dLonBA > 180 ? dLonBA - 360 : dLonBA < -180 ? dLonBA + 360 : dLonBA) * mPerDegLon;
   const by = (b[1] - a[1]) * mPerDegLat;
   const len2 = bx * bx + by * by;
   if (len2 === 0) return [a[0], a[1], 0];
   let t = (mLon * bx + mLat * by) / len2;
   t = Math.max(0, Math.min(1, t));
-  return [a[0] + (t * bx) / mPerDegLon, a[1] + (t * by) / mPerDegLat, t];
+  let outLon = a[0] + (t * bx) / mPerDegLon;
+  if (outLon > 180) outLon -= 360;
+  else if (outLon < -180) outLon += 360;
+  return [outLon, a[1] + (t * by) / mPerDegLat, t];
 }
 
 /**
@@ -443,7 +475,9 @@ export function dampAngle(from: number, to: number, dtMs: number, tauMs = 450, m
 export function dampPoint(from: LatLng, to: LatLng, dtMs: number, tauMs = 350): LatLng {
   if (dtMs <= 0 || tauMs <= 0) return [...from];
   const a = 1 - Math.exp(-dtMs / tauMs);
-  return [from[0] + (to[0] - from[0]) * a, from[1] + (to[1] - from[1]) * a];
+  // lerpLon, not raw: a camera centre at 179.95° chasing a target at -179.9°
+  // must glide 0.15° east across the seam, not sweep the long way through 0°.
+  return [lerpLon(from[0], to[0], a), from[1] + (to[1] - from[1]) * a];
 }
 
 /** Point at `along` metres into `line`, clamped to the line's extent. */
@@ -506,7 +540,7 @@ function pointAtCum(line: LatLng[], cum: number[], along: number): LatLng {
   const seg = cum[i + 1] - cum[i];
   const t = seg <= 0 ? 0 : (at - cum[i]) / seg;
   return [
-    line[i][0] + (line[i + 1][0] - line[i][0]) * t,
+    lerpLon(line[i][0], line[i + 1][0], t),
     line[i][1] + (line[i + 1][1] - line[i][1]) * t,
   ];
 }
@@ -585,7 +619,8 @@ export function destinationPoint(pos: LatLng, bearingDeg: number, metres: number
   const mPerDegLat = 110540;
   const mPerDegLon = 111320 * Math.cos((pos[1] * Math.PI) / 180);
   return [
-    pos[0] + (metres * Math.sin(rad)) / mPerDegLon,
+    // Normalised: eastward from 179.99° is -179.99°+, not an off-map 180.01°.
+    normalizeLon180(pos[0] + (metres * Math.sin(rad)) / mPerDegLon),
     pos[1] + (metres * Math.cos(rad)) / mPerDegLat,
   ];
 }
@@ -656,7 +691,11 @@ export function lookAheadMetres(
 ): number {
   return solveLookAhead((ahead) => {
     const aim = destinationPoint(subject, bearingDeg, ahead);
-    const shifted: LatLng = [subject[0] + centre[0] - aim[0], subject[1] + centre[1] - aim[1]];
+    // Wrapped centre-aim delta: near the antimeridian aim and centre sit on
+    // opposite longitude branches and the raw subtraction invents a ~360°
+    // shift (MapLibre's projection papered over the y-only solve; keep the
+    // offset itself honest anyway).
+    const shifted: LatLng = [subject[0] + wrapDeltaLon(centre[0] - aim[0]), subject[1] + centre[1] - aim[1]];
     return project(shifted).y - project(centre).y;
   }, offsetPx);
 }
@@ -682,7 +721,7 @@ export function lookAheadAlongRoute(
   const cum = cumulativeDistances(route);
   return solveLookAhead((ahead) => {
     const aim = pointAtCum(route, cum, along + ahead);
-    const shifted: LatLng = [subject[0] + centre[0] - aim[0], subject[1] + centre[1] - aim[1]];
+    const shifted: LatLng = [subject[0] + wrapDeltaLon(centre[0] - aim[0]), subject[1] + centre[1] - aim[1]];
     return project(shifted).y - project(centre).y;
   }, offsetPx);
 }
@@ -696,7 +735,7 @@ export function pointAtFraction(line: LatLng[], frac: number): LatLng {
     if (target <= seg) {
       const t = seg === 0 ? 0 : target / seg;
       return [
-        line[i - 1][0] + (line[i][0] - line[i - 1][0]) * t,
+        lerpLon(line[i - 1][0], line[i][0], t),
         line[i - 1][1] + (line[i][1] - line[i - 1][1]) * t,
       ];
     }
@@ -705,16 +744,64 @@ export function pointAtFraction(line: LatLng[], frac: number): LatLng {
   return line[line.length - 1] ?? [0, 0];
 }
 
-/** Bounding box [west, south, east, north] of a set of points. */
+/**
+ * Bounding box [west, south, east, north] of a set of points, by the
+ * smallest longitudinal span: the largest empty gap in sorted longitudes is
+ * left outside the box. A set straddling the antimeridian (179.9, -179.9)
+ * therefore returns west > east — the wrapped-box convention `pbf.inBox`
+ * and `regions.bboxContains` speak — instead of a whole-world box.
+ */
 export function bboxOf(pts: LatLng[]): [number, number, number, number] {
-  let w = 180, s = 90, e = -180, n = -90;
+  let s = 90, n = -90;
+  const lons: number[] = [];
   for (const [x, y] of pts) {
-    if (x < w) w = x;
-    if (x > e) e = x;
+    lons.push(x);
     if (y < s) s = y;
     if (y > n) n = y;
   }
+  if (!lons.length) return [180, s, -180, n];
+  lons.sort((a, b) => a - b);
+  let gapAt = lons.length - 1;
+  let gap = -Infinity;
+  for (let i = 0; i < lons.length; i++) {
+    const next = i === lons.length - 1 ? lons[0] + 360 : lons[i + 1];
+    if (next - lons[i] > gap) { gap = next - lons[i]; gapAt = i; }
+  }
+  const w = lons[(gapAt + 1) % lons.length];
+  const e = lons[gapAt];
   return [w, s, e, n];
+}
+
+/**
+ * Split a polyline at the antimeridian for drawing: a segment 179.9 -> -179.9
+ * handed to a map renderer as one LineString is interpolated straight across
+ * the whole world. Each crossing is cut at the seam latitude and the line
+ * restarts from the opposite edge, yielding parts a renderer can draw inside
+ * their own world copy. Non-crossing lines return a single part.
+ */
+export function splitAtAntimeridian(line: LatLng[]): LatLng[][] {
+  if (line.length < 2) return line.length ? [[[line[0][0], line[0][1]]]] : [];
+  const parts: LatLng[][] = [];
+  let cur: LatLng[] = [line[0]];
+  for (let i = 1; i < line.length; i++) {
+    const a = line[i - 1];
+    const b = line[i];
+    const d = wrapDeltaLon(b[0] - a[0]);
+    if (Math.abs(b[0] - a[0]) > 180 && d !== 0) {
+      const seam = d > 0 ? 180 : -180;
+      const t = (seam - a[0]) / d;
+      if (t > 0 && t < 1) {
+        const lat = a[1] + (b[1] - a[1]) * t;
+        cur.push([seam, lat]);
+        parts.push(cur);
+        cur = [[-seam, lat], b];
+        continue;
+      }
+    }
+    cur.push(b);
+  }
+  parts.push(cur);
+  return parts;
 }
 
 /**

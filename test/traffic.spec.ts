@@ -135,7 +135,8 @@ describe('estimateTraffic', () => {
           summary: { length: 1, time: 600, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 },
           legs: [{ maneuvers: [{ type: 1, instruction: 'Go', begin_shape_index: 0, end_shape_index: 1, length: 1, time: 600 }], summary: { length: 1, time: 600, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 }, shape: 'oh`eBoh`eB' }],
         },
-        alternatives: [{
+        // Real Valhalla spelling (verified live): `alternates`, each a `{trip}`.
+        alternates: [{
           trip: {
             units: 'km',
             summary: { length: 1, time: 100, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 },

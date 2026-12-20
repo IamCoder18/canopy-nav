@@ -1566,6 +1566,8 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       exitTo: exitToOf(m),
       verbalInstruction: spokenInstructionOf(m),
       roundaboutExits: m.roundabout_exit_count,
+      lanes: parseLanes(m.lanes).length ? parseLanes(m.lanes) : undefined,
+      speedLimitKph: m.speedLimitKph,
     }));
 
     return { active, next, distToNext, remainingM, totalM, steps, travelled };
@@ -2430,6 +2432,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           units={units}
           routing={routing}
           transitAvailable={online && planRoute(selection, { endpoint, apiKey }).some((id) => isOnlineEngine(id))}
+          walkBikeAvailable={planRoute(selection, { endpoint, apiKey }).some((id) => (online && isOnlineEngine(id)) || id === 'local-valhalla')}
           error={banner}
           degraded={degraded[0] ?? null}
           headingRef={headingRef}
@@ -3886,7 +3889,7 @@ function NavOverlay(props: {
         <div className="lane-strip" aria-label="Lane guidance">
           {lanes.map((lane, idx) => (
             <span key={idx} className={`lane-cell ${lane.active ? 'active' : ''}`}>
-              {laneArrow(lane.directions)}
+              {laneArrow(lane)}
             </span>
           ))}
         </div>
@@ -4192,8 +4195,11 @@ export interface LocalGuidanceModel {
 
 /* ----------------------------- laneArrow ---------------------------- */
 
-function laneArrow(dirs: string[]): string {
-  const d = (dirs[0] ?? '').toLowerCase();
+function laneArrow(lane: { directions: string[]; activeDirection?: string }): string {
+  // The maneuver's own direction in this lane wins over the lane's first
+  // permitted direction: a [through, right] lane valid for `right` here
+  // must arrow right, not straight.
+  const d = (lane.activeDirection ?? lane.directions[0] ?? '').toLowerCase();
   if (d.includes('sharp_left')) return '↰';
   if (d.includes('slight_left')) return '↖';
   if (d.includes('left')) return '←';

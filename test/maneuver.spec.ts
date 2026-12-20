@@ -85,6 +85,33 @@ describe('parseLanes', () => {
     ]);
   });
 
+  it('decodes real Valhalla numeric bitmask lanes (verified live)', () => {
+    // Live 3.9.3 payloads: directions/active/valid are bitmasks
+    // (2=through, 8=left, 32=slight-right, 64=right; 66 = through+right).
+    expect(
+      parseLanes([
+        { directions: 2 },
+        { directions: 66 },
+        { directions: 64, active: 64 },
+      ]),
+    ).toEqual([
+      { directions: ['straight'], active: false },
+      { directions: ['straight', 'right'], active: false },
+      { directions: ['right'], active: true, activeDirection: 'right' },
+    ]);
+
+    // valid-but-not-active: no highlight, but the arrow direction is the
+    // valid one — a through+right lane taking the slight-right here.
+    expect(parseLanes([{ directions: 34, valid: 32 }])).toEqual([
+      { directions: ['straight', 'slight_right'], active: false, activeDirection: 'slight_right' },
+    ]);
+
+    // Unknown bits alone are not a lane.
+    expect(parseLanes([{ directions: 1 }, { directions: 0 }, { directions: 10, active: 8 }])).toEqual([
+      { directions: ['straight', 'left'], active: true, activeDirection: 'left' },
+    ]);
+  });
+
   it('normalizes OSRM/Mapbox indications/valid and state-based lanes', () => {
     expect(
       parseLanes([

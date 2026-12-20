@@ -111,7 +111,12 @@ export function catalogByCountry(): { country: string; entries: CatalogEntry[] }
 /* --------------------------- bbox helpers --------------------------- */
 
 export function bboxContains(b: [number, number, number, number], p: LatLng): boolean {
-  return p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3];
+  if (p[1] < b[1] || p[1] > b[3]) return false;
+  // Wrapped box (west > east, the bboxOf/pbf.inBox convention for a region
+  // straddling the antimeridian): inside means east of west OR west of east.
+  return b[0] <= b[2]
+    ? p[0] >= b[0] && p[0] <= b[2]
+    : p[0] >= b[0] || p[0] <= b[2];
 }
 
 /** Fraction of a bbox's area that lies within another bbox. */

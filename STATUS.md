@@ -185,7 +185,7 @@ stands. **Bold** = fully working and verified.
 | 14 | GitHub repo (public) | **Done** | [repo](https://github.com/IamCoder18/canopy-nav) |
 | 15 | CI that builds a release with the APK on tags | **Done.** 22 releases, APK attached automatically (v0.1.0 was uploaded by hand) | `.github/workflows/release.yml` |
 | 16 | Small increments: one fix/feature per release | **Done.** 24 tags, 22 releases | §8 |
-| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1894 unit tests across 101 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
+| 17 | Unit tests for everything; subagents for tests and browser verification | **Done.** 1917 unit tests across 101 files, plus browser suites and the independent Rust server gate (§19) | `test/`, `tools/`, `server/tests/` |
 | 18 | Every screen and function verified in real Chromium at mobile size | **Done for what the suites cover.** 12 screens at 3 viewports (53 checks each, 159 total), plus nine compact-width checks (§14.25), plus 39 e2e checks covering engine selection, provenance, a streamed import and the full off-route reroute flow — the last being the gap this requirement once named as uncovered. Not covered: cross-region routing (§7 gap 1), and the emulator is not a phone | `test/screens.mjs` |
 | 19 | Keep going until every issue fixed | **Ongoing.** See §7 for the gap list and §9 for what has actually been built and what has not, including the fixes that measurement contradicted | — |
 | 20 | Host on 0.0.0.0 so it can be tested | **Done.** `npm run serve` (`tools/serve.mjs`), in the repo rather than `/tmp`; APK served at `/dl/canopy-nav.apk` | §3.14 |
@@ -199,7 +199,7 @@ stands. **Bold** = fully working and verified.
 |---|---|---|
 | Types | `npx tsc --noEmit` | clean |
 | Lint | `npm run lint` | **0 errors**, 13 warnings (27-warning ratchet — see §10.3) |
-| Unit tests | `npm test` | **1894 passing**, 101 files |
+| Unit tests | `npm test` | **1917 passing**, 101 files |
 | End-to-end | `npm run e2e` | **93 checks** against the built bundle, including the offline service-bundle workflow; §19 distinguishes current from historical runs |
 | Screen coverage | `node test/screens.mjs` | **53 checks × 3 viewports = 159** (phone-portrait 412×915, phone-landscape 892×412, head-unit 1280×720), plus nine compact-width checks (§14.25) |
 | Focus & keyboard | `npm run focus` | **15 checks** in a real browser |
@@ -208,7 +208,7 @@ stands. **Bold** = fully working and verified.
 | Reflow at large text | `npm run reflow` | **12 checks, all passing** — was 3 failing at the start of §14 |
 | Text-scale detection | `npm run textscale` | **13 checks** — the large-text layout switches on for every way a platform can scale text (§14.8). Was recorded as 14 and as passing; it failed **3 of 12 runs** (§2.3) |
 | Memory gate | `npm run memory` | **8 checks** — the boxed node map measured at **116–133 B/node** against the 229 B/node budget, plus four structural properties (§15.3 item 10) |
-| Bundle budget | `npm run bundle` | entry 135.3 kB / 136, initial 146.0 / 150, largest 667.7 / 750, total JS 1271.2 / 1280 (gzip; §19) |
+| Bundle budget | `npm run bundle` | entry 137.4 kB / 138, initial 148.1 / 150, largest 667.7 / 750, total JS 1276.4 / 1280 (gzip; §19) |
 | Offline cold start | verified in-browser | reload with the network off renders the app: 5 tiles, map sized, 0 console errors |
 | Release | v1.2.1 tag | **CI green, Release green**, APK attached |
 | APK | `npm run apk` | debug APK, `com.canopy.nav`, minSdk 23, targetSdk 35 |
@@ -278,7 +278,7 @@ That was the last known console output in the project.
 ### Test breakdown
 
 Every count below is measured by counting `PASS` lines from a run, grouped by file, not
-retyped by hand. The table is the complete set: **101 files, 1894 tests**. The previous
+retyped by hand. The table is the complete set: **101 files, 1917 tests**. The previous
 revision's table listed 24 of 38 files and carried several stale counts.
 
 **One count here is 47 and it owns only 13 tests.** `attribution.spec.ts:29` is
@@ -289,7 +289,7 @@ it reports 47; count its own `it(` calls and there are 13. `13 + 34 = 47`.
 
 This was established by subtraction rather than assumed, and the table carries the number
 the audit compares against — the **run's** count, not the file's own. The consequence is
-that **the 1894 total double-counts contrast's 34 tests**: 1860 distinct test cases are
+that **the 1917 total double-counts contrast's 34 tests**: 1883 distinct test cases are
 declared across 101 files. Both figures are recorded rather than reconciled by lowering the
 total, because `tools/status-audit.mjs` checks the sum a run reports and a "corrected"
 total would fail it for the right reason on the wrong number.
@@ -321,10 +321,10 @@ reading it.
 
 | File | Tests | Covers |
 |---|---|---|
-| `geo.spec.ts` | 89 | polyline codec and every refusal case, haversine, bearing, formatting boundaries, `simplify`, `snapToPolyline`, and the camera geometry: windowed `headingAlong`, `lookAheadMetres`, `lookAheadAlongRoute` (many-vertex solve and clamp-at-the-end) |
+| `geo.spec.ts` | 97 | polyline codec and every refusal case, haversine, bearing, formatting boundaries, `simplify`, `snapToPolyline`, and the camera geometry: windowed `headingAlong`, `lookAheadMetres`, `lookAheadAlongRoute` (many-vertex solve and clamp-at-the-end) |
 | `regions.spec.ts` | 66 | `RegionLibrary`, bbox helpers, `catalogFor`, `searchAll` ranking (house-number parity with single-region search, and the two-term distance bias), `bestFor`, cross-region routing |
-| `providers.spec.ts` | 58 | provider chain, fallback, `requiresKey`, 4xx handling, `localToRoute` bbox reduction, and the two offline sources as separate providers: the pack engine's own row, the skip when no pack is installed, the walk to the map engine, and the combined failure headline (§17.7) |
-| `valhalla.spec.ts` | 56 | request body, headers, response parsing, multi-leg, unit normalisation, a response missing what it needs |
+| `providers.spec.ts` | 61 | provider chain, fallback, `requiresKey`, 4xx handling, `localToRoute` bbox reduction, and the two offline sources as separate providers: the pack engine's own row, the skip when no pack is installed, the walk to the map engine, and the combined failure headline (§17.7) |
+| `valhalla.spec.ts` | 61 | request body, headers, response parsing, multi-leg, unit normalisation, a response missing what it needs |
 | `engines.spec.ts` | 42 | engine selection policy, plan ordering across both offline sources, per-source readiness and probe reasons, the attempt trace, strict mode |
 | `valhalla-local.spec.ts` | 13 | the offline Valhalla engine itself: the WASM engine over the committed fixture pack — real maneuvers, units, failure sentences, **parity with the in-app A\* on the same map**, packs partitioned from one build, one storage read per tile |
 | `valhalla-tar.spec.ts` | 10 | pack tar indexing against three independent shapes: GNU tar's real archive, a hand-rolled ustar writer, and PAX/prefix/truncation edge cases |
@@ -334,7 +334,7 @@ reading it.
 | `packserver.spec.ts` | 31 | Rust/JS bundle, gazetteer, PMTiles and WASM contracts; verified ingestion, checksums, storage gate, real addresses and alts, service-only routing policy, IPv6 URL/key settings, authenticated client, multi-server settings with legacy migration, the upload path: filename preflight, multipart submit, progress/cancel, redirect refusal and error translation, setup-wizard validation (`/healthz`, `/v1/me`) and transfer rate/ETA + download progress |
 | `merge.spec.ts` | 37 | node-ID union, direction permissions, dead-edge sweep, >2^21 node regression |
 | `download.spec.ts` | 37 | streaming, progress, abort, retry/resume, HTML-error detection, truncation, disk cache, poisoned part files |
-| `engine.spec.ts` | 36 | OSM parsing, graph construction, one-ways, A\* route quality, geometry continuity, index isolation and keying, building POIs with brand/address, and that `buildDataset` consumes its inputs |
+| `engine.spec.ts` | 41 | OSM parsing, graph construction, one-ways, A\* route quality, geometry continuity, index isolation and keying, building POIs with brand/address, and that `buildDataset` consumes its inputs |
 | `contrast.spec.ts` | 34 | every ink token against every dark surface, printed as a table |
 | `stream.spec.ts` | 30 | streaming XML parse ≡ whole-file parse across chunk sizes, incl. 1-char and seeded fuzz |
 | `geocode.spec.ts` | 35 | throttle serialisation and 1 req/s spacing, viewbox, place mapping, and cancellation: a superseded request never reaches the network, an in-flight one aborts as `AbortError`, and a dead server still reads as a deadline (§18.4) |
@@ -412,12 +412,12 @@ reading it.
 | `icons.spec.ts` | 4 | every maneuver kind renders distinct geometry |
 | `status-audit.spec.ts` | 23 | STATUS.md checked by mutating it: a stale figure in every place one is stated, a dead anchor, a wrong `×`, and the limit — it cannot read a claim for truth |
 | `offlinestyle.spec.ts` | 6 | the offline style is accepted by MapLibre's own validator and names nothing to fetch — one validation error is a style `_load` never applies, which is a map that draws nothing (§14.24) |
-| `maneuver.spec.ts` | 10 | Valhalla maneuver helpers: exit shields, highway signposts (`exit_to_elements`), and verbal pre-transition instructions |
+| `maneuver.spec.ts` | 11 | Valhalla maneuver helpers: exit shields, highway signposts (`exit_to_elements`), and verbal pre-transition instructions |
 | `map-longpress.spec.ts` | 8 | map long-press gesture: mouse + single-finger touch, drag/multi-touch cancellation, listener cleanup |
 | `bundle-progress.spec.ts` | 2 | monotonic `0..100%` stage progress across `unpackBundle` and `importBundle` |
 | `geouri.spec.ts` | 10 | `geo:` intent URI parser: coordinates, zoom, labels, queries, fragments, and bounds validation |
 | `reverse-offline.spec.ts` | 7 | offline spatial nearest-feature reverse geocoder over loaded gazetteers |
-| `bundle-update.spec.ts` | 7 | canonical region keys, atomic replacement of superseded bundles, and update availability detection |
+| `bundle-update.spec.ts` | 8 | canonical region keys, atomic replacement of superseded bundles, and update availability detection |
 | `incidents.spec.ts` | 5 | TTL-decaying incident pruning, coordinate validation, and packserver `/v1/incidents` sync |
 | `location.spec.ts` | 4 | native `canopy:location` foreground service event listener and cleanup |
 | `pluscode.spec.ts` | 4 | Open Location Code (Plus Code) full and short-code decoding |
@@ -1821,7 +1821,7 @@ checked. Treat this table as a snapshot with a date, not a fact.
 
 ```
 src/
-  App.tsx 4993  screens, navigation state, focus + announcements,
+  App.tsx 4999  screens, navigation state, focus + announcements,
                                 keyboard shortcuts, request gates, Home/Work places
   textscale.ts            252  detects the platform's font scale, whichever way it is applied (§12.7, §14.8)
   shellcheck.ts            77  is this document the app? (the service worker's guard)
@@ -1831,20 +1831,20 @@ src/
                                 + the pack-server list model with legacy migration (§19)
   theme.ts 478  AAOS design tokens (colour, type, layout, shape)
   icons.tsx               430  29 maneuver kinds + system icons, hand-drawn SVG
-  geo.ts                  740  polyline codec, haversine, formatting, snapping,
+  geo.ts                  827  polyline codec, haversine, formatting, snapping,
                                 + snapAlong (metres along a line) and vertexAt,
                                 + headingAlong and lookAheadMetres (camera geometry),
                                 + lookAheadAlongRoute over a cached cumulative table
   styles.css 4307  layout, insets, responsive rules
 
   osm/
-    engine.worker.ts     1394  parse (whole + streaming) -> graph -> index -> gazetteer, + A*
+    engine.worker.ts     1533  parse (whole + streaming) -> graph -> index -> gazetteer, + A*
     pbf.ts               1025  .osm.pbf protobuf reader, whole-buffer and streaming
-    engine.ts             470  worker client, format sniff, GeoJSON mirroring,
+    engine.ts             482  worker client, format sniff, GeoJSON mirroring,
                               + buildStageStep (which pipeline phase a stage is)
-    regions.ts            533  RegionLibrary, catalogue, bbox helpers, merge cache,
+    regions.ts            538  RegionLibrary, catalogue, bbox helpers, merge cache,
                               + the routing-pack registry (pack? per region)
-    merge.ts              319  union-find merge of adjacent extracts
+    merge.ts              325  union-find merge of adjacent extracts
     mergeguard.ts         201  can a merge be afforded here? three outcomes
     importguard.ts        352  can a parse be afforded here? three outcomes (§15.2)
     tags.ts                47  shared node-tag filter
@@ -1900,7 +1900,7 @@ src/
     audio/ort-web.d.ts   12  types for the runtime's WebGPU entry point
 
   nav/
-    valhalla.ts 727  Valhalla /route client, response validation,
+    valhalla.ts 881  Valhalla /route client, response validation,
                               + the trip parser and request body shared with the
                                 offline engine (one route shape, one set of sentences)
     valhalla-local/         the offline Valhalla engine: WASM over routing packs (§17)
@@ -1915,7 +1915,7 @@ src/
       protocol.ts           20  mount/route/dispose messages
     reroute.ts            419  reroute policy: when to act, backoff, banner,
                                         and why a refusal keeps saying why (§14.10)
-    providers.ts 625  provider chain, attempt trace, connectivity,
+    providers.ts 659  provider chain, attempt trace, connectivity,
                               + the two offline sources as separate providers (§17.7)
     requests.ts           107  RequestGate: one live route request at a time
     chrome.ts             121  the bottom sheet's measured height, as --nav-h
@@ -1928,7 +1928,7 @@ src/
     location.ts           375  device/browser/simulated location
     offroute.ts           201  deviation detection primitives, reroute origin
     progress.ts           169  ETA policy: monotone, never zero, keep last good
-    maneuver.ts           163  Valhalla maneuver codes -> icons
+    maneuver.ts           216  Valhalla maneuver codes -> icons
     traffic.ts            214  fastest-of-N-alternates traffic verdict
     prompts.ts            179  what a prompt says — one source for the guidance
                                 effect and the pre-synthesis pass, so primed
@@ -1943,7 +1943,7 @@ src/
     MapView.tsx 980  MapLibre view, follow/fit/flat camera, tile/offline style switch
     followGlide.ts 225  the follow camera's rAF glide loop: one writer, retarget-not-restart, zoom hold, centre/bearing/pitch/zoom eased to the target
     followZoom.ts 200  the follow camera's zoom policy: seconds of driving ahead solved from the fix's speed against the live projection, and the driver's own zoom as a decaying bias — no road class anywhere
-    overlays.ts 494  overlay sources: change-detecting setData, basemap LRU
+    overlays.ts 495  overlay sources: change-detecting setData, basemap LRU
     style.ts 1064  Google palette, tile remap, offline LOD style,
                                 + STYLE_TIMEOUT_MS: the tile-style fetch gives up (§14.27)
     adoptStyle.ts        105  adopt a style and know when it is live — armed before
@@ -1953,26 +1953,26 @@ src/
   regions/
     download.ts          1687  streaming downloader, resume, part-file handling
     RegionsScreen.tsx    1303  manage, catalogue, cross-region route test, pack import
-    persist.ts            658  IndexedDB caching of parsed datasets
+    persist.ts            664  IndexedDB caching of parsed datasets
     packstore.ts          155  routing-pack persistence (its own database, its own failure policy)
     store.ts              609  RegionLibrary singleton, per-region workers, memory gate,
                               + pack import/restore and the engine mount lifecycle
-    service.ts           621  packserver client: URL/key validation, health check,
+    service.ts           622  packserver client: URL/key validation, health check,
                               upload/download progress with rate+ETA, poll,
                               /v1/me key validation and /v1/builds listing (§19)
-    bundle.ts            385  verified bundle ingest: streaming tar, sha256, route stores (§19)
+    bundle.ts            426  verified bundle ingest: streaming tar, sha256, route stores (§19)
     bundlestore.ts        22  bundle-manifest records (its own IDB database)
-    artifactstore.ts     193  random-access artifacts: OPFS / Android private files (§19)
+    artifactstore.ts     210  random-access artifacts: OPFS / Android private files (§19)
     packservers.ts        60  the configured server list as screen state (§19)
     PackSetup.tsx        317  pack server setup: address -> health -> key -> validate,
                               the manager list and the server picker (§19)
-    CreatePackFlow.tsx   409  create-a-pack wizard: guided setup, upload -> build ->
+    CreatePackFlow.tsx   427  create-a-pack wizard: guided setup, upload -> build ->
                               download -> install with full progress (§19)
-    ImportPackView.tsx   397  import-a-pack: local pack files + server build browse
+    ImportPackView.tsx   381  import-a-pack: local pack files + server build browse
                               and retrieve-by-id installs (§19)
     PackServiceSettings.tsx 34  Settings -> Pack servers: the shared manager over PackSetup (§19)
 
-test/            1894 unit tests, 101 files
+test/            1917 unit tests, 101 files
 test/e2e.mjs           93 browser checks, built bundle
 test/screens.mjs       53 checks x 3 viewports (159 total), + nine compact-width checks
 tools/osm2pbf.mjs        362 XML -> PBF encoder (builds the test fixtures;
@@ -1982,7 +1982,7 @@ tools/build-pack.mjs     132  extract -> Valhalla routing pack (.tar of .gph til
                              the supply chain's smallest instance (§17)
 tools/serve.mjs         310 LAN static server for on-device manual testing
 tools/offline-smoke.mjs 253 device smoke: install the APK, go offline, import a fixture through the WebView DevTools socket, and scan logcat
-tools/bundle-budget.mjs 266 gzip size budget per role (entry, map vendor, engines, speech, totals); fails on regression
+tools/bundle-budget.mjs 271 gzip size budget per role (entry, map vendor, engines, speech, totals); fails on regression
 tools/fetch-tts.mjs   195  fetch the speech model + voices + runtime wasm
                              into public/tts/, every byte pinned by sha256
 tools/verify.mjs 149 every gate in one command: local and CI run this same list
@@ -2514,7 +2514,7 @@ three cold-start console warnings (§3.15).
 npm install
 npm run tts:fetch    # the speech model into public/tts/ (~110 MB, hash-pinned)
 npm run dev          # vite dev server
-npm test             # 1894 unit tests
+npm test             # 1917 unit tests
 npm run e2e          # 93 browser checks against the built bundle
 npm run build        # typecheck + production build
 npm run preview      # serve the built bundle

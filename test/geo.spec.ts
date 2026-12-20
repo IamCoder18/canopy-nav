@@ -30,9 +30,15 @@ import {
   destinationPoint,
   normalizeBearing,
   shortestAngleDelta,
+  snapAlong,
+  splitAtAntimeridian,
+  lerpLon,
+  wrapDeltaLon,
   R_EARTH,
   type LatLng,
 } from '../src/geo';
+
+import { bboxContains } from '../src/osm/regions';
 
 /** One degree of latitude along a meridian: R * π/180. */
 const DEG_LAT = R_EARTH * (Math.PI / 180);
@@ -878,5 +884,69 @@ describe('pointAtDistance / lookAheadAlongRoute', () => {
     const d = lookAheadAlongRoute(flat, car, car, short, along, 20);
     expect(Number.isFinite(d)).toBe(true);
     expect(pointAtDistance(short, along + d)).toEqual([0, 0.001]);
+  });
+});
+
+describe('antimeridian', () => {
+  const seam: LatLng[] = [[179.9, 10], [-179.9, 10]];
+
+  it('wrapDeltaLon takes the short way across the seam', () => {
+    expect(wrapDeltaLon(-179.9 - 179.9)).toBeCloseTo(0.2, 9);
+    expect(wrapDeltaLon(179.9 - -179.9)).toBeCloseTo(-0.2, 9);
+    expect(Math.abs(lerpLon(179.9, -179.9, 0.5))).toBeCloseTo(180, 9);
+  });
+
+  it('pointAtFraction/pointAtDistance mid-seam-segment sit on the seam, not lon 0', () => {
+    const mid = pointAtFraction(seam, 0.5);
+    expect(Math.abs(mid[0])).toBeCloseTo(180, 6);
+    expect(Math.abs(pointAtDistance(seam, lineLength(seam) / 2)[0])).toBeCloseTo(180, 6);
+  });
+
+  it('dampPoint glides across the seam instead of sweeping through 0°', () => {
+    const p = dampPoint([179.95, 10], [-179.9, 10], 350);
+    expect(Math.abs(p[0])).toBeGreaterThan(179);
+  });
+
+  it('snapAlong measures a fix on the seam segment by its true distance', () => {
+    // ~11 m north of the segment's midpoint (the seam itself).
+    const s = snapAlong([180, 10.0001], seam);
+    expect(s.dist).toBeLessThan(25);
+    // Midpoint along ≈ half the (short, 0.2°) segment — not lon 0 territory.
+    expect(s.along).toBeGreaterThan(lineLength(seam) * 0.25);
+    expect(s.along).toBeLessThan(lineLength(seam) * 0.75);
+  });
+
+  it('headingAlong across the seam still reads east', () => {
+    const h = headingAlong(seam, lineLength(seam) / 2);
+    expect(h).toBeGreaterThan(80);
+    expect(h).toBeLessThan(100);
+  });
+
+  it('destinationPoint wraps longitude into [-180, 180]', () => {
+    const p = destinationPoint([179.999, 0], 90, 5000);
+    expect(p[0]).toBeLessThanOrEqual(180);
+    expect(p[0]).toBeGreaterThan(-180);
+    expect(p[0]).toBeLessThan(-179.9);
+  });
+
+  it('splitAtAntimeridian cuts a crossing line at the seam latitude', () => {
+    const parts = splitAtAntimeridian([[179.9, 0], [-179.9, 10]]);
+    expect(parts).toHaveLength(2);
+    expect(parts[0][parts[0].length - 1]).toEqual([180, 5]);
+    expect(parts[1][0]).toEqual([-180, 5]);
+    // Non-crossing lines stay whole.
+    expect(splitAtAntimeridian([[0, 0], [1, 1]])).toEqual([[[0, 0], [1, 1]]]);
+  });
+
+  it('bboxOf returns the wrapped (west > east) box for a seam set', () => {
+    const b = bboxOf(seam);
+    expect(b[0]).toBeGreaterThan(b[2]);
+    expect(b[0]).toBeCloseTo(179.9, 9);
+    expect(b[2]).toBeCloseTo(-179.9, 9);
+    expect(bboxContains(b, [179.95, 10])).toBe(true);
+    expect(bboxContains(b, [-179.95, 10])).toBe(true);
+    expect(bboxContains(b, [0, 10])).toBe(false);
+    // Ordinary sets are unaffected.
+    expect(bboxOf([[0, 0], [1, 2], [-1, 5]])).toEqual([-1, 0, 1, 5]);
   });
 });

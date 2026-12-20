@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { buildValhallaRequestBody, parseValhallaTrip, routeOnValhalla, speedLimitAt, valhallaStatus, RoutingError, VALHALLA_ENDPOINT } from '../src/nav/valhalla';
+import { buildValhallaRequestBody, parseValhallaTrip, routeOnValhalla, speedLimitAt, speedLimitSegmentsFromTrace, valhallaStatus, RoutingError, VALHALLA_ENDPOINT } from '../src/nav/valhalla';
 import { decodePolyline, formatDuration, type LatLng } from '../src/geo';
 
 /** Precision-6 polyline encoder (Google's algorithm). */
@@ -97,7 +97,10 @@ function respond(body: unknown, status = 200) {
 function lastCall(): FetchArgs {
   const calls = fetchMock.mock.calls;
   expect(calls.length).toBeGreaterThan(0);
-  return calls[calls.length - 1] as FetchArgs;
+  // The route call, not the follow-up /trace_attributes enrichment (its
+  // body carries a shape, not locations).
+  const routeCalls = calls.filter((c) => String(c[0]).endsWith('/route'));
+  return (routeCalls.length ? routeCalls[routeCalls.length - 1] : calls[calls.length - 1]) as FetchArgs;
 }
 
 function lastBody(): Record<string, any> {
@@ -180,10 +183,13 @@ describe('routeOnValhalla — request', () => {
     await routeOnValhalla({ from: FROM, to: TO, costing: 'auto' });
     const body = lastBody();
     expect(body.shape_format).toBe('polyline6');
+    // No edge.speed_limit: the /route serializer never emits it (verified
+    // live); posted limits are fetched via /trace_attributes afterwards.
     expect(body.filters).toEqual({
-      attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
+      attributes: ['edge.surface', 'edge.access'],
       exclude_polygons: [],
     });
+    expect(body.turn_lanes).toBe(true);
     expect(body.costing_options).toEqual({
       auto: { use_roads: 0.95, use_tolls: 0.5, ignore_closures: false },
     });
@@ -192,7 +198,7 @@ describe('routeOnValhalla — request', () => {
   it('wires route avoidances into costing_options.auto and preserves defaults when omitted or false', () => {
     const base = buildValhallaRequestBody({ from: FROM, to: TO }, 'km');
     expect(base.filters).toEqual({
-      attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
+      attributes: ['edge.surface', 'edge.access'],
       exclude_polygons: [],
     });
     expect(base.costing_options).toEqual({
@@ -573,6 +579,85 @@ describe('speedLimitAt & maneuver speedLimitKph', () => {
 
     expect(speedLimitAt(route, 1)).toBe(Math.round(30 * 1.609344));
     expect(speedLimitAt(route, 4)).toBe(Math.round(50 * 1.609344));
+  });
+
+  it('parses the real `alternates: [{trip}]` wrapper (verified live)', () => {
+    const json = structuredClone(TRIP_JSON) as any;
+    json.alternates = [{ trip: structuredClone(TRIP_JSON.trip) }];
+    const route = parseValhallaTrip(json, 'km');
+    expect(route.alternates).toHaveLength(1);
+    expect(route.alternates![0].geometry.length).toBe(route.geometry.length);
+  });
+
+  it('maps trace edges onto route-length spans, merging and scaling', () => {
+    // Straight 1°-of-latitude geometry (~111.2 km) so spans are computable:
+    // trace edges total 100 km, so boundaries scale by routeM/100000.
+    const geometry: LatLng[] = [[0, 0], [0, 1]];
+    const trace = {
+      edges: [
+        { length: 0.5, speed_limit: 48 },
+        { length: 0.5, speed_limit: 48 },
+        { length: 49, speed_limit: 80 },
+        { length: 50, speed_limit: 255 }, // unlimited sentinel: dropped
+      ],
+    };
+    const spans = speedLimitSegmentsFromTrace(trace, geometry);
+    expect(spans).toHaveLength(2);
+    expect(spans[0].kph).toBe(48);
+    expect(spans[0].fromM).toBe(0);
+    expect(spans[0].toM).toBeCloseTo(1000 * (111195 / 100000), 0);
+    expect(spans[1].kph).toBe(80);
+    expect(spans[1].fromM).toBeCloseTo(spans[0].toM, 6);
+
+    expect(speedLimitSegmentsFromTrace(null, geometry)).toEqual([]);
+    expect(speedLimitSegmentsFromTrace({ edges: [] }, geometry)).toEqual([]);
+    expect(speedLimitSegmentsFromTrace(trace, [[0, 0]])).toEqual([]);
+  });
+
+  it('speedLimitAt resolves trace spans by shape index', () => {
+    const route = parseValhallaTrip(TRIP_JSON, 'km');
+    const total = route.geometry.length;
+    route.speedLimitSegments = [
+      { fromM: 0, toM: 1, kph: 30 },
+      { fromM: 1, toM: Number.MAX_SAFE_INTEGER, kph: 90 },
+    ];
+    expect(speedLimitAt(route, 0)).toBe(30);
+    expect(speedLimitAt(route, total - 1)).toBe(90);
+  });
+
+  it('routeOnValhalla enriches auto routes from /trace_attributes, best-effort', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      urls.push(String(url));
+      if (String(url).endsWith('/trace_attributes')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            edges: [
+              { length: 0.21, speed_limit: 48 },
+              { length: 0.21, speed_limit: 48 },
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => structuredClone(TRIP_JSON) };
+    }));
+    const route = await routeOnValhalla({ from: FROM, to: TO, costing: 'auto' });
+    expect(urls.some((u) => u.endsWith('/route'))).toBe(true);
+    expect(urls.some((u) => u.endsWith('/trace_attributes'))).toBe(true);
+    expect(route.speedLimitSegments).toHaveLength(1);
+    expect(route.speedLimitSegments![0].kph).toBe(48);
+    expect(speedLimitAt(route, 0)).toBe(48);
+  });
+
+  it('routeOnValhalla does not trace for non-auto costing', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      urls.push(String(url));
+      return { ok: true, status: 200, json: async () => structuredClone(TRIP_JSON) };
+    }));
+    await routeOnValhalla({ from: FROM, to: TO, costing: 'pedestrian' });
+    expect(urls.some((u) => u.endsWith('/trace_attributes'))).toBe(false);
   });
 
   it('returns undefined gracefully when speed limit data is absent or zero', () => {

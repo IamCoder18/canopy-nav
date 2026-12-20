@@ -34,7 +34,7 @@
  */
 
 import type { LatLng } from '../geo';
-import { haversine, lineLength, vertexAt } from '../geo';
+import { haversine, lineLength, lerpLon, normalizeLon180, vertexAt, wrapDeltaLon } from '../geo';
 import type { Fix } from './location';
 
 /**
@@ -167,7 +167,7 @@ export function positionAlong(route: LatLng[], along: number): LatLng {
     if (walked + seg >= clamped) {
       const f = seg <= 0 ? 0 : (clamped - walked) / seg;
       return [
-        route[i]![0] + (route[i + 1]![0] - route[i]![0]) * f,
+        lerpLon(route[i]![0], route[i + 1]![0], f),
         route[i]![1] + (route[i + 1]![1] - route[i]![1]) * f,
       ];
     }
@@ -180,7 +180,7 @@ export function positionAlong(route: LatLng[], along: number): LatLng {
 export function headingAlong(route: LatLng[], along: number): number {
   const a = positionAlong(route, along - 3);
   const b = positionAlong(route, along + 3);
-  const dLon = (b[0] - a[0]) * Math.cos((a[1] * Math.PI) / 180) * 111320;
+  const dLon = wrapDeltaLon(b[0] - a[0]) * Math.cos((a[1] * Math.PI) / 180) * 111320;
   const dLat = (b[1] - a[1]) * 111320;
   if (dLon === 0 && dLat === 0) return 0;
   return (Math.atan2(dLon, dLat) * 180) / Math.PI;
@@ -201,7 +201,7 @@ export function offsetPerpendicular(pos: LatLng, headingDeg: number, metres: num
   const rad = (headingDeg * Math.PI) / 180;
   const east = Math.cos(rad) * metres;
   const north = -Math.sin(rad) * metres;
-  return [pos[0] + east / mPerDegLon, pos[1] + north / mPerDegLat];
+  return [normalizeLon180(pos[0] + east / mPerDegLon), pos[1] + north / mPerDegLat];
 }
 
 /**

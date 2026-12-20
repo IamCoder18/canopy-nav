@@ -1,4 +1,4 @@
-import { decodePolyline, PolylineError, type LatLng } from '../geo';
+import { cumulativeDistances, decodePolyline, PolylineError, type LatLng } from '../geo';
 
 /**
  * Valhalla (FOSSGIS / OSM) turn-by-turn routing client.
@@ -115,6 +115,15 @@ export interface Route {
   maneuvers: ValhallaManeuver[];
   summary: { length: number; time: number; min_lat: number; min_lon: number; max_lat: number; max_lon: number };
   units: 'km' | 'miles';
+  /**
+   * Posted-limit spans along the whole geometry, in metres from the start
+   * (`fromM`/`toM` against `geometry`'s cumulative length). Populated only
+   * for hosted `auto` routes, by the best-effort trace enrichment in
+   * `routeOnValhalla` — the `/route` serializer itself never emits limits.
+   * Absent means "unknown", and the speed HUD stays hidden rather than
+   * guessing.
+   */
+  speedLimitSegments?: { fromM: number; toM: number; kph: number }[];
   /**
    * What produced this route, and therefore what it can do.
    *
@@ -300,6 +309,25 @@ function normalizeSpeedLimitKph(
 export function speedLimitAt(route: Route, index: number): number | undefined {
   if (!Number.isFinite(index) || index < 0) return undefined;
 
+  // Trace-derived spans (the only source real servers populate today):
+  // convert the shape index to metres along the joined geometry, then find
+  // the containing span. Checked first because it is measured data, ahead
+  // of the legacy per-edge/maneuver fields below.
+  if (route.speedLimitSegments?.length && route.geometry.length > 1) {
+    const cum = cumulativeDistances(route.geometry);
+    const atM = cum[Math.min(Math.floor(index), cum.length - 1)];
+    if (atM !== undefined) {
+      for (const seg of route.speedLimitSegments) {
+        if (atM >= seg.fromM && atM < seg.toM) return seg.kph;
+      }
+      // Past the last span's end (trace snapped slightly short): the final
+      // span still describes the road under the car.
+      const last = route.speedLimitSegments[route.speedLimitSegments.length - 1];
+      if (last && atM >= last.toM) return last.kph;
+      return undefined;
+    }
+  }
+
   if (route.legs.length > 0) {
     let offset = 0;
     for (let li = 0; li < route.legs.length; li++) {
@@ -351,6 +379,112 @@ export function speedLimitAt(route: Route, index: number): number | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * Turn a `/trace_attributes` response into route-length limit spans.
+ *
+ * The trace response is requested in km, so `edges[].length` is kilometres
+ * and `edges[].speed_limit` is already km/h (edge.speed_limit in the trace
+ * serializer is scaled to the requested units, unlike the unscaled
+ * shape_attributes trap). Boundaries are scaled proportionally from the
+ * trace's total length onto the route geometry's, because map-snapping the
+ * sampled points measures a hair differently from the routed shape
+ * (measured live: 20.001 km traced vs 20.054 km routed). The 255 sentinel
+ * ("unlimited") and non-positive values are dropped, and consecutive equal
+ * limits merge — a 20 km motorway is one span, not 200 edges.
+ */
+export function speedLimitSegmentsFromTrace(
+  trace: unknown,
+  geometry: LatLng[],
+): { fromM: number; toM: number; kph: number }[] {
+  const edges = (trace as { edges?: unknown })?.edges;
+  if (!Array.isArray(edges) || geometry.length < 2) return [];
+  const cum = cumulativeDistances(geometry);
+  const routeM = cum[cum.length - 1] ?? 0;
+  if (!(routeM > 0)) return [];
+  const spans: { fromM: number; toM: number; kph: number }[] = [];
+  let traceM = 0;
+  interface RawSpan { startM: number; endM: number; kph: number }
+  const raw: RawSpan[] = [];
+  for (const e of edges) {
+    if (!e || typeof e !== 'object') continue;
+    const { length, speed_limit } = e as { length?: unknown; speed_limit?: unknown };
+    if (typeof length !== 'number' || !Number.isFinite(length) || length <= 0) continue;
+    const startM = traceM;
+    traceM += length * 1000;
+    if (typeof speed_limit !== 'number' || !Number.isFinite(speed_limit) || speed_limit <= 0 || speed_limit >= 255) continue;
+    raw.push({ startM, endM: traceM, kph: speed_limit });
+  }
+  if (!(traceM > 0) || raw.length === 0) return [];
+  const scale = routeM / traceM;
+  for (const r of raw) {
+    const fromM = r.startM * scale;
+    const toM = Math.min(routeM, r.endM * scale);
+    if (toM <= fromM) continue;
+    const prev = spans[spans.length - 1];
+    if (prev && prev.kph === r.kph && Math.abs(prev.toM - fromM) < 1) {
+      prev.toM = toM;
+    } else {
+      spans.push({ fromM, toM, kph: r.kph });
+    }
+  }
+  return spans;
+}
+
+/**
+ * Best-effort posted-limit enrichment for a hosted auto route.
+ *
+ * The `/route` serializer never emits `edges` or any speed limit (verified
+ * live against 3.9.3 with the exact filter payload this client used to
+ * send), so the HUD's `speedLimitAt` leg-edge/maneuver paths are dead on
+ * every real server. `/trace_attributes` over the route's own shape is the
+ * endpoint that does report `edge.speed_limit`. This is strictly additive:
+ * any failure — trace refused, snap failed, timeout, garbage — returns the
+ * route unadorned and the HUD simply stays hidden. Only `auto` is traced:
+ * a walking speed limit is nonsense, and the trace costs a second request
+ * on every preview, so it is not spent where the number cannot be used.
+ * Alternates are not enriched (the HUD follows the primary route).
+ */
+async function enrichSpeedLimits(
+  route: Route,
+  endpoint: string,
+  extraHeaders: Record<string, string> | undefined,
+  signal?: AbortSignal,
+): Promise<Route> {
+  const geom = route.geometry;
+  if (geom.length < 2) return route;
+  const stride = Math.max(1, Math.ceil(geom.length / 120));
+  const shape: { lat: number; lon: number }[] = [];
+  for (let i = 0; i < geom.length; i += stride) shape.push({ lat: geom[i][1], lon: geom[i][0] });
+  const lastPt = geom[geom.length - 1];
+  if (shape[shape.length - 1]?.lat !== lastPt[1] || shape[shape.length - 1]?.lon !== lastPt[0]) {
+    shape.push({ lat: lastPt[1], lon: lastPt[0] });
+  }
+  if (shape.length < 2) return route;
+  try {
+    const res = await fetchWithTimeout(`${endpoint.replace(/\/$/, '')}/trace_attributes`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': CLIENT_ID,
+        ...(extraHeaders ?? {}),
+      },
+      body: JSON.stringify({
+        shape,
+        costing: 'auto',
+        shape_match: 'map_snap',
+        units: 'km',
+        filters: { attributes: ['edge.speed_limit', 'edge.length'] },
+      }),
+      signal,
+    }, 8_000);
+    if (!res.ok) return route;
+    const segments = speedLimitSegmentsFromTrace(await res.json().catch(() => null), geom);
+    return segments.length ? { ...route, speedLimitSegments: segments } : route;
+  } catch {
+    return route;
+  }
 }
 
 function parseTrip(json: unknown, units: 'km' | 'miles', engine: Route['engine'] = 'valhalla'): Route {
@@ -412,11 +546,17 @@ function parseTrip(json: unknown, units: 'km' | 'miles', engine: Route['engine']
   // inventing one. See `requireSummary`.
   const summary = requireSummary(trip.summary ?? legs[0].summary, resolvedUnits);
 
-  // Valhalla may return alternates as extra top-level trips or nested alongside
-  // the primary; accept either so traffic comparison has something to work with.
+  // Valhalla spells this `alternates` (request parameter and response key
+  // alike; each entry is a `{ trip }` wrapper — verified against the
+  // serializer and a live 3.9.3 server). This code read `alternatives` for
+  // years, so alternates were silently dropped online and offline alike.
+  // The misspelling stays as a fallback alias for any server that cloned it.
   const alternates: Route[] = [];
-  const root = json as { alternatives?: { trip?: { legs?: ValhallaLeg[] } }[] };
-  for (const altTrip of root.alternatives ?? []) {
+  const root = json as {
+    alternates?: { trip?: { legs?: ValhallaLeg[] } }[];
+    alternatives?: { trip?: { legs?: ValhallaLeg[] } }[];
+  };
+  for (const altTrip of root.alternates ?? root.alternatives ?? []) {
     if (!altTrip?.trip?.legs?.length) continue;
     const alt = parseTrip({ trip: altTrip.trip }, units, engine);
     alternates.push(alt);
@@ -507,6 +647,10 @@ export function buildValhallaRequestBody(
     ],
     costing,
     units,
+    // Without this the route serializer omits every maneuver's `lanes`
+    // array and the lane strip can never appear (verified live: same
+    // request with/without differs exactly by the lanes).
+    turn_lanes: true,
     shape_format: 'polyline6',
     language: req.language ?? 'en-US',
     directions_options: { units, language: req.language ?? 'en-US' },
@@ -520,8 +664,13 @@ export function buildValhallaRequestBody(
 
   if (costing === 'auto') {
     // Turnarounds, u-turns and unpaved roads are what make car routes feel wrong.
+    // NOTE: no `edge.speed_limit` here — the /route serializer never emits
+    // edges or speed limits at all (verified live), whatever this asks for.
+    // Posted limits come from a best-effort /trace_attributes call after the
+    // route parses (see `routeOnValhalla`); surface/access stay for servers
+    // whose serializer does honor attribute filters.
     (body as Record<string, unknown>).filters = {
-      attributes: ['edge.surface', 'edge.access', 'edge.speed_limit'],
+      attributes: ['edge.surface', 'edge.access'],
       exclude_polygons: [],
     };
     const autoOpts: Record<string, unknown> = {
@@ -596,7 +745,12 @@ export async function routeOnValhalla(
       e instanceof Error ? e.message : String(e),
     );
   }
-  return parseTrip(payload, units);
+  const route = parseTrip(payload, units);
+  // Posted limits live on /trace_attributes, not /route (see above). Auto
+  // only, best-effort: a failed trace never fails the route.
+  return (req.costing ?? 'auto') === 'auto'
+    ? enrichSpeedLimits(route, endpoint, extraHeaders, signal)
+    : route;
 }
 
 /**

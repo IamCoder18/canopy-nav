@@ -22,7 +22,7 @@ import {
   type Route,
   type RouteAvoidances,
 } from './valhalla';
-import { routeOnGraph, type OsmDataset, type RouteResult } from '../osm/engine.worker';
+import { routeOnGraph, type GraphRouteOptions, type OsmDataset, type RouteResult } from '../osm/engine.worker';
 import type { LocalValhallaClient } from './valhalla-local';
 
 /**
@@ -235,6 +235,7 @@ function routeGraphVia(
   from: LatLng,
   waypoints: LatLng[],
   to: LatLng,
+  opts?: GraphRouteOptions,
 ): RouteResult | null {
   const points = [from, ...waypoints, to];
   const geometry: LatLng[] = [];
@@ -242,7 +243,7 @@ function routeGraphVia(
   let metres = 0;
   let time = 0;
   for (let i = 0; i < points.length - 1; i++) {
-    const leg = routeOnGraph(graph, points[i], points[i + 1]);
+    const leg = routeOnGraph(graph, points[i], points[i + 1], opts);
     if (!leg) return null;
     metres += leg.metres;
     time += leg.time;
@@ -507,9 +508,37 @@ export async function resolveRoute(
         }
       }
     } else {
-      if (req.costing === 'multimodal') {
-        skip(row, 'Transit routing requires Valhalla; offline graph routing does not support multimodal');
+      // What this engine cannot honour is refused loudly (a visible skip
+      // row + fall-through to the next engine), never silently dropped:
+      // the old behaviour served a motorway car route to a user who had
+      // picked Walk + Avoid tolls, with the trace reading plain "served".
+      //
+      // Honoured here: waypoints (leg-chained), units, avoid-tolls,
+      // avoid-highways and avoid polygons (all real graph constraints),
+      // and avoid-ferries vacuously — ferry ways never enter the graph,
+      // so the constraint cannot be violated. Refused: multimodal and
+      // bicycle/pedestrian costing (the graph holds car classes only, so
+      // a "route" would be the wrong mode entirely). Alternates and live
+      // traffic are different: they are opportunistic enrichments the app
+      // asks for on every request, and refusing the graph for them would
+      // leave a purely-offline user with no route at all — so those serve
+      // degraded, with a note on the outcome saying what was downgraded.
+      const unsupported =
+        req.costing === 'multimodal'
+          ? 'Transit routing requires Valhalla; offline graph routing does not support multimodal'
+          : req.costing === 'bicycle' || req.costing === 'pedestrian'
+            ? `Offline graph routing drives only; ${req.costing} routing requires Valhalla (a routing pack or hosted engine)`
+            : null;
+      if (unsupported) {
+        skip(row, unsupported);
         continue;
+      }
+      const downgrades: string[] = [];
+      if (typeof req.alternates === 'number' && req.alternates > 0) {
+        downgrades.push('single route (alternatives comparison needs an online engine)');
+      }
+      if (req.trafficMode === 'now') {
+        downgrades.push('free-flow times (live traffic needs an online engine)');
       }
       if (providerState.packBacked || dataset?.buildId || dataset?.basemap) {
         skip(row, 'Service regions route only with Valhalla packs; legacy A* is not permitted');
@@ -520,14 +549,19 @@ export async function resolveRoute(
       // `routeOnGraph` is point-to-point only, so intermediate stops are
       // routed leg by leg and concatenated (joint vertices de-duplicated,
       // times/metres summed, steps carried over in order). Without this the
-      // offline fallback silently *dropped* every waypoint. The engine has
-      // no costing/avoid parameters — its cost model is fixed — so those
-      // request fields cannot be honoured here; they are not pretended to be.
+      // offline fallback silently *dropped* every waypoint.
       const t0 = Date.now();
-      const r = dataset?.graph ? routeGraphVia(dataset.graph, req.from, req.waypoints ?? [], req.to) : null;
+      const r = dataset?.graph ? routeGraphVia(dataset.graph, req.from, req.waypoints ?? [], req.to, {
+        avoidTolls: req.avoidTolls,
+        avoidHighways: req.avoidHighways,
+        avoidPolygons: req.avoid,
+      }) : null;
       if (r) {
         row.outcome = 'served';
         row.ms = Date.now() - t0;
+        if (downgrades.length) {
+          degraded.push({ provider: id, reason: `Offline map route: ${downgrades.join('; ')}.` });
+        }
         return {
           route: localToRoute(r, units),
           used: id,

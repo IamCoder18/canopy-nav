@@ -22,6 +22,8 @@ export default function PreviewCard(props: {
   units: 'metric' | 'imperial';
   routing: boolean;
   transitAvailable?: boolean;
+  /** False when no Valhalla-capable engine (hosted or pack) is in the plan — the offline graph drives only. */
+  walkBikeAvailable?: boolean;
   error: string | null;
   degraded?: string | null;
   places?: Partial<Record<PlaceSlot, SavedPlace>>;
@@ -41,6 +43,7 @@ export default function PreviewCard(props: {
 
   const { route, allRoutes, selectedAlt, travelMode, waypoints, units, routing, error, degraded } = props;
   const transitUnavailable = props.transitAvailable === false;
+  const walkBikeUnavailable = props.walkBikeAvailable === false;
   const modes: { id: Costing; label: string }[] = [
     { id: 'auto', label: 'Drive' },
     { id: 'pedestrian', label: 'Walk' },
@@ -76,16 +79,22 @@ export default function PreviewCard(props: {
         <div className="preview-modes" role="group" aria-label="Travel mode">
           {modes.map((m) => {
             const disabledTransit = m.id === 'multimodal' && transitUnavailable && travelMode !== 'multimodal';
+            const disabledWalkBike = (m.id === 'pedestrian' || m.id === 'bicycle') && walkBikeUnavailable && travelMode !== m.id;
+            const disabled = disabledTransit || disabledWalkBike;
             return (
               <button
                 key={m.id}
                 type="button"
                 className={`mode-pill ${travelMode === m.id ? 'on' : ''}`}
                 aria-pressed={travelMode === m.id}
-                aria-disabled={disabledTransit || undefined}
-                aria-label={disabledTransit ? 'Transit — unavailable offline, requires online routing' : undefined}
+                aria-disabled={disabled || undefined}
+                aria-label={disabledTransit
+                  ? 'Transit — unavailable offline, requires online routing'
+                  : disabledWalkBike
+                    ? `${m.label} — needs a Valhalla engine (hosted or an installed pack); the offline map graph drives only`
+                    : undefined}
                 onClick={() => {
-                  if (disabledTransit) return;
+                  if (disabled) return;
                   props.onChangeMode(m.id);
                 }}
               >
@@ -100,6 +109,11 @@ export default function PreviewCard(props: {
         {transitUnavailable && (
           <div style={{ ...T.sub3, color: 'var(--ink-tertiary)', marginTop: 4 }} role="note">
             Transit routing requires an online connection — offline map packs do not include transit schedules.
+          </div>
+        )}
+        {walkBikeUnavailable && (
+          <div style={{ ...T.sub3, color: 'var(--ink-tertiary)', marginTop: 4 }} role="note">
+            Walking and cycling need a Valhalla engine — the offline map graph routes cars only. Install a routing pack or go online.
           </div>
         )}
 

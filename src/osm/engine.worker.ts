@@ -15,7 +15,7 @@
  *   handles the protobuf path; the engine sniffs which format it was handed.
  */
 
-import { haversineM, type LatLng } from '../geo';
+import { haversineM, lerpLon, wrapDeltaLon, type LatLng } from '../geo';
 import type { GazEntry } from '../search/gaz';
 
 /* ----------------------------- types ----------------------------- */
@@ -37,6 +37,12 @@ export interface RoadGraph {
   edgeTo: Int32Array;
   edgeCost: Float32Array;
   edgeFlags: Uint8Array;
+  /**
+   * Highway class per edge (index into `HIGHWAY_CLASSES`), or 255 unknown.
+   * Optional because graphs persisted by older builds lack it; avoidance
+   * then treats every edge as non-highway rather than failing.
+   */
+  edgeClass?: Uint8Array;
   /** street names, parallel to edges */
   edgeName: string[];
   nodeCount: number;
@@ -55,6 +61,8 @@ export interface RoadGraph {
  */
 export const FLAG_ONEWAY_F = 1; // may travel source -> target
 export const FLAG_ONEWAY_B = 2; // may travel target -> source
+/** Way carries a toll (`toll=yes` or any `toll:*` tag). Orthogonal to oneway bits. */
+export const FLAG_TOLL = 4;
 
 /**
  * A searchable name from the extract.
@@ -112,6 +120,15 @@ const SPEED: Record<string, number> = {
   tertiary: 45, tertiary_link: 30, unclassified: 25, residential: 25,
   living_street: 10, service: 15, road: 25, track: 10,
 };
+
+/** Highway classes in SPEED-table order — the vocabulary of `RoadGraph.edgeClass`. */
+export const HIGHWAY_CLASSES: readonly string[] = Object.keys(SPEED);
+/** Highway class name -> `edgeClass` index. */
+export const HIGHWAY_CLASS_INDEX: Record<string, number> = Object.fromEntries(
+  HIGHWAY_CLASSES.map((c, i) => [c, i]),
+);
+/** Unknown/absent class marker in `edgeClass`. */
+export const EDGE_CLASS_UNKNOWN = 255;
 
 const RANK: Record<string, number> = {
   motorway: 100, trunk: 95, primary: 90, secondary: 80, tertiary: 70,
@@ -516,7 +533,7 @@ export function buildDataset(
   }
 
   // Pass 2 — build the node graph from routable ways.
-  interface RawEdge { to: number; metres: number; flags: number; name: string; speed: number; turnPenalty: number }
+  interface RawEdge { to: number; metres: number; flags: number; name: string; speed: number; turnPenalty: number; cls: number; toll: boolean }
   const adj = new Map<number, RawEdge[]>();
   const roads: RenderLine[] = [];
   const water: RenderPoly[] = [];
@@ -582,6 +599,10 @@ export function buildDataset(
       const allowB = onewayB || (!onewayF && !onewayB);
       const flagsF = FLAG_ONEWAY_F | (allowB ? FLAG_ONEWAY_B : 0);
       const flagsB = FLAG_ONEWAY_F | (allowF ? FLAG_ONEWAY_B : 0);
+      // Toll: `toll=yes|true|1` or any toll:* sub-tag (toll:conditional etc.).
+      const toll = t.toll === 'yes' || t.toll === 'true' || t.toll === '1' ||
+        Object.keys(t).some((k) => k.startsWith('toll:'));
+      const cls = HIGHWAY_CLASS_INDEX[hw] ?? EDGE_CLASS_UNKNOWN;
 
       for (const refs of usable) {
         for (let i = 0; i < refs.length - 1; i++) {
@@ -597,10 +618,10 @@ export function buildDataset(
           // what makes it fast on dense networks.
           const isJ = i === 0 || i === refs.length - 2 ||
             isJunction(nodeTags.get(refs[i]) ?? {}) || isJunction(nodeTags.get(refs[i + 1]) ?? {});
-          const base = { metres, name, speed, turnPenalty: isJ ? 0 : 6 };
+          const base = { metres, name, speed, turnPenalty: isJ ? 0 : 6, cls, toll };
 
-          if (allowF) addEdge(a, b, { ...base, flags: flagsF });
-          if (allowB) addEdge(b, a, { ...base, flags: flagsB });
+          if (allowF) addEdge(a, b, { ...base, flags: flagsF | (toll ? FLAG_TOLL : 0) });
+          if (allowB) addEdge(b, a, { ...base, flags: flagsB | (toll ? FLAG_TOLL : 0) });
         }
 
         if (RENDER_MIN_ZOOM[hw] !== undefined) {
@@ -650,6 +671,7 @@ export function buildDataset(
   const edgeTo = new Int32Array(total);
   const edgeCost = new Float32Array(total);
   const edgeFlags = new Uint8Array(total);
+  const edgeClass = new Uint8Array(total);
   const edgeName: string[] = new Array(total);
 
   let k = 0;
@@ -663,6 +685,7 @@ export function buildDataset(
       // pass-through node rather than a real junction
       edgeCost[k] = e.metres / (e.speed * 0.27778) + e.turnPenalty;
       edgeFlags[k] = e.flags;
+      edgeClass[k] = e.cls;
       edgeName[k] = e.name;
       k++;
     }
@@ -694,6 +717,7 @@ export function buildDataset(
   const edgeTo2 = new Int32Array(edgeTo.length);
   const edgeCost2 = new Float32Array(edgeCost.length);
   const edgeFlags2 = new Uint8Array(edgeFlags.length);
+  const edgeClass2 = new Uint8Array(edgeClass.length);
   const edgeName2: string[] = new Array(edgeName.length);
   let w = 0;
   for (let i = 0; i < nodeCount; i++) {
@@ -703,6 +727,7 @@ export function buildDataset(
       edgeTo2[w] = remap[edgeTo[e]];
       edgeCost2[w] = edgeCost[e];
       edgeFlags2[w] = edgeFlags[e];
+      edgeClass2[w] = edgeClass[e];
       edgeName2[w] = edgeName[e];
       w++;
     }
@@ -716,6 +741,7 @@ export function buildDataset(
     edgeTo: edgeTo2,
     edgeCost: edgeCost2,
     edgeFlags: edgeFlags2,
+    edgeClass: edgeClass2,
     edgeName: edgeName2,
     nodeCount: nodeCount2,
   };
@@ -739,6 +765,22 @@ let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
     const lon = coordsList2[i * 2], lat = coordsList2[i * 2 + 1];
     if (lon < west) west = lon; if (lon > east) east = lon;
     if (lat < south) south = lat; if (lat > north) north = lat;
+  }
+  if (east - west > 180) {
+    // Straddling the antimeridian: the naive box spans the world. Recompute
+    // the smallest longitudinal span (largest empty gap) and store the
+    // wrapped west > east form bboxContains understands. Only paid for
+    // seam-crossing extracts — the common case never sorts.
+    const lons = new Float64Array(nodeCount2);
+    for (let i = 0; i < nodeCount2; i++) lons[i] = coordsList2[i * 2];
+    lons.sort();
+    let gapAt = 0, gap = -Infinity;
+    for (let i = 0; i < lons.length; i++) {
+      const next = i === lons.length - 1 ? lons[0] + 360 : lons[i + 1];
+      if (next - lons[i] > gap) { gap = next - lons[i]; gapAt = i; }
+    }
+    west = lons[(gapAt + 1) % lons.length];
+    east = lons[gapAt];
   }
 
   const splitVals = (raw: string | undefined): string[] =>
@@ -904,7 +946,7 @@ let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
         acc += 2;
         // Sparse index: ~1 in 6 gives a lookup table without exploding memory.
         if (acc % 12 === 0) {
-          const lon = a[0] + (b[0] - a[0]) * t;
+          const lon = lerpLon(a[0], b[0], t);
           const lat = a[1] + (b[1] - a[1]) * t;
           gaz.push({
             name: `${st.name} ${acc}`, lat, lon, cat: 'address', rank: 20,
@@ -928,7 +970,10 @@ let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
   // somewhere that does not exist; a zero box at the origin is a degenerate but
   // *true* statement, and the import validation rejects an empty parse before a
   // caller ever sees this.
-  const bbox: [number, number, number, number] = west > east
+  // (An antimeridian-straddling box also has west > east — see the span
+  // recompute above — so emptiness is keyed on the untouched accumulator,
+  // not on the longitude order.)
+  const bbox: [number, number, number, number] = west === Infinity || south > north
     ? [0, 0, 0, 0]
     : [west, south, east, north];
   // Read *before* the structures are cleared below — `counts` is reported to the
@@ -1047,15 +1092,21 @@ class MinHeap {
 function buildIndex(g: RoadGraph, cellDeg: number) {
   /** cellDeg degrees, lon index -> (lat index -> node indices) */
   const buckets = new Map<number, Map<number, number[]>>();
+  // Longitude cells wrap at the antimeridian: the cell just west of -180 is
+  // the cell just east of +180, so ring expansion wraps cell indices modulo
+  // the full turn instead of marching off the edge of the world.
+  const cellsX = Math.round(360 / cellDeg);
+  const halfX = cellsX / 2;
+  const wrapCx = (cx: number) => ((((cx + halfX) % cellsX) + cellsX) % cellsX) - halfX;
 
   const bucket = (cx: number, cy: number): number[] | undefined => {
-    const inner = buckets.get(cx);
+    const inner = buckets.get(wrapCx(cx));
     return inner?.get(cy);
   };
 
   for (let i = 0; i < g.nodeCount; i++) {
     const lon = g.coords[i * 2], lat = g.coords[i * 2 + 1];
-    const cx = Math.floor(lon / cellDeg);
+    const cx = wrapCx(Math.floor(lon / cellDeg));
     const cy = Math.floor(lat / cellDeg);
     let inner = buckets.get(cx);
     if (!inner) buckets.set(cx, (inner = new Map()));
@@ -1108,14 +1159,95 @@ function indexFor(g: RoadGraph) {
  * traversable *only* by the backward search. That inversion is the classic bug
  * in hand-rolled bidirectional search, so it lives in one place.
  */
-function stepCost(g: RoadGraph, e: number, backwards: boolean): number {
+function stepCost(
+  g: RoadGraph,
+  e: number,
+  backwards: boolean,
+  avoid?: { tolls: boolean; highways: boolean; blocked: Uint8Array | null },
+): number {
   // `backwards` means the backward frontier is expanding toward the origin, so
   // it walks edges opposite to the direction they were recorded in. An edge
   // recorded as cur->to permits cur->to via FLAG_ONEWAY_F; the backward search
   // needs to->cur, permitted by FLAG_ONEWAY_B. That inversion is the classic
   // bug in hand-rolled bidirectional search, so it lives in one place.
   const required = backwards ? FLAG_ONEWAY_B : FLAG_ONEWAY_F;
-  return g.edgeFlags[e] & required ? g.edgeCost[e] : Infinity;
+  if (!(g.edgeFlags[e] & required)) return Infinity;
+  if (avoid) {
+    if (avoid.tolls && (g.edgeFlags[e] & FLAG_TOLL)) return Infinity;
+    if (avoid.highways && g.edgeClass) {
+      const c = g.edgeClass[e];
+      if (c === HIGHWAY_CLASS_INDEX.motorway || c === HIGHWAY_CLASS_INDEX.trunk ||
+          c === HIGHWAY_CLASS_INDEX.motorway_link || c === HIGHWAY_CLASS_INDEX.trunk_link) return Infinity;
+    }
+    if (avoid.blocked && avoid.blocked[e]) return Infinity;
+  }
+  return g.edgeCost[e];
+}
+
+/**
+ * Avoidance options for `routeOnGraph` — the subset of a Valhalla `auto`
+ * request this fixed-cost graph can honestly honour. Ferries are absent by
+ * construction (`speedOf` returns 0 for ways without a `highway` tag, which
+ * ferry relations lack), so "avoid ferries" needs no option here: it is
+ * satisfied vacuously, and a route that would need a ferry simply has no
+ * graph path. Walking/cycling are NOT options — the graph contains car
+ * classes only, so those requests are refused by the provider layer.
+ */
+export interface GraphRouteOptions {
+  avoidTolls?: boolean;
+  avoidHighways?: boolean;
+  /** Rings ([lon, lat] lists) whose interiors are not traversed. */
+  avoidPolygons?: LatLng[][];
+}
+
+/** Point-in-polygon (ray cast) in a frame already shifted near the polygon. */
+function pointInRing(x: number, y: number, ring: readonly (readonly [number, number])[]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Edges whose midpoint falls inside an avoid polygon, computed once per
+ * request. Midpoints use the wrapped (short-way) longitude; each polygon is
+ * shifted into a frame anchored at its first vertex so a seam-straddling
+ * ring stays contiguous. Returns null when there is nothing to avoid —
+ * the app's current request path passes no polygons, so this costs nothing.
+ */
+function blockedEdges(g: RoadGraph, polygons: LatLng[][]): Uint8Array | null {
+  const polys = polygons.filter((p) => p.length >= 3);
+  if (!polys.length) return null;
+  const blocked = new Uint8Array(g.edgeTo.length);
+  const frames = polys.map((poly) => {
+    const anchor = poly[0][0];
+    const ring = poly.map(([lon, lat]) => [wrapDeltaLon(lon - anchor), lat] as const);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of ring) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return { anchor, ring, minX, maxX, minY, maxY };
+  });
+  for (let from = 0; from < g.nodeCount; from++) {
+    const lonA = g.coords[from * 2], latA = g.coords[from * 2 + 1];
+    for (let e = g.edgeStart[from]; e < g.edgeStart[from + 1]; e++) {
+      const to = g.edgeTo[e];
+      const midLon = lerpLon(lonA, g.coords[to * 2], 0.5);
+      const midLat = (latA + g.coords[to * 2 + 1]) / 2;
+      for (const f of frames) {
+        const x = wrapDeltaLon(midLon - f.anchor);
+        if (x < f.minX || x > f.maxX || midLat < f.minY || midLat > f.maxY) continue;
+        if (pointInRing(x, midLat, f.ring)) { blocked[e] = 1; break; }
+      }
+    }
+  }
+  return blocked;
 }
 
 /**
@@ -1133,7 +1265,14 @@ function stepCost(g: RoadGraph, e: number, backwards: boolean): number {
  * distance divided by an optimistic speed — that keeps it admissible, so the
  * route returned is optimal for the cost model.
  */
-export function routeOnGraph(g: RoadGraph, from: LatLng, to: LatLng): RouteResult | null {
+export function routeOnGraph(g: RoadGraph, from: LatLng, to: LatLng, opts: GraphRouteOptions = {}): RouteResult | null {
+  const avoid = (opts.avoidTolls || opts.avoidHighways || opts.avoidPolygons?.length)
+    ? {
+        tolls: !!opts.avoidTolls,
+        highways: !!opts.avoidHighways,
+        blocked: opts.avoidPolygons?.length ? blockedEdges(g, opts.avoidPolygons) : null,
+      }
+    : undefined;
   const index = indexFor(g);
   const start = index.nearest(from[0], from[1]);
   const goal = index.nearest(to[0], to[1]);
@@ -1193,7 +1332,7 @@ export function routeOnGraph(g: RoadGraph, from: LatLng, to: LatLng): RouteResul
     if (++expansions > MAX_EXPANSIONS) break;
 
     for (let e = g.edgeStart[cur]; e < g.edgeStart[cur + 1]; e++) {
-      const c = stepCost(g, e, false);
+      const c = stepCost(g, e, false, avoid);
       if (!isFinite(c)) continue; // one-way against us
       const nb = g.edgeTo[e];
       if (closed[nb]) continue;

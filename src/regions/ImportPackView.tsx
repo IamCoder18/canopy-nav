@@ -29,7 +29,8 @@ import {
 } from './service';
 import { PackServerForm, PackServerList, PackServerPicker } from './PackSetup';
 import { usePackServers } from './packservers';
-import { diskGate, importBundle, type BundleProgress } from './bundle';
+import { diskGate, importBundleFromArtifact, type BundleProgress } from './bundle';
+import { deleteArtifacts, downloadToArtifact, newStagingId } from './artifactstore';
 import { bundleRecords, type BundleRecord } from './bundlestore';
 import { formatBytes } from './download';
 import { describeError } from '../errors';
@@ -126,85 +127,67 @@ export default function ImportPackView(props: {
     props.onBusyChange?.(() => ctrl.abort());
     setInstallError(null);
     setInstalling({ id, phase: 'download', dl: null, bundle: null });
+    // The bundle is staged in artifact storage (never a heap Blob) and
+    // removed once this attempt settles, installed or not.
+    const stagingId = newStagingId();
+    const stagingName = 'bundle.tar.gz';
     try {
       const service = new PackService({ url: server.url, apiKey: server.apiKey });
       const entry = builds?.find((b) => b.id === id);
       const catalogUrl = entry?.url;
-      const blob = catalogUrl
-        ? await (async () => {
-            const parsedUrl = packServerUrl(catalogUrl);
-            const knownBytes = typeof entry?.bytes === 'number' && Number.isFinite(entry.bytes) && entry.bytes > 0
-              ? entry.bytes
-              : null;
-            if (knownBytes !== null) {
-              await diskGate(knownBytes);
-            }
-            const res = await fetch(parsedUrl.href, {
+      if (catalogUrl) {
+        const parsedUrl = packServerUrl(catalogUrl);
+        let total: number | null = typeof entry?.bytes === 'number' && Number.isFinite(entry.bytes) && entry.bytes > 0
+          ? entry.bytes
+          : null;
+        if (total !== null) {
+          await diskGate(total);
+        } else {
+          // Best-effort HEAD so the disk gate and size cap still apply before
+          // streaming; a host without HEAD proceeds uncapped (the manifest
+          // gate at unpack still applies).
+          try {
+            const head = await fetch(parsedUrl.href, {
+              method: 'HEAD',
               signal: ctrl.signal,
               redirect: 'error',
               credentials: 'omit',
               referrerPolicy: 'no-referrer',
             });
-            if (!res.ok) throw new Error(`Pack download failed (HTTP ${res.status})`);
-            const clHeader = res.headers.get('Content-Length');
-            const cl = clHeader !== null ? Number(clHeader) : NaN;
-            const total = Number.isFinite(cl) && cl > 0 ? cl : knownBytes;
-            if (knownBytes === null && total !== null) {
-              try {
-                await diskGate(total);
-              } catch (err) {
-                await res.body?.cancel().catch(() => {});
-                throw err;
-              }
+            if (head.ok) {
+              const cl = Number(head.headers.get('Content-Length'));
+              if (Number.isFinite(cl) && cl > 0) { total = cl; await diskGate(cl); }
             }
-            if (!res.body) {
-              const b = await res.blob();
-              if (total !== null && b.size !== total) {
-                throw new Error(`Pack download was truncated: received ${b.size} of ${total} bytes.`);
-              }
-              setInstalling((cur) => (cur ? {
-                ...cur,
-                dl: { received: b.size, total: total ?? b.size, fraction: 1 },
-              } : cur));
-              return b;
-            }
-            const reader = res.body.getReader();
-            const parts: ArrayBuffer[] = [];
-            let received = 0;
-            try {
-              for (;;) {
-                const r = await reader.read();
-                if (r.done) break;
-                received += r.value.byteLength;
-                if (total !== null && received > total) {
-                  throw new Error('Pack download exceeded its advertised size; refusing the extra bytes.');
-                }
-                setInstalling((cur) => (cur ? {
-                  ...cur,
-                  dl: {
-                    received,
-                    total,
-                    fraction: total !== null && total > 0 ? Math.min(1, received / total) : null,
-                  },
-                } : cur));
-                parts.push(r.value.slice().buffer);
-              }
-            } finally {
-              await reader.cancel().catch(() => {});
-              reader.releaseLock();
-            }
-            if (total !== null && received !== total) {
-              throw new Error(`Pack download was truncated: received ${received} of ${total} bytes.`);
-            }
-            return new Blob(parts, { type: 'application/gzip' });
-          })()
-        : await service.download(id, {
-            signal: ctrl.signal,
-            onProgress: (dl) => setInstalling((cur) => (cur ? { ...cur, dl } : cur)),
-          });
+          } catch (err) {
+            if (ctrl.signal.aborted) throw err;
+          }
+        }
+        const expected = total;
+        const bytes = await downloadToArtifact(stagingId, stagingName, parsedUrl.href, {
+          signal: ctrl.signal,
+          credentials: 'omit',
+          redirect: 'error',
+          referrerPolicy: 'no-referrer',
+          ...(expected !== null ? { maxBytes: expected } : {}),
+          onProgress: (received) => setInstalling((cur) => (cur ? {
+            ...cur,
+            dl: {
+              received,
+              total: expected,
+              fraction: expected !== null && expected > 0 ? Math.min(1, received / expected) : null,
+            },
+          } : cur)),
+        });
+        if (bytes === null) throw new Error('This platform cannot stream the pack to storage.');
+      } else {
+        await service.downloadToArtifact(id, stagingId, stagingName, {
+          signal: ctrl.signal,
+          onProgress: (dl) => setInstalling((cur) => (cur ? { ...cur, dl } : cur)),
+        });
+      }
       if (ctrl.signal.aborted) return;
       setInstalling((cur) => (cur ? { ...cur, phase: 'install', bundle: { stage: 'Opening bundle…', pct: 0 } } : cur));
-      const region = await importBundle(blob, (bundle) => {
+      const region = await importBundleFromArtifact(stagingId, stagingName, (bundle) => {
         setInstalling((cur) => (cur ? { ...cur, bundle } : cur));
       });
       if (ctrl.signal.aborted) return;
@@ -213,6 +196,7 @@ export default function ImportPackView(props: {
     } catch (e) {
       setInstallError(ctrl.signal.aborted ? 'Cancelled.' : describeError(e));
     } finally {
+      void deleteArtifacts(stagingId).catch(() => {});
       if (installController.current === ctrl) {
         installController.current = null;
         setInstalling(null);

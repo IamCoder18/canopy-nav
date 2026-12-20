@@ -169,7 +169,8 @@ describe('traffic', () => {
         ok: true, status: 200,
         json: async () => ({
           trip: trip(600, 'oh`eBoh`eB').trip,
-          alternatives: [{ trip: trip(300, 'oh`eBoh`fB').trip }],
+          // Real Valhalla spelling (verified live): `alternates`, each a `{trip}`.
+          alternates: [{ trip: trip(300, 'oh`eBoh`fB').trip }],
         }),
       };
     }));
@@ -178,9 +179,12 @@ describe('traffic', () => {
       endpoint: 'https://example.test', offline: false, maxAlternates: 3, mode: 'now',
     } as any);
 
-    // exactly one request, and it asked for alternates
-    expect(calls).toHaveLength(1);
-    expect(calls[0].alternates).toBe(3);
+    // exactly one ROUTE request, and it asked for alternates. (A second
+    // /trace_attributes call for speed limits follows a successful route;
+    // it carries a shape, not locations.)
+    const routeCalls = calls.filter((c) => c.locations);
+    expect(routeCalls).toHaveLength(1);
+    expect(routeCalls[0].alternates).toBe(3);
 
     // the genuinely different path is found and the saving reported
     expect(r).not.toBeNull();

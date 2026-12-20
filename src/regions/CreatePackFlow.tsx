@@ -24,15 +24,17 @@
  * them is a firehose.
  *
  * Phases are resumable: if a build finished but the download failed, "Try
- * again" retries the download, not the upload. The build id and the verified
- * blob are kept for exactly that.
+ * again" retries the download, not the upload. The build id and the staged
+ * bundle file (streamed straight to artifact storage, never a heap Blob)
+ * are kept for exactly that.
  */
 
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { PackService, validateUploads, uploadSizeNote, type BuildStatus, type DownloadProgress, type UploadProgress, rateAndEta } from './service';
 import { PackServerForm, PackServerList, PackServerPicker } from './PackSetup';
 import { usePackServers, hostOf } from './packservers';
-import { importBundle } from './bundle';
+import { importBundleFromArtifact } from './bundle';
+import { deleteArtifacts, newStagingId } from './artifactstore';
 import { formatBytes } from './download';
 import { formatDuration } from '../geo';
 import { describeError } from '../errors';
@@ -70,7 +72,13 @@ export default function CreatePackFlow(props: {
   const controller = useRef<AbortController | null>(null);
   /** Kept so "Try again" resumes at the failed phase instead of restarting. */
   const buildId = useRef<string | null>(null);
-  const blob = useRef<Blob | null>(null);
+  /** Staged download (artifact-storage id + name), kept across a failed install so "Try again" re-installs without re-downloading. */
+  const staged = useRef<{ id: string; name: string } | null>(null);
+  const dropStaged = () => {
+    const s = staged.current;
+    staged.current = null;
+    if (s) void deleteArtifacts(s.id).catch(() => {});
+  };
   const samples = useRef<{ at: number; bytes: number }[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
   const startedAt = useRef(0);
@@ -120,11 +128,11 @@ export default function CreatePackFlow(props: {
         onCancel={() => {
           // After a failure there is nothing running to abort — "Start over"
           // returns to the file step with the failure cleared, and the build
-          // id/blobs are dropped so the next run starts clean.
+          // id/staged file are dropped so the next run starts clean.
           if (error) {
             setError(null);
             buildId.current = null;
-            blob.current = null;
+            dropStaged();
             setStep('files');
             return;
           }
@@ -149,6 +157,9 @@ export default function CreatePackFlow(props: {
     // must name the step it happened in, not the step the run began with.
     let current: Phase = 'upload';
     const enter = (p: Phase) => { current = p; setPhase(p); };
+    // A download in flight when this run fails/cancels: its partial staged
+    // file is removed below (a retry re-downloads from scratch).
+    let pendingId: string | null = null;
     const service = new PackService({ url: server.url, apiKey: server.apiKey });
     try {
       if (!buildId.current) {
@@ -164,13 +175,15 @@ export default function CreatePackFlow(props: {
         });
         buildId.current = submitted.id;
       }
-      if (!blob.current) {
+      if (!staged.current) {
         if (status?.state !== 'done') {
           enter('build');
           await service.poll(buildId.current, { signal: ctrl.signal, onProgress: setStatus });
         }
         enter('download');
-        blob.current = await service.download(buildId.current, {
+        pendingId = newStagingId();
+        // Straight to artifact storage: no heap Blob of the whole bundle.
+        await service.downloadToArtifact(buildId.current, pendingId, 'bundle.tar.gz', {
           signal: ctrl.signal,
           onProgress: (p) => {
             samples.current.push({ at: Date.now(), bytes: p.received });
@@ -178,10 +191,15 @@ export default function CreatePackFlow(props: {
             setDownload(p);
           },
         });
+        staged.current = { id: pendingId, name: 'bundle.tar.gz' };
+        pendingId = null;
       }
       enter('install');
-      props.onInstalled(await importBundle(blob.current));
+      const installed = await importBundleFromArtifact(staged.current.id, staged.current.name);
+      dropStaged();
+      props.onInstalled(installed);
     } catch (e) {
+      if (pendingId) void deleteArtifacts(pendingId).catch(() => {});
       if (ctrl.signal.aborted) {
         setStep('files');
         setNotice(buildId.current
@@ -264,7 +282,7 @@ export default function CreatePackFlow(props: {
               <button
                 className="pill-btn"
                 disabled={!files.length || !!pickProblem || !server}
-                onClick={() => { buildId.current = null; blob.current = null; void run(); }}
+                onClick={() => { buildId.current = null; dropStaged(); void run(); }}
               >Upload and build</button>
             </div>
           </section>

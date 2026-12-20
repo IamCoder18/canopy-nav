@@ -59,6 +59,13 @@ export function isMajorManeuver(type: number): boolean {
 export interface LaneGuidance {
   directions: string[];
   active: boolean;
+  /**
+   * The direction this maneuver actually takes in this lane, when the
+   * source says (Valhalla's numeric `active`/`valid` bitmask). A lane whose
+   * `directions` are [through, right] with `valid: right` must arrow right
+   * for this maneuver, not straight — the arrow reads this first.
+   */
+  activeDirection?: string;
 }
 
 export interface LegStep {
@@ -84,10 +91,37 @@ export interface LegStep {
 }
 
 /**
+ * Valhalla's lane `directions`/`active`/`valid` are BITMASKS, not strings
+ * (verified live: `{directions: 66, active: 64}` — through+right lane, this
+ * maneuver takes the right). 2=through, 4=sharp-left, 8=left, 16=slight-left,
+ * 32=slight-right, 64=right, 128=sharp-right, 256=reverse, 512=merge-left,
+ * 1024=merge-right. Decoded in bit order so `directions[0]`-style consumers
+ * still see a sane first entry.
+ */
+const LANE_MASK_BITS: readonly (readonly [number, string])[] = [
+  [2, 'straight'],
+  [4, 'sharp_left'],
+  [8, 'left'],
+  [16, 'slight_left'],
+  [32, 'slight_right'],
+  [64, 'right'],
+  [128, 'sharp_right'],
+  [256, 'reverse'],
+  [512, 'merge_left'],
+  [1024, 'merge_right'],
+];
+function decodeLaneMask(mask: number): string[] {
+  if (!Number.isFinite(mask) || mask <= 0) return [];
+  return LANE_MASK_BITS.filter(([bit]) => (mask & bit) !== 0).map(([, name]) => name);
+}
+
+/**
  * Normalize Valhalla / turn-by-turn lane arrays into `{ directions, active }[]`.
  *
- * Accepts either Valhalla's `directions` + `active` / `state` shape or
- * OSRM/Mapbox-style `indications` + `valid` objects. Malformed or non-array
+ * The real Valhalla shape is numeric bitmasks (`directions: 10, valid: 8` —
+ * through+left lane, valid here for the left turn). String forms
+ * (`directions: ['left']`, OSRM/Mapbox `indications`, a boolean `active`)
+ * are still accepted for sources that emit those. Malformed or non-array
  * inputs gracefully return an empty array.
  */
 export function parseLanes(raw: unknown): LaneGuidance[] {
@@ -96,6 +130,25 @@ export function parseLanes(raw: unknown): LaneGuidance[] {
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
+
+    // Numeric bitmask form (actual Valhalla).
+    if (typeof obj.directions === 'number') {
+      const directions = decodeLaneMask(obj.directions);
+      if (directions.length === 0) continue;
+      let active = false;
+      let activeDirection: string | undefined;
+      if (typeof obj.active === 'number') {
+        active = true;
+        activeDirection = decodeLaneMask(obj.active)[0];
+      } else if (typeof obj.valid === 'number') {
+        // Valid for this maneuver but not THE active lane: no highlight,
+        // yet its direction is still the one to arrow.
+        activeDirection = decodeLaneMask(obj.valid)[0];
+      }
+      out.push(activeDirection !== undefined ? { directions, active, activeDirection } : { directions, active });
+      continue;
+    }
+
     const rawDirs = Array.isArray(obj.directions)
       ? obj.directions
       : Array.isArray(obj.indications)

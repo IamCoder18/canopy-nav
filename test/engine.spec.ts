@@ -476,3 +476,64 @@ describe('multi-region index isolation', () => {
     expect(poi?.postcode).toBe('T2H 0B8');
   });
 });
+
+describe('graph avoidances (offline costing honesty)', () => {
+  // Two parallel roads: a fast tolled motorway north, a slow residential
+  // street south, joined at both ends. Default routing must take the
+  // motorway; each avoidance must be able to force the southern street.
+  const xml = `<osm>
+  <node id="1" lat="0" lon="-0.002"/><node id="2" lat="0" lon="0.002"/>
+  <node id="3" lat="0.001" lon="-0.002"/><node id="4" lat="0.001" lon="0"/><node id="5" lat="0.001" lon="0.002"/>
+  <node id="6" lat="-0.001" lon="-0.002"/><node id="7" lat="-0.001" lon="0"/><node id="8" lat="-0.001" lon="0.002"/>
+  <way id="10"><nd ref="3"/><nd ref="4"/><nd ref="5"/><tag k="highway" v="motorway"/><tag k="toll" v="yes"/><tag k="name" v="Tolled Motorway"/></way>
+  <way id="11"><nd ref="6"/><nd ref="7"/><nd ref="8"/><tag k="highway" v="residential"/><tag k="name" v="South Street"/></way>
+  <way id="12"><nd ref="1"/><nd ref="3"/><tag k="highway" v="residential"/></way>
+  <way id="13"><nd ref="1"/><nd ref="6"/><tag k="highway" v="residential"/></way>
+  <way id="14"><nd ref="2"/><nd ref="5"/><tag k="highway" v="residential"/></way>
+  <way id="15"><nd ref="2"/><nd ref="8"/><tag k="highway" v="residential"/></way>
+</osm>`;
+  const buildGraph = () => {
+    const { nodes, ways } = parseOsmXml(xml);
+    return buildDataset(nodes, ways, () => {}).graph!;
+  };
+  const FROM_XY: [number, number] = [-0.002, 0];
+  const TO_XY: [number, number] = [0.002, 0];
+
+  it('defaults to the fast tolled motorway', () => {
+    const r = routeOnGraph(buildGraph(), FROM_XY, TO_XY)!;
+    expect(r).not.toBeNull();
+    expect(r.geometry.some((p) => p[1] > 0.0005)).toBe(true);
+  });
+
+  it('avoidTolls detours onto the southern street', () => {
+    const r = routeOnGraph(buildGraph(), FROM_XY, TO_XY, { avoidTolls: true })!;
+    expect(r).not.toBeNull();
+    expect(r.geometry.some((p) => p[1] > 0.0005)).toBe(false);
+    expect(r.geometry.some((p) => p[1] < -0.0005)).toBe(true);
+  });
+
+  it('avoidHighways detours even though the motorway is untolled-fast', () => {
+    const r = routeOnGraph(buildGraph(), FROM_XY, TO_XY, { avoidHighways: true })!;
+    expect(r).not.toBeNull();
+    expect(r.geometry.some((p) => p[1] < -0.0005)).toBe(true);
+  });
+
+  it('an avoid polygon over the motorway detours south', () => {
+    const ring: [number, number][] = [
+      [-0.0025, 0.0005], [0.0025, 0.0005], [0.0025, 0.0015], [-0.0025, 0.0015], [-0.0025, 0.0005],
+    ];
+    const r = routeOnGraph(buildGraph(), FROM_XY, TO_XY, { avoidPolygons: [ring] })!;
+    expect(r).not.toBeNull();
+    expect(r.geometry.some((p) => p[1] < -0.0005)).toBe(true);
+  });
+
+  it('records toll/class on the built graph for merged copies to carry', () => {
+    const g = buildGraph();
+    expect(g.edgeClass).toBeDefined();
+    expect(g.edgeClass!.length).toBe(g.edgeTo.length);
+    // At least one tolled motorway edge exists (FLAG_TOLL bit 4).
+    let tolled = 0;
+    for (let e = 0; e < g.edgeTo.length; e++) if (g.edgeFlags[e] & 4) tolled++;
+    expect(tolled).toBeGreaterThan(0);
+  });
+});

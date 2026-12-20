@@ -5,7 +5,7 @@
  * dataset onto the map as GeoJSON sources.
  */
 
-import type { LatLng } from '../geo';
+import { splitAtAntimeridian, type LatLng } from '../geo';
 import type { OsmDataset, RouteResult } from './engine.worker';
 import { RENDER_MIN_ZOOM } from './engine.worker';
 import type { PbfCrop } from './pbf';
@@ -404,6 +404,18 @@ function routeSync(ds: OsmDataset, from: LatLng, to: LatLng): RouteResult | null
  * wrong, and it was wrong in the dangerous direction: a caller who read "no filtering"
  * would render a motorway-only map and believe it complete.
  */
+/**
+ * Line geometry that cannot streak across the world: a polyline crossing the
+ * antimeridian is split at the seam into a MultiLineString (each part drawn
+ * inside its own world copy); anything else stays a plain LineString.
+ */
+export function lineGeometry(pts: LatLng[]): GeoJSON.LineString | GeoJSON.MultiLineString {
+  const parts = splitAtAntimeridian(pts);
+  return parts.length > 1
+    ? { type: 'MultiLineString', coordinates: parts }
+    : { type: 'LineString', coordinates: pts };
+}
+
 export function roadsToGeoJSON(ds: OsmDataset, minClassZoom = 0): GeoJSON.FeatureCollection {
   const feats: GeoJSON.Feature[] = [];
   for (const r of ds.roads) {
@@ -414,7 +426,7 @@ export function roadsToGeoJSON(ds: OsmDataset, minClassZoom = 0): GeoJSON.Featur
     feats.push({
       type: 'Feature',
       properties: { class: r.class, ...(r.name ? { name: r.name } : {}) },
-      geometry: { type: 'LineString', coordinates: r.pts },
+      geometry: lineGeometry(r.pts),
     });
   }
   return { type: 'FeatureCollection', features: feats };
@@ -434,7 +446,7 @@ export function waterToGeoJSON(ds: OsmDataset): GeoJSON.FeatureCollection {
       properties: { class: w.class },
       geometry: closed
         ? { type: 'Polygon', coordinates: w.rings.filter((r) => r.length >= 4) }
-        : { type: 'LineString', coordinates: ring },
+        : lineGeometry(ring),
     });
   }
   return { type: 'FeatureCollection', features };
@@ -454,7 +466,7 @@ export function greenToGeoJSON(ds: OsmDataset): GeoJSON.FeatureCollection {
 export function lineToGeoJSON(pts: LatLng[]): GeoJSON.FeatureCollection {
   return {
     type: 'FeatureCollection',
-    features: pts.length ? [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: pts } }] : [],
+    features: pts.length ? [{ type: 'Feature', properties: {}, geometry: lineGeometry(pts) }] : [],
   };
 }
 

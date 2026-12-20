@@ -135,6 +135,11 @@ export async function loadGazetteer(blob: Blob, onProgress?: (loaded: number) =>
 /** Strict streaming ustar reader: checksum, bounds, paths and duplicate checks.
  * At most one artifact is buffered for WebCrypto; no whole-bundle inflate. */
 export async function unpackBundle(blob: Blob, onProgress?: (p: BundleProgress) => void): Promise<{ manifest: BundleManifest; artifacts: Map<string, Blob> }> {
+  return unpackBundleStream(blob.stream(), onProgress);
+}
+/** `unpackBundle` over an arbitrary compressed source stream — the file-backed
+ * path pages an artifact out of storage instead of holding a heap Blob. */
+export async function unpackBundleStream(source: ReadableStream<Uint8Array>, onProgress?: (p: BundleProgress) => void): Promise<{ manifest: BundleManifest; artifacts: Map<string, Blob> }> {
   let lastPct = -1;
   let lastStage = '';
   const emit = (stage: string, pct: number) => {
@@ -147,7 +152,7 @@ export async function unpackBundle(blob: Blob, onProgress?: (p: BundleProgress) 
   };
   emit('Opening bundle…', 0);
   await yieldFrame();
-  const reader = blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  const reader = (source as ReadableStream<BufferSource>).pipeThrough(new DecompressionStream('gzip')).getReader();
   let chunk = new Uint8Array(0), offset = 0;
   async function take(n: number): Promise<Uint8Array> {
     const result = new Uint8Array(n); let got = 0;
@@ -238,6 +243,36 @@ function metadata(
   };
 }
 export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) => void): Promise<Region> {
+  return importBundleStream(blob.stream(), onProgress);
+}
+/** Page an artifact out of storage 1 MiB at a time (web OPFS slice / native
+ * range read) — the staged bundle is never a heap Blob on either platform. */
+function artifactSourceStream(id: string, name: string): ReadableStream<Uint8Array> {
+  const CHUNK = 1024 * 1024;
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const buf = await artifactStore.readRange(id, name, offset, CHUNK);
+        if (buf.byteLength === 0) { controller.close(); return; }
+        controller.enqueue(new Uint8Array(buf));
+        offset += buf.byteLength;
+        if (buf.byteLength < CHUNK) controller.close();
+      } catch (e) { controller.error(e); }
+    },
+  });
+}
+/**
+ * File-backed import for downloaded bundles: `PackService.downloadToArtifact`
+ * stages the compressed bundle in artifact storage, and this pages it back
+ * through the same streaming unpack. The one heap copy that remains is the
+ * routing tar's ArrayBuffer — `parseTarIndex`/`savePack` need random access
+ * and the engine worker takes ownership of that exact buffer at mount.
+ */
+export async function importBundleFromArtifact(destId: string, name: string, onProgress?: (p: BundleProgress) => void): Promise<Region> {
+  return importBundleStream(artifactSourceStream(destId, name), onProgress);
+}
+async function importBundleStream(source: ReadableStream<Uint8Array>, onProgress?: (p: BundleProgress) => void): Promise<Region> {
   let lastPct = -1;
   let lastStage = '';
   const emit = (stage: string, pct: number) => {
@@ -248,14 +283,14 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
     lastStage = stage;
     onProgress({ stage, pct: clamped });
   };
-  const { manifest: m, artifacts } = await unpackBundle(
-    blob,
+  const { manifest: m, artifacts } = await unpackBundleStream(
+    source,
     onProgress ? (p) => emit(p.stage, p.pct * 0.45) : undefined,
   );
   const { regionLib } = await import('./store');
   // Unique generation key: failed replacements cannot corrupt installed files.
   const id = `service-${m.build.id}-${crypto.randomUUID()}`;
-  const sqliteBlob = artifacts.get('search.sqlite') ?? null;
+  let sqliteBlob = artifacts.get('search.sqlite') ?? null;
   const expectedEntries =
     m.artifacts.find((a) => a.name === 'search.sqlite')?.entries ??
     m.artifacts.find((a) => a.name === 'search.gazetteer.jsonl.gz')?.entries;
@@ -280,6 +315,9 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
     );
   }
   const data = await artifacts.get('routing.valhalla.tar')!.arrayBuffer();
+  // Consumed as Blobs from here on: release each artifact as its copy lands
+  // in storage so the whole set is never held alongside the routing buffer.
+  artifacts.delete('routing.valhalla.tar');
   const bytes = new Uint8Array(data);
   const tiles = parseTarIndex((into, at) => { const b = bytes.subarray(at,at+into.length); into.set(b); return b.length; },bytes.length).filter((e) => /^\d+\/(?:\d+\/)*\d+\.gph$/.test(e.name)).length;
   if (!tiles) throw new Error('Bundle contains no Valhalla routing tiles');
@@ -303,6 +341,7 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
     await artifactStore.putArtifact(id,'search.gazetteer.jsonl.gz',artifacts.get('search.gazetteer.jsonl.gz')!);
     if (canTryNativeSqlite && sqliteBlob) {
       await artifactStore.putArtifact(id, 'search.sqlite', sqliteBlob);
+      artifacts.delete('search.sqlite'); sqliteBlob = null;
       const opened = await openNativeSearchIndex(id);
       if (opened?.ok) {
         searchDb = id;
@@ -311,8 +350,10 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
         gaz = await loadGazetteer(artifacts.get('search.gazetteer.jsonl.gz')!);
       }
     }
+    artifacts.delete('search.gazetteer.jsonl.gz');
     emit('Saving offline map & pack…', 70);
     await artifactStore.putArtifact(id,'map.pmtiles',artifacts.get('map.pmtiles')!);
+    artifacts.delete('map.pmtiles');
     emit('Saving offline map & pack…', 77);
     await savePack(id,data,info);
     emit('Mounting routing engine…', 85);

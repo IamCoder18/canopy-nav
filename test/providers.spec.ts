@@ -685,6 +685,48 @@ describe('resolveRoute — the two offline sources', () => {
     expect(calls).toEqual([]);
   });
 
+  it('refuses bicycle/pedestrian on the graph engine loudly, then the pack serves', async () => {
+    const seen: string[] = [];
+    const out = await resolveRoute(
+      { from: FROM, to: TO, costing: 'pedestrian', provider: 'local', plan: ['local', 'local-valhalla'] }, dataset(), {}, undefined,
+      stubLocal({ route: async (req) => { seen.push(req.costing ?? 'auto'); return packRoute(); } }),
+    );
+    expect(out.route.engine).toBe('valhalla-local');
+    expect(out.attempts[0]).toEqual(
+      expect.objectContaining({ engine: 'local', outcome: 'skipped' }),
+    );
+    expect(out.attempts[0].reason).toMatch(/drives only/);
+    expect(seen).toEqual(['pedestrian']);
+  });
+
+  it('serves alternates/live-traffic requests on the graph DEGRADED, never refused', async () => {
+    // Alternates and traffic timing are opportunistic enrichments the app
+    // asks for on every request. Refusing the graph for them would leave a
+    // purely-offline user with no route at all; serving degraded with a
+    // visible note is the honest middle.
+    const alt = await resolveRoute(
+      { from: FROM, to: TO, alternates: 2, provider: 'local', plan: ['local'] }, dataset(), {}, undefined, stubLocal({ ready: false }),
+    );
+    expect(alt.route.engine).toBe('osm-local');
+    expect(alt.attempts[0].outcome).toBe('served');
+    expect(alt.degraded.map((d) => d.reason).join(' ')).toMatch(/single route/);
+
+    const live = await resolveRoute(
+      { from: FROM, to: TO, trafficMode: 'now', provider: 'local', plan: ['local'] }, dataset(), {}, undefined, stubLocal({ ready: false }),
+    );
+    expect(live.route.engine).toBe('osm-local');
+    expect(live.degraded.map((d) => d.reason).join(' ')).toMatch(/free-flow/);
+  });
+
+  it('honours avoidances on the graph engine instead of skipping', async () => {
+    const out = await resolveRoute(
+      { from: FROM, to: TO, avoidTolls: true, avoidHighways: true, avoidFerries: true, provider: 'local', plan: ['local'] },
+      dataset(), {}, undefined, stubLocal({ ready: false }),
+    );
+    expect(out.route.engine).toBe('osm-local');
+    expect(out.attempts[0].outcome).toBe('served');
+  });
+
   it('combines both offline reasons in the headline when nothing served', async () => {
     const err = await resolveRoute(
       { from: FROM, to: FAR_AWAY, provider: 'local-valhalla', plan: ['local-valhalla', 'local'] }, dataset(), {}, undefined,

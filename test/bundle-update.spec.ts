@@ -7,9 +7,11 @@ import {
   canonicalRegionKey,
   diskGate,
   importBundle,
+  importBundleFromArtifact,
   validateManifest,
   type BundleManifest,
 } from '../src/regions/bundle';
+import { putArtifact } from '../src/regions/artifactstore';
 import { bundleRecords, writeBundleRecord, type BundleRecord } from '../src/regions/bundlestore';
 import { getNativeFreeSpace, downloadNativeFile } from '../src/regions/artifactstore';
 import { listCatalog, isBuildUpdateAvailable } from '../src/regions/service';
@@ -123,6 +125,19 @@ describe('pack versioning, atomic replacement, native storage & catalog', () => 
 
     storage.freeSpace = 500_000_000;
     await expect(diskGate(m)).resolves.toBeUndefined();
+  });
+
+  it('imports a bundle staged in artifact storage without a heap Blob', async () => {
+    // The pack flows stage downloads with downloadToArtifact and install via
+    // importBundleFromArtifact: the compressed bundle is paged out of storage
+    // (readRange) instead of ever becoming a heap Blob to unpack.
+    await putArtifact('dl-stage', 'bundle.tar.gz', new Blob([fixtureGz()]));
+    const region = await importBundleFromArtifact('dl-stage', 'bundle.tar.gz');
+    expect(region.name).toBeTruthy();
+    expect(storage.mount).toHaveBeenCalledTimes(1);
+    // Installed under its own generation id, artifacts written there.
+    expect([...storage.files.keys()].some((k) => k.endsWith('/map.pmtiles'))).toBe(true);
+    for (const id of regionLib.ids) regionLib.remove(id);
   });
 
   it('atomically replaces superseded bundle records after the new pack mounts', async () => {

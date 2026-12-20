@@ -591,9 +591,10 @@ export class PackService {
 
   /**
    * Stream the bundle straight into artifact storage (native socket->file,
-   * web response->OPFS) with no heap Blob. `importBundle` still consumes a
-   * Blob, so today's callers use `download()`; this is the transport for a
-   * future file-backed unpack. Returns bytes stored.
+   * web response->OPFS) with no heap Blob. The pack flows stage the download
+   * this way and install via `importBundleFromArtifact`, which pages the
+   * staged file back through the streaming unpack. `download()` remains for
+   * callers/tests that genuinely need the bytes in hand. Returns bytes stored.
    */
   async downloadToArtifact(
     id: string,

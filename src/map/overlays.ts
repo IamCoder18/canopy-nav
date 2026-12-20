@@ -15,6 +15,7 @@ import type { TrafficLevel } from '../nav/traffic';
 import type { OsmDataset } from '../osm/engine.worker';
 import {
   greenToGeoJSON,
+  lineGeometry,
   lineToGeoJSON,
   pointsToGeoJSON,
   roadsToGeoJSON,
@@ -333,7 +334,7 @@ export function alternateRoutesToGeoJSON(
     features.push({
       type: 'Feature',
       properties: { index },
-      geometry: { type: 'LineString', coordinates: coords },
+      geometry: lineGeometry(coords),
     });
   }
   return { type: 'FeatureCollection', features };
@@ -387,7 +388,7 @@ function trafficToGeoJSON(spans: TrafficOverlay[]): GeoJSON.FeatureCollection {
       .map((s) => ({
         type: 'Feature',
         properties: { level: s.level },
-        geometry: { type: 'LineString', coordinates: s.path },
+        geometry: lineGeometry(s.path),
       })),
   };
 }

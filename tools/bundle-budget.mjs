@@ -46,8 +46,13 @@ const BUDGET = {
    * hysteresis off-route tracking, metres-based progress and the focus-trap
    * helpers are entry code by construction (guidance runs before any lazy
    * screen loads), measured +0.9 kB gzip.
+   *
+   * 136 -> 138 with the residual fixes: antimeridian-safe geo interpolation
+   * and line splitting, the trace_attributes speed-limit enrichment, and
+   * the offline costing/avoidance guard in the provider layer — all main-
+   * thread route code, measured 137.4 kB gzip.
    */
-  entryJs: 136,
+  entryJs: 138,
   /** Render-blocking CSS on first paint. MapLibre's own CSS is deferred. */
   entryCss: 16,
   /** Everything a cold visit downloads before the map appears. */

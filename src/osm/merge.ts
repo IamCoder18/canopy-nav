@@ -10,7 +10,7 @@
  * This is why merging beats stitching two routes together at a boundary point.
  */
 
-import type { RoadGraph } from './engine.worker';
+import { EDGE_CLASS_UNKNOWN, type RoadGraph } from './engine.worker';
 import type { Region } from './regions';
 
 /** Union-find with path halving. */
@@ -96,6 +96,7 @@ function copyGraph(g: RoadGraph): RoadGraph {
     edgeTo: g.edgeTo.slice(),
     edgeCost: g.edgeCost.slice(),
     edgeFlags: g.edgeFlags.slice(),
+    edgeClass: g.edgeClass ? g.edgeClass.slice() : undefined,
     edgeName: g.edgeName.slice(),
     nodeCount: g.nodeCount,
     regionOf: g.regionOf ? g.regionOf.slice() : undefined,
@@ -184,6 +185,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
   const flatTo: number[] = [];
   const flatCost: number[] = [];
   const flatFlags: number[] = [];
+  const flatClass: number[] = [];
   const flatName: string[] = [];
 
   // `sharedEdges` counts roads present in more than one extract, which is a
@@ -243,6 +245,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
         flatTo.push(to);
         flatCost.push(g.edgeCost[e]);
         flatFlags.push(g.edgeFlags[e]);
+        flatClass.push(g.edgeClass ? g.edgeClass[e] : EDGE_CLASS_UNKNOWN);
         flatName.push(g.edgeName[e]);
         flatRegion.push(ri);
       }
@@ -259,6 +262,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
   const edgeTo = new Int32Array(total);
   const edgeCost = new Float32Array(total);
   const edgeFlags = new Uint8Array(total);
+  const edgeClass = new Uint8Array(total);
   const edgeName = new Array<string>(total);
   const cursor = Uint32Array.from(edgeStart.subarray(0, nodeCount));
 
@@ -268,6 +272,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
     edgeTo[w] = flatTo[k];
     edgeCost[w] = flatCost[k];
     edgeFlags[w] = flatFlags[k];
+    edgeClass[w] = flatClass[k];
     edgeName[w] = flatName[k];
   }
 
@@ -278,6 +283,7 @@ export function mergeRegions(regions: Region[]): MergeReport {
     edgeTo,
     edgeCost,
     edgeFlags,
+    edgeClass,
     edgeName,
     nodeCount,
     regionOf: Int32Array.from(regionOf),
