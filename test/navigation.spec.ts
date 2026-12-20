@@ -37,8 +37,13 @@ describe('off-route detection', () => {
     // one bad fix far off the line
     t = updateTracker(t, ROUTE, [-114.0650, 51.0461], 0, 1000);
     expect(t.state).toBe('suspect');
-    // ... then a good fix clears it
+    // ... then good fixes clear it. Hysteresis: one in-tolerance fix only
+    // decays the suspicion (still suspect, `since` kept); the second
+    // consecutive good fix clears it. A single good fix between bad ones
+    // used to reset the confirmation window outright.
     t = updateTracker(t, ROUTE, ON, 0, 2000);
+    expect(t.state).toBe('suspect');
+    t = updateTracker(t, ROUTE, ON, 0, 3000);
     expect(t.state).toBe('on-route');
     expect(t.since).toBeNull();
   });
@@ -88,9 +93,42 @@ describe('off-route detection', () => {
     t = updateTracker(t, ROUTE, [-114.0650, 51.0600], 0, 9000);
     expect(t.state).toBe('off-route');
     const origin = rerouteOrigin(t, ROUTE);
-    // the origin must lie ON the route, so we never start from the off-line fix
-    const near = ROUTE.some(([x, y]) => Math.abs(x - origin[0]) < 1e-6 && Math.abs(y - origin[1]) < 1e-6);
-    expect(near).toBe(true);
+    // the origin must lie ON the route (40 m ahead of the projection), so we
+    // never start from the off-line fix
+    const onLine = ROUTE.some(([x, y], i) =>
+      i < ROUTE.length - 1 && Math.abs(y - origin[1]) < 1e-6 && origin[0] >= Math.min(x, ROUTE[i + 1][0]) - 1e-9 && origin[0] <= Math.max(x, ROUTE[i + 1][0]) + 1e-9);
+    expect(onLine).toBe(true);
+  });
+
+  it('widens the band by the fix accuracy', () => {
+    // ~55 m off the line: suspect at accuracy 0, tolerated when the fix
+    // itself only claims +/-80 m.
+    const off: [number, number] = [-114.0650, 51.04549];
+    expect(updateTracker(createTracker(), ROUTE, off, 0, 1000).state).toBe('suspect');
+    expect(updateTracker(createTracker(), ROUTE, off, 0, 1000, 80).state).toBe('on-route');
+    expect(offRouteThreshold(0, 80)).toBe(105);
+  });
+
+  it('treats a sustained opposite heading as off-route (wrong way)', () => {
+    // ROUTE runs east. On the line but facing west at speed: suspect, then
+    // confirmed after the window — like a deviation, because the snap maths
+    // cannot tell a wrong-way driver from a right-way one.
+    let t = updateTracker(createTracker(), ROUTE, ON, 10, 1000, 0, 270);
+    expect(t.state).toBe('suspect');
+    t = updateTracker(t, ROUTE, ON, 10, 9000, 0, 270);
+    expect(t.state).toBe('off-route');
+    // Unknown heading never counts against the driver.
+    const ok = updateTracker(createTracker(), ROUTE, ON, 10, 1000, 0, null);
+    expect(ok.state).toBe('on-route');
+    // Stationary, a compass heading is noise: no wrong-way verdict.
+    const still = updateTracker(createTracker(), ROUTE, ON, 0, 1000, 0, 270);
+    expect(still.state).toBe('on-route');
+  });
+
+  it('progressAlong is a metres fraction on uneven geometry', () => {
+    const uneven: [number, number][] = [[0, 0], [0.01, 0], [0.0101, 0], [0.0102, 0]];
+    expect(progressAlong(uneven, 1)).toBeGreaterThan(0.9);
+    expect(progressAlong(uneven, 0)).toBe(0);
   });
 
   it('measures distance ahead for rejoin messaging', () => {
@@ -137,7 +175,7 @@ describe('traffic', () => {
     }));
 
     const r = await routeWithTraffic([0, 0], [0.01, 0], {
-      endpoint: 'https://example.test', offline: false, maxAlternates: 3,
+      endpoint: 'https://example.test', offline: false, maxAlternates: 3, mode: 'now',
     } as any);
 
     // exactly one request, and it asked for alternates

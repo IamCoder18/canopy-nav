@@ -194,19 +194,33 @@ describe('follow glide', () => {
     expect(pxError(w.cam, { center: [0.02, 0.02], bearing: 0, pitch: 55, zoom: 16 })).toBeLessThan(0.5);
   });
 
-  it('picks up a re-target made during the hold', () => {
-    // A pinch changes the look-ahead; the re-solve lands while the hold is
-    // still on and must be what the glide chases after the release.
+  it('a re-target releases the hold and is chased immediately', () => {
+    // A fresh target is an explicit instruction to move (MapView re-solves at
+    // zoomend by re-targeting): it must release any zoom hold so a stale hold
+    // cannot strand the camera. The target made *while* held is therefore
+    // chased from the next frame, not parked until a manual release.
     const w = setup();
     w.glide.retarget({ center: [0.02, 0], bearing: 0, pitch: 0, zoom: 16 });
     w.glide.setHeld(true);
     w.raf.frame();
+    expect(w.jumps).toHaveLength(0);
     const during: GlideTarget = { center: [-0.01, 0.02], bearing: 0, pitch: 0, zoom: 16 };
     w.glide.retarget(during);
     w.raf.frame();
-    w.glide.setHeld(false);
+    expect(w.jumps.length).toBeGreaterThan(0);
     w.raf.runUntilIdle();
     expect(pxError(w.cam, during)).toBeLessThan(0.5);
+  });
+
+  it('clear() also releases the hold', () => {
+    const w = setup();
+    w.glide.retarget({ center: [0.02, 0], bearing: 0, pitch: 0, zoom: 16 });
+    w.glide.setHeld(true);
+    w.glide.clear();
+    // A new target after clear is not held by the forgotten zoom.
+    w.glide.retarget({ center: [0.01, 0], bearing: 0, pitch: 0, zoom: 16 });
+    w.raf.frame();
+    expect(w.jumps.length).toBe(1);
   });
 
   it('sweeps a 90° turn at the rate cap instead of snapping', () => {

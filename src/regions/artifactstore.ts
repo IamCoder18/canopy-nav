@@ -9,8 +9,12 @@ export interface PackFilesPlugin {
     url: string;
     path: string;
     headers?: Record<string, string>;
+    maxBytes?: number;
   }): Promise<{ bytes: number }>;
 }
+
+/** Largest single native range read crossing the bridge. Requests above this are split client-side. */
+export const MAX_RANGE_BYTES = 4 * 1024 * 1024;
 const ranges = registerPlugin<PackFilesPlugin>('PackFiles');
 const native = () => Capacitor.isNativePlatform();
 
@@ -32,11 +36,12 @@ export async function downloadNativeFile(
   name: string,
   url: string,
   headers?: Record<string, string>,
+  maxBytes?: number,
 ): Promise<number | null> {
   if (!native()) return null;
   const p = path(id, name);
   try {
-    const res = await ranges.downloadToFile({ url, path: p, headers });
+    const res = await ranges.downloadToFile({ url, path: p, headers, ...(maxBytes !== undefined ? { maxBytes } : {}) });
     return typeof res?.bytes === 'number' && Number.isFinite(res.bytes) && res.bytes >= 0
       ? res.bytes
       : null;
@@ -75,9 +80,86 @@ export async function putArtifact(id: string, name: string, blob: Blob): Promise
 export async function readRange(id: string, name: string, offset: number, length: number): Promise<ArrayBuffer> {
   const p = path(id, name);
   if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) throw new Error('Invalid artifact range');
-  if (native()) return decode((await ranges.readRange({ path: p, offset, length })).data).buffer as ArrayBuffer;
-  const file = await (await (await dir(id)).getFileHandle(name)).getFile();
-  return file.slice(offset, offset + length).arrayBuffer();
+  if (!native()) {
+    const file = await (await (await dir(id)).getFileHandle(name)).getFile();
+    return file.slice(offset, offset + length).arrayBuffer();
+  }
+  // Split oversized requests at the bridge cap instead of one giant base64
+  // string crossing JS/Java in a single call.
+  if (length <= MAX_RANGE_BYTES) {
+    return decode((await ranges.readRange({ path: p, offset, length })).data).buffer as ArrayBuffer;
+  }
+  const parts: Uint8Array[] = [];
+  for (let at = offset; at < offset + length; at += MAX_RANGE_BYTES) {
+    const chunkLen = Math.min(MAX_RANGE_BYTES, offset + length - at);
+    parts.push(decode((await ranges.readRange({ path: p, offset: at, length: chunkLen })).data));
+    if (parts[parts.length - 1].length < chunkLen) break; // EOF: short read
+  }
+  const out = new Uint8Array(parts.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of parts) { out.set(c, at); at += c.length; }
+  return out.buffer as ArrayBuffer;
+}
+
+/**
+ * Stream a response body straight into OPFS artifact storage, chunk by chunk,
+ * never materialising the payload as a heap Blob. Web only (native callers
+ * use `downloadNativeFile`). Returns bytes written.
+ */
+export async function streamToArtifact(
+  id: string,
+  name: string,
+  body: ReadableStream<Uint8Array>,
+  onProgress?: (bytes: number) => void,
+  maxBytes?: number,
+): Promise<number> {
+  if (native()) throw new Error('streamToArtifact is web-only; use downloadNativeFile on native');
+  path(id, name);
+  const handle = await (await dir(id, true)).getFileHandle(name, { create: true });
+  const writer = await handle.createWritable();
+  const reader = body.getReader();
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (maxBytes !== undefined && total > maxBytes) {
+        throw new Error(`Download exceeds the ${maxBytes}-byte limit`);
+      }
+      await writer.write(value as unknown as BufferSource);
+      onProgress?.(total);
+    }
+    await writer.close();
+  } catch (e) {
+    try { await writer.abort(); } catch { /* already closed */ }
+    try { reader.releaseLock(); } catch { /* noop */ }
+    throw e;
+  }
+  reader.releaseLock();
+  return total;
+}
+
+/**
+ * Download a URL into artifact storage without a heap Blob: native streams
+ * socket->file in Java; web streams response->OPFS. Returns bytes, or null
+ * when the platform path is unavailable (web fetch failed is an error, not null).
+ */
+export async function downloadToArtifact(
+  id: string,
+  name: string,
+  url: string,
+  opts: { headers?: Record<string, string>; maxBytes?: number; signal?: AbortSignal; onProgress?: (bytes: number) => void } = {},
+): Promise<number | null> {
+  if (native()) {
+    const bytes = await downloadNativeFile(id, name, url, opts.headers, opts.maxBytes);
+    if (bytes !== null) opts.onProgress?.(bytes);
+    return bytes;
+  }
+  const res = await fetch(url, { headers: opts.headers, signal: opts.signal });
+  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+  if (!res.body) throw new Error('Download response has no body to stream');
+  return streamToArtifact(id, name, res.body, opts.onProgress, opts.maxBytes);
 }
 export async function getArtifact(id: string, name: string): Promise<Blob> {
   if (!native()) return (await (await dir(id)).getFileHandle(name)).getFile();

@@ -135,7 +135,7 @@ const RESTORE_TEXT = `(() => {
   window.__originals = [];
 })()`;
 
-const browser = await chromium.launch({ args: ['--no-sandbox'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'] });
 
 /**
  * Did we actually reach the navigation screen?

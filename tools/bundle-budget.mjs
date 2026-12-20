@@ -41,8 +41,13 @@ const BUDGET = {
    * the pre-synthesis pass — plus the emotion vocabulary it carries. The
    * synthesizer itself is *not* here: the host, the DSP, the phonemizer and the
    * ONNX Runtime arrive on a dynamic import at navigation start.
+   *
+   * 135 -> 136 with the §20 audit fixes: windowed route placement, accuracy/
+   * hysteresis off-route tracking, metres-based progress and the focus-trap
+   * helpers are entry code by construction (guidance runs before any lazy
+   * screen loads), measured +0.9 kB gzip.
    */
-  entryJs: 135,
+  entryJs: 136,
   /** Render-blocking CSS on first paint. MapLibre's own CSS is deferred. */
   entryCss: 16,
   /** Everything a cold visit downloads before the map appears. */

@@ -158,7 +158,13 @@ public class NavForegroundService extends Service {
         public void onStatusChanged(String provider, int status, Bundle extras) {}
 
         @Override
-        public void onProviderEnabled(String provider) {}
+        public void onProviderEnabled(String provider) {
+            // GPS switched on mid-trip: register now instead of waiting for
+            // the next start command (which may never come while updating).
+            synchronized (SERVICE_LOCK) {
+                if (desiredActive && !stopPending) startLocationUpdates();
+            }
+        }
 
         @Override
         public void onProviderDisabled(String provider) {}
@@ -176,7 +182,13 @@ public class NavForegroundService extends Service {
         }
     }
 
-    public static void start(Context context, String title, String body) {
+    /**
+     * Request the service start. Returns false when the platform refused
+     * (background-start restrictions are API 31+ `IllegalStateException`s,
+     * not just `SecurityException`s) — a crash here takes the whole WebView
+     * down with it, so the refusal is reported to the caller instead.
+     */
+    public static boolean start(Context context, String title, String body) {
         Context app = context.getApplicationContext();
         long seq;
         synchronized (SERVICE_LOCK) {
@@ -192,7 +204,44 @@ public class NavForegroundService extends Service {
         intent.putExtra(EXTRA_TITLE, title);
         intent.putExtra(EXTRA_BODY, body);
         intent.putExtra(EXTRA_SEQ, seq);
-        ContextCompat.startForegroundService(app, intent);
+        try {
+            ContextCompat.startForegroundService(app, intent);
+            return true;
+        } catch (Exception e) {
+            synchronized (SERVICE_LOCK) {
+                desiredActive = false;
+                stopPending = false;
+                isRunning = false;
+                NavStateHolder.updateState("", "", "", false);
+            }
+            NavStateHolder.notifyListeners();
+            return false;
+        }
+    }
+
+    /** True when a start was requested and not stopped since. */
+    public static boolean isDesiredActive() {
+        synchronized (SERVICE_LOCK) {
+            return desiredActive && !stopPending;
+        }
+    }
+
+    /**
+     * Re-drive location registration through an UPDATE start (idempotent):
+     * call after a mid-trip permission grant or GPS enable so updates begin
+     * without waiting for the next guidance change. Safe to call when the
+     * service is not wanted — a no-op then.
+     */
+    public static void refreshLocationRegistration(Context context) {
+        if (!isDesiredActive()) return;
+        Context app = context.getApplicationContext();
+        Intent intent = new Intent(app, NavForegroundService.class);
+        intent.setAction(ACTION_UPDATE);
+        try {
+            ContextCompat.startForegroundService(app, intent);
+        } catch (Exception ignored) {
+            // Background-start refusal: the next regular update/START retries.
+        }
     }
 
     public static void update(Context context, String title, String body) {
@@ -295,7 +344,10 @@ public class NavForegroundService extends Service {
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
-        } catch (SecurityException e) {
+        } catch (RuntimeException e) {
+            // RuntimeException covers ForegroundServiceStartNotAllowedException
+            // (API 31+) and friends: a refused start must stop the service,
+            // not crash it.
             synchronized (SERVICE_LOCK) {
                 isRunning = false;
                 desiredActive = false;
@@ -342,9 +394,11 @@ public class NavForegroundService extends Service {
             isRunning = true;
         }
 
-        if (!ACTION_UPDATE.equals(action)) {
-            startLocationUpdates();
-        }
+        // Always (re)check registration, including on UPDATE: a permission
+        // granted or GPS enabled mid-trip must take effect without a fresh
+        // START. `startLocationUpdates` is a no-op when already registered
+        // or still unpermitted.
+        startLocationUpdates();
         return START_STICKY;
     }
 

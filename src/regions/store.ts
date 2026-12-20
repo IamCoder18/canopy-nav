@@ -410,6 +410,14 @@ export async function removeRegion(id: string): Promise<string | null> {
   } catch (e) {
     problem ??= e instanceof Error ? e.message : String(e);
   }
+  try {
+    // The catalogue download cache (final + part + sidecars) is the region's
+    // bytes too; leaving it would keep hundreds of MB for a deleted region.
+    const { clearCachedRegion } = await import('./download');
+    await clearCachedRegion(id);
+  } catch (e) {
+    problem ??= e instanceof Error ? e.message : String(e);
+  }
   if (service) {
     try {
       const { writeBundleRecord } = await import('./bundlestore');

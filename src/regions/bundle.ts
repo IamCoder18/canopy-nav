@@ -39,7 +39,7 @@ export function validateManifest(value: unknown): BundleManifest {
   const [w,s,e,n] = m.region.bbox;
   if (w < -180 || e > 180 || s < -90 || n > 90 || w > e || s > n || !m.region.counts || !['nodes','ways','routable'].every((k) => Number.isSafeInteger(m.region.counts[k as keyof OsmDataset['counts']]) && m.region.counts[k as keyof OsmDataset['counts']] >= 0)) throw new Error('Invalid bundle region');
   if (!Number.isFinite(Date.parse(m.build.created)) || typeof m.build.valhalla !== 'string' || typeof m.build.packserver !== 'string') throw new Error('Invalid bundle build provenance');
-  if (!Array.isArray(m.inputs) || !m.inputs.length || m.inputs.some((i) => !i || !/^[a-f0-9]{64}$/.test(i.sha256) || typeof i.filename !== 'string' || !Number.isSafeInteger(i.bytes) || i.bytes < 0 || typeof i.sorted !== 'boolean' || typeof i.resorted !== 'boolean')) throw new Error('Invalid bundle input provenance');
+  if (!Array.isArray(m.inputs) || !m.inputs.length || m.inputs.some((i) => !i || !/^[a-f0-9]{64}$/.test(i.sha256) || typeof i.filename !== 'string' || !i.filename.trim() || !Number.isSafeInteger(i.bytes) || i.bytes < 0 || typeof i.sorted !== 'boolean' || typeof i.resorted !== 'boolean')) throw new Error('Invalid bundle input provenance');
   if (!Array.isArray(m.artifacts) || m.artifacts.length < 3 || m.artifacts.length > 4) throw new Error('Bundle must contain routing, search and map artifacts');
   const seen = new Set<string>();
   for (const a of m.artifacts) {
@@ -53,10 +53,16 @@ export function validateManifest(value: unknown): BundleManifest {
   return m;
 }
 /** Canonical key for matching replacement builds to an installed region. */
-export function canonicalRegionKey(m: Pick<BundleManifest, 'region' | 'inputs'>): string {
+export function canonicalRegionKey(
+  m: Pick<BundleManifest, 'region' | 'inputs'> & { build?: BundleManifest['build'] },
+): string {
   const rawName = m.region.name.trim().toLowerCase().replace(/\s+/g, ' ');
   const name = /^bld_/i.test(rawName) ? '' : rawName;
   const inputs = m.inputs.map((i) => i.filename.trim().toLowerCase()).filter(Boolean).sort();
+  // Both components empty would make every such bundle collide on "|".
+  // Fall back to the build id so the key is unique to this build and never
+  // replaces (or is replaced by) a different bundle.
+  if (!name && inputs.length === 0) return `unique|${m.build?.id ?? crypto.randomUUID()}`;
   return `${name}|${inputs.join(',')}`;
 }
 
@@ -281,9 +287,15 @@ export async function importBundle(blob: Blob, onProgress?: (p: BundleProgress) 
   if (new TextDecoder().decode(map.subarray(0,7)) !== 'PMTiles' || map[7] !== 3 || map[99] !== 1) throw new Error('Unsupported map archive');
   const info = { bytes: data.byteLength, tiles, buildId: m.build.id, inputHashes: m.inputs.map((i) => i.sha256) };
   const regionKey = canonicalRegionKey(m);
-  const superseded = (await bundleRecords()).filter(
-    (r) => r.id !== id && (r.regionKey ?? canonicalRegionKey(r.manifest)) === regionKey,
-  );
+  const newCreated = Date.parse(m.build.created);
+  const superseded = (await bundleRecords()).filter((r) => {
+    if (r.id === id || (r.regionKey ?? canonicalRegionKey(r.manifest)) !== regionKey) return false;
+    // Never downgrade: an older-or-equal build does not replace a newer
+    // installed one for the same region/inputs; both stay installed.
+    const oldCreated = Date.parse(r.manifest.build.created);
+    if (Number.isFinite(oldCreated) && Number.isFinite(newCreated) && oldCreated >= newCreated) return false;
+    return true;
+  });
   emit('Saving offline map & pack…', 65);
   await yieldFrame();
   let region: Region;

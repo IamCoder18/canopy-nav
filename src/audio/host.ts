@@ -77,6 +77,10 @@ export class SoundHost implements SpeechEngine {
     this.state = 'loading';
     this.load = this.boot().catch(() => {
       this.state = 'failed';
+      // Clear the cached load promise so a later `start()` retries the boot
+      // instead of reusing a permanently-rejected load. (A later *speak*
+      // still fails fast while `failed`; `start()` is the retry trigger.)
+      this.load = null;
       const held = this.held;
       this.held = null;
       held?.handlers.onError('synthesis-unavailable');
@@ -118,6 +122,17 @@ export class SoundHost implements SpeechEngine {
     // called, by the same contract as a prompt cut off mid-sentence.
     this.held = null;
     this.engine?.cancel();
+    this.sink.stopAll(40);
+  }
+
+  /** Tear down: cancel speech, terminate the synthesis worker, reset so a later `start()` re-boots. */
+  dispose(): void {
+    this.held = null;
+    this.primeHeld = [];
+    this.engine?.dispose();
+    this.engine = null;
+    this.load = null;
+    this.state = 'idle';
     this.sink.stopAll(40);
   }
 

@@ -10,14 +10,22 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { haversine } from '../geo';
 
 export interface Fix {
   /** [lon, lat] */
   pos: [number, number];
   /** metres per second */
   speed: number;
-  /** degrees from north */
-  heading: number;
+  /**
+   * degrees from north, or `null` when the receiver has no heading.
+   *
+   * `null` is not `0`: 0 claims "facing north", and the map drew a north
+   * cone for a receiver that simply never reported a heading. Consumers
+   * that can hide a heading (the puck cone, wrong-way detection) must treat
+   * unknown as unknown.
+   */
+  heading: number | null;
   /** horizontal accuracy in metres */
   accuracy: number;
   /** epoch ms */
@@ -80,7 +88,68 @@ const FALLBACK = NO_FIX_POSITION;
 export const STALE_AFTER_MS = 20_000;
 
 function simulatedFix(): Fix {
-  return { pos: FALLBACK, speed: 0, heading: 0, accuracy: 12, ts: Date.now() };
+  return { pos: FALLBACK, speed: 0, heading: null, accuracy: 12, ts: Date.now() };
+}
+
+/**
+ * Speed/heading normalisation across the two fix sources.
+ *
+ * Browser `coords.speed`/`heading` are frequently `null` (some receivers only
+ * fill them while moving), and treating `null` speed as a real 0 m/s defeated
+ * every speed-scaled judgement downstream — the off-route band collapsed to
+ * its stationary width and the imminent-turn prompt shrank to 20 m at motorway
+ * speed. So:
+ *
+ *  - a present speed is remembered with its timestamp and reused for a few
+ *    seconds when the receiver goes quiet;
+ *  - otherwise speed is *derived* from consecutive positions (haversine / dt),
+ *    smoothed, and guarded against absurd dt/distance.
+ *
+ * Heading passes through as `null` when absent — never invented.
+ */
+interface SpeedState {
+  lastNativeSpeed: { value: number; ts: number } | null;
+  lastPos: { pos: [number, number]; ts: number } | null;
+  derived: number;
+  lastNativeTs: number;
+}
+
+function createSpeedState(): SpeedState {
+  return { lastNativeSpeed: null, lastPos: null, derived: 0, lastNativeTs: 0 };
+}
+
+function withDerivedSpeed(
+  st: SpeedState,
+  pos: [number, number],
+  rawSpeed: number | null,
+  ts: number,
+): number {
+  if (rawSpeed !== null && Number.isFinite(rawSpeed) && rawSpeed >= 0) {
+    st.lastNativeSpeed = { value: rawSpeed, ts };
+    st.derived = rawSpeed;
+    st.lastPos = { pos, ts };
+    return rawSpeed;
+  }
+  // Recent real speed beats derivation: receivers often null the field for a
+  // fix or two while still moving.
+  if (
+    st.lastNativeSpeed
+    && ts - st.lastNativeSpeed.ts >= 0
+    && ts - st.lastNativeSpeed.ts <= 5000
+  ) {
+    st.lastPos = { pos, ts };
+    return st.lastNativeSpeed.value;
+  }
+  const prev = st.lastPos;
+  st.lastPos = { pos, ts };
+  if (!prev) return 0;
+  const dt = (ts - prev.ts) / 1000;
+  if (!(dt > 0.1) || dt > 30) return st.derived;
+  const inst = haversine(prev.pos, pos) / dt;
+  if (!Number.isFinite(inst) || inst > 90) return st.derived;
+  // Smooth: a single derived sample is GPS jitter divided by dt.
+  st.derived = st.derived * 0.5 + inst * 0.5;
+  return st.derived;
 }
 
 /**
@@ -98,6 +167,7 @@ function simulatedFix(): Fix {
  */
 export function watchDevice(onFix: (f: Fix) => void, onError: (e: string) => void): () => void {
   let cancelled = false;
+  const speedState = createSpeedState();
   const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
   const onNativeLocation = (ev: Event) => {
     if (cancelled) return;
@@ -111,12 +181,21 @@ export function watchDevice(onFix: (f: Fix) => void, onError: (e: string) => voi
     }>).detail;
     if (!detail || typeof detail.lat !== 'number' || typeof detail.lon !== 'number') return;
     if (!Number.isFinite(detail.lat) || !Number.isFinite(detail.lon)) return;
+    const ts = typeof detail.ts === 'number' && Number.isFinite(detail.ts) ? detail.ts : Date.now();
+    // The native bridge is the authoritative source on device: stamp it so a
+    // browser fix arriving in the same breath is ignored (see below).
+    speedState.lastNativeTs = Date.now();
+    const pos: [number, number] = [detail.lon, detail.lat];
     onFix({
-      pos: [detail.lon, detail.lat],
-      speed: typeof detail.speed === 'number' && Number.isFinite(detail.speed) ? detail.speed : 0,
-      heading: typeof detail.heading === 'number' && Number.isFinite(detail.heading) ? detail.heading : 0,
+      pos,
+      speed: withDerivedSpeed(
+        speedState, pos,
+        typeof detail.speed === 'number' && Number.isFinite(detail.speed) ? detail.speed : null,
+        ts,
+      ),
+      heading: typeof detail.heading === 'number' && Number.isFinite(detail.heading) ? detail.heading : null,
       accuracy: typeof detail.accuracy === 'number' && Number.isFinite(detail.accuracy) ? detail.accuracy : 0,
-      ts: typeof detail.ts === 'number' && Number.isFinite(detail.ts) ? detail.ts : Date.now(),
+      ts,
     });
   };
 
@@ -149,10 +228,19 @@ export function watchDevice(onFix: (f: Fix) => void, onError: (e: string) => voi
   const watchId = navigator.geolocation.watchPosition(
     (pos) => {
       if (cancelled) return;
+      // Both sources feed the same watch on a native shell, and interleave
+      // freely. When the native bridge delivered within the last 2 s its fix
+      // is fresher and better (it carries heading/speed the WebView often
+      // nulls), so the browser copy of the same position is dropped rather
+      // than flip-flopping the stream — and the prompt thresholds — every fix.
+      if (speedState.lastNativeTs && Date.now() - speedState.lastNativeTs < 2000) return;
+      const p: [number, number] = [pos.coords.longitude, pos.coords.latitude];
       onFix({
-        pos: [pos.coords.longitude, pos.coords.latitude],
-        speed: pos.coords.speed ?? 0,
-        heading: pos.coords.heading ?? 0,
+        pos: p,
+        speed: withDerivedSpeed(speedState, p, pos.coords.speed ?? null, pos.timestamp),
+        heading: typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
+          ? pos.coords.heading
+          : null,
         accuracy: pos.coords.accuracy ?? 0,
         ts: pos.timestamp,
       });

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { DP, R, type as T } from '../theme';
 import type { PlaceSlot, SavedPlace } from '../settings';
-import { focusQuietly } from './focus';
+import { focusQuietly, trapTabKey } from './focus';
 
 export type Units = 'metric' | 'imperial';
 
@@ -100,9 +100,13 @@ export default function OobeFlow({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const finishSkip = onSkip ?? onComplete;
 
+  // Focus the step heading on every step change (and on mount), so a
+  // keyboard/switch user lands on the new step's title rather than on a
+  // control from the step they just left.
   useEffect(() => {
-    focusQuietly(dialogRef.current);
-  }, []);
+    const heading = dialogRef.current?.querySelector<HTMLElement>('h2');
+    focusQuietly(heading ?? dialogRef.current);
+  }, [step]);
 
   const homeLabel = places?.home?.label ?? 'Not set';
   const workLabel = places?.work?.label ?? 'Not set';
@@ -116,6 +120,7 @@ export default function OobeFlow({
         aria-modal="true"
         aria-label="Welcome to Canopy"
         style={cardStyle}
+        onKeyDown={(e) => { trapTabKey(e, e.currentTarget); }}
       >
         <div style={headerRowStyle}>
           <span style={{ ...T.sub2, color: 'var(--ink-tertiary)' }}>

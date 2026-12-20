@@ -31,6 +31,14 @@ import { gmaps, type ResolvedTheme } from '../theme';
 
 export const TILES = 'https://tiles.openfreemap.org/styles/liberty';
 
+/**
+ * Bundled offline glyphs (`public/fonts/…`), substituted by MapLibre with
+ * `{fontstack}`/`{range}` at request time. The two bundled stacks are
+ * `Noto Sans Regular` and `Noto Sans Bold`; the offline label layers name
+ * exactly those, so no network fetch is needed for labels offline.
+ */
+export const BUNDLED_GLYPHS_URL = `${import.meta.env.BASE_URL}fonts/{fontstack}/{range}.pbf`;
+
 export type BasemapMode = 'default' | 'satellite' | 'terrain';
 
 /** Warm night cartography palette. */
@@ -54,6 +62,7 @@ export const NIGHT = {
   motorway: '#7A6132',
   motorwayCasing: '#A9822F',
   link: '#5A4A2E',
+  asphalt: '#2E2A26',
   label: '#A2937D',
   labelHalo: '#171208',
   labelMajor: '#EDE2CC',
@@ -80,6 +89,7 @@ export const DAY = {
   motorway: '#F8A959',
   motorwayCasing: '#D67D3E',
   link: '#FCE8B2',
+  asphalt: '#D8D5CF',
   label: '#3C4043',
   labelHalo: '#FFFFFF',
   labelMajor: '#202124',
@@ -124,7 +134,12 @@ export function remapPaint(layer: LayerDef, theme: ResolvedTheme = 'night'): voi
 
   if ((layer.type === 'fill' || layer.type === 'fill-extrusion') && (/building/.test(fill) || /building/.test(layer.id))) {
     layer.type = 'fill-extrusion';
-    layer.minzoom = 15;
+    // 3D buildings from zoom 14, but never past a layer's own maxzoom: pushing
+    // minzoom to 15 silently killed any layer capped at 14.
+    const existingMin = typeof layer.minzoom === 'number' ? layer.minzoom : 14;
+    let buildingMin = Math.min(existingMin, 14);
+    if (typeof layer.maxzoom === 'number') buildingMin = Math.min(buildingMin, layer.maxzoom);
+    layer.minzoom = buildingMin;
     for (const k of Object.keys(p)) {
       if (k.startsWith('fill-') && !k.startsWith('fill-extrusion-')) delete p[k];
     }
@@ -145,21 +160,36 @@ export function remapPaint(layer: LayerDef, theme: ResolvedTheme = 'night'): voi
       p['background-color'] = pal.land;
       break;
 
-    case 'fill':
-      if (/water|ocean|river|stream/.test(fill)) p['fill-color'] = pal.water;
-      else if (/park|forest|wood|grass|cemetery|golf|scrub|pitch|garden|nature/.test(fill)) {
-        if (/forest|wood/.test(fill)) p['fill-color'] = pal.greenDeep;
-        else if (/park|garden|pitch|golf/.test(fill)) p['fill-color'] = pal.park;
-        else p['fill-color'] = pal.green;
-      } else if (/land|earth|ground|beach|sand/.test(fill)) p['fill-color'] = pal.landAlt;
-      else if (/residential|industrial|commercial|retail|suburb|quarter|neighbourhood/.test(fill))
+    case 'fill': {
+      // Liberty/OpenMapTiles puts wood, grass, parks, aerodromes etc. all in
+      // one `source-layer: 'landcover'`; the *layer id* discriminates
+      // (`landcover_wood`, `landcover_grass`, `aeroway_fill`, …). Keying only
+      // the source-layer painted every one of them landAlt and left aeroways
+      // at the upstream bright fill. `roadKey` (source-layer + id) is the
+      // same discriminator the road branch below already uses.
+      const key = roadKey;
+      if (/aeroway|runway|taxiway|apron/i.test(key)) p['fill-color'] = pal.asphalt;
+      else if (/water|ocean|river|stream/.test(key)) p['fill-color'] = pal.water;
+      else if (/forest|wood/i.test(key)) p['fill-color'] = pal.greenDeep;
+      else if (/park|garden|pitch|golf/i.test(key)) p['fill-color'] = pal.park;
+      else if (/grass|meadow|scrub|heath|wetland|cemetery|nature|recreation/i.test(key)) p['fill-color'] = pal.green;
+      else if (/land|earth|ground|beach|sand|ice|snow/.test(key)) p['fill-color'] = pal.landAlt;
+      else if (/residential|industrial|commercial|retail|suburb|quarter|neighbourhood/.test(key))
         p['fill-color'] = pal.landAlt;
       break;
+    }
 
     case 'line': {
       const isWater = /water|river|stream|canal/i.test(roadKey);
       if (isWater) {
         p['line-color'] = pal.water;
+        break;
+      }
+      // Park/green outlines (e.g. Liberty's `park_outline`, source-layer
+      // `park`) are not roads: without this they fell through to the road
+      // casing colour below.
+      if (/park|forest|wood|grass|garden|pitch|cemetery|nature/i.test(roadKey)) {
+        p['line-color'] = /forest|wood/i.test(roadKey) ? pal.greenDeep : pal.green;
         break;
       }
       // Motorway / trunk keep a warm tan fill with an amber casing, so the road
@@ -210,6 +240,8 @@ export function remapPaint(layer: LayerDef, theme: ResolvedTheme = 'night'): voi
     const isWater = /water|river|stream|canal/i.test(roadKey);
     if (isWater) {
       p['line-color'] = pal.waterDeep;
+    } else if (/park|forest|wood|grass|garden|pitch|cemetery|nature/i.test(roadKey)) {
+      p['line-color'] = /forest|wood/i.test(roadKey) ? pal.greenDeep : pal.green;
     } else if (/(?:motorway|trunk)(?![_-]link)/i.test(roadKey)) {
       p['line-color'] = pal.motorwayCasing;
     } else if (/primary|secondary|major|arterial|trunk[_-]link|motorway[_-]link/i.test(roadKey)) {
@@ -350,8 +382,14 @@ export async function buildStyle(
       bg.paint = { ...(bg.paint ?? {}), 'background-opacity': 0 };
     }
     // Drop opaque land/water/building fills so satellite imagery shows through beneath roads & labels.
+    // Also drop the upstream Natural Earth raster: drawn over the imagery it
+    // would just double-draw a second, blurry basemap.
     const vectorOverlays = layers.filter(
-      (l) => l.type !== 'background' && l.type !== 'fill' && l.type !== 'fill-extrusion',
+      (l) =>
+        l.type !== 'background' &&
+        l.type !== 'fill' &&
+        l.type !== 'fill-extrusion' &&
+        !(l.type === 'raster' && /natural[ _-]?earth/i.test(`${l.id} ${String(l.source ?? '')}`)),
     );
     baseLayers = [
       ...bgLayers,
@@ -436,8 +474,8 @@ export function trafficLayers(): LayerDef[] {
 }
 
 /**
- * The navigation overlays, in draw order: avoid boxes, the route and its
- * casing, the traffic tint, the driven portion, then the markers.
+ * The navigation overlays, in draw order: the route and its casing, the
+ * traffic tint, the driven portion, then the markers.
  *
  * The route is a thick emerald stripe over a darker casing; traffic tints the
  * stripe amber/red rather than replacing it.
@@ -451,22 +489,10 @@ export function trafficLayers(): LayerDef[] {
  */
 export function navOverlays(theme: ResolvedTheme = 'night'): LayerDef[] {
   const pal = palette(theme);
+  // No `canopy-avoid` layers: nothing ever populated that source (the App's
+  // avoidances are routing flags, sent as `avoid: []`), so the layers were a
+  // fake capability that always drew nothing. Removed rather than wired.
   return [
-    {
-      id: 'canopy-avoid-fill',
-      type: 'fill',
-      source: 'canopy-avoid',
-      filter: ['==', '$type', 'Polygon'],
-      paint: { 'fill-color': gmaps.routeTravelled, 'fill-opacity': 0.45 },
-    },
-    {
-      id: 'canopy-avoid-line',
-      type: 'line',
-      source: 'canopy-avoid',
-      filter: ['==', '$type', 'LineString'],
-      paint: { 'line-color': gmaps.routeTravelled, 'line-width': 3, 'line-dasharray': [2, 2] },
-    },
-
     // --- alternative routes (drawn below the primary route) ---
     {
       id: 'canopy-route-alts-casing',
@@ -680,11 +706,15 @@ export function tileOsmOverlay(theme: ResolvedTheme = 'night'): LayerDef[] {
 }
 
 /**
- * Every overlay layer the tile style draws: the shared navigation set plus the
- * imported-extract roads.
+ * Every overlay layer the tile style draws: the imported-extract roads
+ * *under* the shared navigation set.
+ *
+ * Order is paint order in MapLibre: the imported roads must come first, or
+ * `canopy-osm-roads` paints over the route, the puck and the pins — claiming
+ * the road network is on top of the navigation the map exists to show.
  */
 export function overlays(theme: ResolvedTheme = 'night'): LayerDef[] {
-  return [...navOverlays(theme), ...tileOsmOverlay(theme)];
+  return [...tileOsmOverlay(theme), ...navOverlays(theme)];
 }
 
 /**
@@ -734,6 +764,10 @@ function roadClassColourTable(pal: MapPalette): Record<string, string> {
     trunk_link: pal.link,
     primary_link: pal.link,
     secondary_link: pal.link,
+    tertiary_link: pal.link,
+    residential_link: pal.link,
+    living_street_link: pal.link,
+    service_link: pal.link,
     primary: pal.highway,
     secondary: pal.arterial,
   };
@@ -784,6 +818,7 @@ export function offlineStyleSpec(
     },
     {
       id: 'canopy-osm-water', type: 'line', source: 'canopy-osm-water',
+      filter: ['==', ['geometry-type'], 'LineString'],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       // Floored for the same reason as the roads: a river that vanishes below
       // zoom 9 makes a province look like it has no geography.
@@ -835,6 +870,40 @@ export function offlineStyleSpec(
       },
     },
   ];
+
+  // Legacy GeoJSON lakes are Polygons (open waterways stay LineStrings): fill
+  // them, or they render as land-coloured interiors with a blue outline. In
+  // PMTiles mode the dedicated `canopy-water-fill` layer below does this.
+  if (!pmtilesUrl) {
+    baseLayers.splice(2, 0, {
+      id: 'canopy-osm-water-fill', type: 'fill', source: 'canopy-osm-water',
+      filter: ['==', ['geometry-type'], 'Polygon'],
+      paint: { 'fill-color': pal.water },
+    });
+  }
+
+  // Legacy GeoJSON mode (no PMTiles): road names come from `canopy-osm`;
+  // `roadsToGeoJSON` carries the way's `name` when the extract has one.
+  if (options?.glyphsUrl && !pmtilesUrl) {
+    baseLayers.push({
+      id: 'canopy-road-labels-legacy',
+      type: 'symbol',
+      source: 'canopy-osm',
+      minzoom: 12,
+      layout: {
+        'symbol-placement': 'line',
+        'text-field': ['get', 'name'],
+        'text-font': ['Noto Sans Regular'],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 12, 10, 16, 13],
+        'text-optional': true,
+      },
+      paint: {
+        'text-color': pal.label,
+        'text-halo-color': pal.labelHalo,
+        'text-halo-width': 1.2,
+      },
+    });
+  }
 
   const style = {
     version: 8,
@@ -988,7 +1057,6 @@ export function overlaySources(): Record<string, unknown> {
     'canopy-pin': { type: 'geojson', data: EMPTY },
     'canopy-saved': { type: 'geojson', data: EMPTY },
     'canopy-location': { type: 'geojson', data: EMPTY },
-    'canopy-avoid': { type: 'geojson', data: EMPTY },
     'canopy-osm': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
     'canopy-osm-water': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },
     'canopy-osm-green': { type: 'geojson', data: EMPTY, attribution: OSM_ATTRIBUTION },

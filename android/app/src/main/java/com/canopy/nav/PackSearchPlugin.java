@@ -163,6 +163,7 @@ public class PackSearchPlugin extends Plugin {
     public void openIndex(PluginCall call) {
         final String id = call.getString("id", "");
         runAsync(call, () -> {
+            DbEntry entry = null;
             try {
                 File dbFile = resolveDbFile(id);
                 if (!dbFile.isFile()) {
@@ -175,17 +176,21 @@ public class PackSearchPlugin extends Plugin {
                         dbFile.getAbsolutePath(),
                         null,
                         SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.NO_LOCALIZED_COLLATORS);
-                DbEntry entry = new DbEntry(sql);
+                entry = new DbEntry(sql);
                 long count = 0;
                 try (Cursor c = sql.rawQuery("SELECT COUNT(*) FROM places", null)) {
                     if (c.moveToFirst()) count = c.getLong(0);
                 }
                 dbs.put(id, entry);
+                entry = null; // ownership transferred to the registry
                 JSObject res = new JSObject();
                 res.put("ok", true);
                 res.put("entries", count);
                 call.resolve(res);
             } catch (Exception e) {
+                // Close the just-opened DB on the failure path: leaving it
+                // registered nowhere and unclosed leaks the handle per retry.
+                closeEntry(entry);
                 call.reject("Could not open search index", e);
             }
         });

@@ -42,6 +42,9 @@
  */
 
 import { lineLength, type LatLng } from '../geo';
+import { simulatorAllowed } from './simGate';
+
+export { simulatorAllowed };
 import {
   initialState, tick, withFault, progressFraction,
   type Fault, type SimulatorOptions, type SimulatorState,
@@ -234,6 +237,9 @@ export function startSimulator(
   options: SimulatorOptions,
   routeFn?: () => LatLng[],
 ): SimHandle | null {
+  // A debug affordance, gated at the door as well as in the UI: in a
+  // production build the synthetic clock must not even be startable.
+  if (!simulatorAllowed()) return null;
   installPositionSource();
   stopSimulator();
 

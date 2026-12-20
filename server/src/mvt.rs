@@ -32,6 +32,9 @@ pub struct Feature {
     pub name: String,
     pub geom_type: GeomType,
     pub paths: Vec<Vec<[i32; 2]>>,
+    /// Building height in metres (`render_height` tag, uint64). `None` omits
+    /// the tag and the client falls back to its default extrusion height.
+    pub render_height: Option<u64>,
 }
 pub fn geometry(f: &Feature) -> Vec<u8> {
     let mut out = vec![];
@@ -79,14 +82,29 @@ pub fn encode(layers: &BTreeMap<&str, Vec<Feature>>) -> Vec<u8> {
     for (name, features) in layers {
         let mut layer = vec![];
         bytes(1, name.as_bytes(), &mut layer);
-        let mut values = vec![];
+        // Tag values: strings (class/name) and uint64s (render_height) share
+        // one values table, so a feature's tag indices stay aligned.
+        enum Value {
+            Str(String),
+            Uint(u64),
+        }
+        let mut values: Vec<Value> = vec![];
         let mut value_ids = BTreeMap::new();
+        let mut height_ids = BTreeMap::new();
+        let has_height = features.iter().any(|f| f.render_height.is_some());
         for f in features {
             for v in [&f.class, &f.name] {
                 if !value_ids.contains_key(v) {
                     let i = values.len() as u64;
-                    values.push(v.clone());
+                    values.push(Value::Str(v.clone()));
                     value_ids.insert(v.clone(), i);
+                }
+            }
+            if let Some(h) = f.render_height {
+                if !height_ids.contains_key(&h) {
+                    let i = values.len() as u64;
+                    values.push(Value::Uint(h));
+                    height_ids.insert(h, i);
                 }
             }
         }
@@ -99,6 +117,10 @@ pub fn encode(layers: &BTreeMap<&str, Vec<Feature>>) -> Vec<u8> {
                 varint(1, &mut tags);
                 varint(value_ids[&f.name], &mut tags);
             }
+            if let Some(h) = f.render_height {
+                varint(2, &mut tags);
+                varint(height_ids[&h], &mut tags);
+            }
             bytes(2, &tags, &mut feature);
             uint(3, f.geom_type as u64, &mut feature);
             bytes(4, &geometry(f), &mut feature);
@@ -106,9 +128,16 @@ pub fn encode(layers: &BTreeMap<&str, Vec<Feature>>) -> Vec<u8> {
         }
         bytes(3, b"class", &mut layer);
         bytes(3, b"name", &mut layer);
+        if has_height {
+            bytes(3, b"render_height", &mut layer);
+        }
         for value in values {
             let mut v = vec![];
-            bytes(1, value.as_bytes(), &mut v);
+            match value {
+                Value::Str(s) => bytes(1, s.as_bytes(), &mut v),
+                // Tile.Value field 5 is uint64.
+                Value::Uint(n) => uint(5, n, &mut v),
+            }
             bytes(4, &v, &mut layer);
         }
         uint(5, 4096, &mut layer);

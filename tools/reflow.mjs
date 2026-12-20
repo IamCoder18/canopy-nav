@@ -192,7 +192,7 @@ const MEASURE = (pieces) => {
   return { overlaps, offscreen, clipped, scrollable, scrolledOut, count: boxes.length };
 };
 
-const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 
 for (const zoom of [1, 1.75, 2]) {
   const ctx = await browser.newContext({

@@ -452,7 +452,19 @@ async function checkSpace(
   required: number | null,
 ): Promise<void> {
   if (!required || required <= 0) return;
-  const { freeBytes } = await estimateFreeBytes();
+  // Native free space (the filesystem the download actually lands in) wins
+  // over the web storage estimate, which on Android WebView measures a
+  // different quota and can badly overstate the room available.
+  let freeBytes: number | null = null;
+  try {
+    const { getNativeFreeSpace } = await import('./artifactstore');
+    freeBytes = await getNativeFreeSpace();
+  } catch {
+    freeBytes = null;
+  }
+  if (freeBytes === null) {
+    ({ freeBytes } = await estimateFreeBytes());
+  }
   if (freeBytes === null) return;   // cannot tell; do not block the download
   const need = Math.ceil(required / DISK_HEADROOM);
   if (need <= freeBytes) return;
@@ -588,6 +600,15 @@ function totalFromRange(raw: string | null): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+/** Start offset of a `Content-Range: bytes START-END/TOTAL` header, if present. */
+function rangeStart(raw: string | null): number | null {
+  if (!raw) return null;
+  const m = /bytes\s+(\d+)-/i.exec(raw);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
 function httpMessage(entry: CatalogEntry, res: Response): string {
   const status = res.status;
   const what = `the server answered ${status}${res.statusText ? ` ${res.statusText}` : ''}`;
@@ -692,8 +713,10 @@ function retryable(err: DownloadError): boolean {
     case 'http': {
       const status = err.status ?? 0;
       // 408 (request timeout), 429 (rate limited) and anything 5xx are the
-      // server-side blips worth retrying; 404 is not going to change.
-      return status === 408 || status === 429 || status >= 500;
+      // server-side blips worth retrying; 404 is not going to change. 416 is
+      // retried only after the resume state was cleared (see fetchOnce), so
+      // the retry is a fresh full download rather than the same Range again.
+      return status === 408 || status === 416 || status === 429 || status >= 500;
     }
     default:
       return false;
@@ -898,13 +921,18 @@ class PartSink {
     private b: FsBinding,
     private entry: CatalogEntry,
     private readonly path: string,
-  ) {}
+    initialPersisted = 0,
+  ) {
+    // A resumed sink's part file already holds the prefix bytes; starting the
+    // counter at 0 undercounts what is on disk and wedges completion checks.
+    this.persisted = initialPersisted;
+  }
 
-  static async open(entry: CatalogEntry, resume: boolean): Promise<PartSink | null> {
+  static async open(entry: CatalogEntry, resume: boolean, initialPersisted = 0): Promise<PartSink | null> {
     const b = await filesystem();
     if (!b || !resume) return null;
     await ensureDir(b);
-    return new PartSink(b, entry, partPath(entry));
+    return new PartSink(b, entry, partPath(entry), initialPersisted);
   }
 
   /** How many bytes are safely on disk — the prefix a resume may trust. */
@@ -943,6 +971,24 @@ class PartSink {
     await removeQuietly(this.b, metaPath(this.entry));
     this.persisted = 0;
   }
+
+  /**
+   * Promote the part file to its final name by rename — no second whole-file
+   * write. Only when every received byte is provably on disk; returns false
+   * (leaving the caller to fall back to writing the final copy) otherwise.
+   */
+  async promoteTo(dest: string, expectedBytes: number): Promise<boolean> {
+    await this.flush();
+    if (this.failed || this.persisted !== expectedBytes) return false;
+    try {
+      await this.b.fs.rename({ from: this.path, to: dest, directory: this.b.dir });
+    } catch {
+      return false;
+    }
+    await removeQuietly(this.b, metaPath(this.entry));
+    this.persisted = 0;
+    return true;
+  }
 }
 
 /* --------------------------- reading a cached copy ---------------------- */
@@ -955,12 +1001,41 @@ class PartSink {
  * price of resuming across restarts on a device, and it is still cheaper than
  * downloading 900 MB again.
  */
+function cachedSizePath(entry: CatalogEntry | string): string {
+  const id = typeof entry === 'string' ? entry : entry.id;
+  return `${REGION_DIR}/${id}.cached.json`;
+}
+
+/** Recorded size of the finished cache copy, when a sidecar was written. */
+async function recordedCachedSize(b: FsBinding, entry: CatalogEntry): Promise<number | null> {
+  try {
+    const res = await b.fs.readFile({
+      path: cachedSizePath(entry), directory: b.dir, encoding: 'utf8' as FsEncodingValue,
+    });
+    const parsed = JSON.parse(String(res.data)) as { size?: unknown };
+    return typeof parsed.size === 'number' && Number.isFinite(parsed.size) && parsed.size > 0
+      ? parsed.size
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function cachedRegion(entry: CatalogEntry): Promise<DownloadedRegion | null> {
   const b = await filesystem();
   if (!b) return null;
   await ensureDir(b);
   const bytes = await readBinary(b, finalPath(entry));
   if (!bytes || bytes.byteLength === 0) return null;
+  // A truncated/truncated-on-write cache copy still sniffs as OSM at the head;
+  // the recorded size is what catches it. Verified against both the stat size
+  // and the decoded length when a sidecar exists.
+  const recorded = await recordedCachedSize(b, entry);
+  if (recorded !== null) {
+    if (bytes.byteLength !== recorded) return null;
+    const onDisk = await fileSize(b, finalPath(entry));
+    if (onDisk !== null && onDisk !== recorded) return null;
+  }
   const verdict = sniffFormat(bytes.subarray(0, SNIFF_BYTES));
   if (verdict !== 'pbf' && verdict !== 'xml') return null;
   const name = fileNameFor(entry, verdict);
@@ -991,6 +1066,7 @@ export async function clearCachedRegion(entry: CatalogEntry | string): Promise<v
   await removeQuietly(b, `${REGION_DIR}/${id}`);
   await removeQuietly(b, `${REGION_DIR}/${id}.part`);
   await removeQuietly(b, `${REGION_DIR}/${id}.part.json`);
+  await removeQuietly(b, cachedSizePath(id));
 }
 
 /* ------------------------------ the download ---------------------------- */
@@ -1028,6 +1104,8 @@ interface Resume {
    * exist would throw away good bytes and restart from zero every time.
    */
   sinkActive: boolean;
+  /** Whole-file total from the part metadata / last response, when known. */
+  total: number | null;
 }
 
 /** Drop everything past `to` bytes, so memory and disk agree again. */
@@ -1133,7 +1211,7 @@ async function resumeFrom(
   resume: boolean,
 ): Promise<Resume> {
   const state: Resume = {
-    chunks: [], received: 0, validator: null, format: null, persisted: 0, sinkActive: false,
+    chunks: [], received: 0, validator: null, format: null, persisted: 0, sinkActive: false, total: null,
   };
   if (!b || !resume) return state;
   const have = await fileSize(b, partPath(entry));
@@ -1189,6 +1267,7 @@ async function resumeFrom(
   // The verdict carries into the request, so a mid-file attempt does not have to
   // re-sniff bytes it no longer has.
   state.format = verdict;
+  state.total = typeof meta.total === 'number' && Number.isFinite(meta.total) && meta.total > 0 ? meta.total : null;
   return state;
 }
 
@@ -1204,6 +1283,69 @@ async function fetchOnce(
 ): Promise<DownloadedRegion> {
   const signal = opts.signal;
   if (isAbort(signal)) throw aborted(entry, resume.received, null);
+
+  /**
+   * The part file already holds the whole payload (persisted prefix reached
+   * the recorded total): promote it instead of issuing a Range request the
+   * server can only answer 416 to, and instead of re-reading the network.
+   */
+  const finalizeComplete = async (fmt: RegionFormat): Promise<DownloadedRegion> => {
+    reporter.setTotal(resume.total);
+    reporter.report(resume.received);
+    const name = fileNameFor(entry, fmt);
+    const file = new File(resume.chunks, name, {
+      type: fmt === 'xml' ? 'application/xml' : 'application/octet-stream',
+    });
+    const warnings: string[] = [];
+    let path: string | undefined;
+    const sink = resumeOnDisk ? await PartSink.open(entry, true, resume.received) : null;
+    if (keepOnDisk && b) {
+      const dest = `${REGION_DIR}/${entry.id}`;
+      await ensureDir(b);
+      let stored = false;
+      if (sink) stored = await sink.promoteTo(dest, resume.received);
+      if (!stored) {
+        try {
+          await b.fs.writeFile({ path: dest, directory: b.dir, data: file });
+          stored = true;
+        } catch (e) {
+          warnings.push(
+            `${label(entry)} downloaded, and the map is saved — but this copy could not be ` +
+            `kept on the device (${describe(e)}), so a re-download would start again.`,
+          );
+        }
+      }
+      if (stored) {
+        path = dest;
+        try {
+          await b.fs.writeFile({
+            path: cachedSizePath(entry), directory: b.dir,
+            data: JSON.stringify({ size: file.size, format: fmt }),
+            encoding: 'utf8' as FsEncodingValue,
+          });
+        } catch { /* the size sidecar is a check, not a requirement */ }
+      }
+    }
+    if (sink) await sink.complete();
+    resume.persisted = 0;
+    resume.sinkActive = false;
+    return {
+      entry, name, size: file.size, format: fmt, file, source: 'network',
+      totalBytes: resume.total, ...(path ? { path } : {}), warnings,
+    };
+  };
+
+  if (resume.received > 0 && resume.total !== null && resume.received === resume.total) {
+    let fmt = resume.format;
+    if (!fmt && resume.chunks[0]) {
+      const verdict = sniffFormat(resume.chunks[0].subarray(0, SNIFF_BYTES));
+      if (verdict === 'pbf' || verdict === 'xml') fmt = verdict;
+    }
+    if (fmt) return finalizeComplete(fmt);
+    // Unsniffable prefix: drop it and let the retry fetch from byte 0.
+    resume.chunks = []; resume.received = 0; resume.format = null; resume.total = null; resume.persisted = 0;
+    throw networkError(entry, new Error('resumed prefix could not be identified'));
+  }
 
   const headers: Record<string, string> = {};
   if (resume.received > 0) {
@@ -1228,6 +1370,22 @@ async function fetchOnce(
     // nothing else releases it. `checkRegionAvailable` discards on all four of its
     // exits for exactly this reason, justified there by a measurement: opening the
     // regions screen transferred 9,961,472 bytes for a 619,019-byte file.
+    if (res.status === 416 && resume.received > 0) {
+      // Range Not Satisfiable: the prefix is at (or past) the server's size.
+      // If the sizes line up exactly, the part file is already complete.
+      const serverTotal = totalFromRange(res.headers.get('content-range'));
+      const formatKnown = resume.format;
+      discardBody(res);
+      if (serverTotal !== null && serverTotal === resume.received && formatKnown) {
+        resume.total = serverTotal;
+        return finalizeComplete(formatKnown);
+      }
+      // Otherwise the prefix cannot be trusted against this entity: clear it
+      // so the (retryable) next attempt downloads from byte 0.
+      resume.chunks = []; resume.received = 0; resume.format = null;
+      resume.total = null; resume.persisted = 0;
+      throw new DownloadError('http', httpMessage(entry, res), 416);
+    }
     discardBody(res);
     throw httpError(entry, res);
   }
@@ -1239,18 +1397,38 @@ async function fetchOnce(
 
   // A server that ignores Range answers 200 with the whole file; anything else
   // (206 with a different start, 416) means the prefix is not usable.
+  const requestedFrom = resume.received;
   let continuing = false;
   if (resume.received > 0) {
     continuing = res.status === 206;
+    if (continuing) {
+      const start = rangeStart(res.headers.get('content-range'));
+      if (start !== null && start !== requestedFrom) {
+        // The server resumed at the wrong offset: splicing this slice onto
+        // the prefix would corrupt the file. Clear the resume state (the
+        // retry is a fresh download) and fail this attempt as retryable.
+        discardBody(res);
+        resume.chunks = []; resume.received = 0; resume.format = null;
+        resume.total = null; resume.persisted = 0;
+        throw networkError(entry, new Error(
+          `the server resumed at byte ${start}, expected ${requestedFrom}`,
+        ));
+      }
+    }
     if (!continuing) {
+      // Server ignored Range (200) or refused the validator: the body is a
+      // whole new payload, so the old head verdict and total must not carry.
       resume.chunks = [];
       resume.received = 0;
+      resume.format = null;
+      resume.total = null;
     }
   }
 
   const total =
     totalFromRange(res.headers.get('content-range')) ??
     contentLength(res.headers.get('content-length'), resume.received);
+  resume.total = total;
   reporter.setTotal(total);
   reporter.report(resume.received);
 
@@ -1263,7 +1441,7 @@ async function fetchOnce(
   // A part file only exists while there is a sink to write it, and the sink only
   // exists when the device filesystem is in play. `persisted` starts at the
   // resumed prefix length, which is exactly what the previous sink left there.
-  const sink = resumeOnDisk ? await PartSink.open(entry, true) : null;
+  const sink = resumeOnDisk ? await PartSink.open(entry, true, resume.received) : null;
   resume.sinkActive = sink !== null;
   resume.persisted = sink ? resume.received : 0;
   if (sink && b && !continuing) {
@@ -1449,8 +1627,24 @@ async function fetchOnce(
     const dest = `${REGION_DIR}/${entry.id}`;
     try {
       await ensureDir(b);
-      await b.fs.writeFile({ path: dest, directory: b.dir, data: file });
-      path = dest;
+      // Promote the streamed part file by rename when it provably holds the
+      // whole payload; only fall back to re-writing the whole File when the
+      // sink is absent/failed (web, no-body path, disk write errors).
+      let stored = sink ? await sink.promoteTo(dest, received) : false;
+      if (!stored) {
+        await b.fs.writeFile({ path: dest, directory: b.dir, data: file });
+        stored = true;
+      }
+      if (stored) {
+        path = dest;
+        try {
+          await b.fs.writeFile({
+            path: cachedSizePath(entry), directory: b.dir,
+            data: JSON.stringify({ size: file.size, format }),
+            encoding: 'utf8' as FsEncodingValue,
+          });
+        } catch { /* the size sidecar is a check, not a requirement */ }
+      }
     } catch (e) {
       // The download is good even if the offline copy is not, so this is a warning and
       // not a failure. What is lost, precisely: the *resume* copy.

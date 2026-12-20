@@ -26,7 +26,7 @@ describe('a basemap substitution is reported, not silent', () => {
     // Reported on every boot, not only on failure: the caller cannot know the
     // source without being told, and a later switch back to tiles must be
     // reported too or the stale "offline" explanation would persist.
-    expect(mapView).toMatch(/onBasemapRef\.current\?\.\(mode\)/);
+    expect(mapView).toMatch(/onBasemapRef\.current\?\.\(adopted\)/);
   });
 
   it('reports the adopted mode rather than the requested one', () => {
@@ -41,7 +41,7 @@ describe('a basemap substitution is reported, not silent', () => {
     // An abandoned boot must not announce a source the map never adopted, or the
     // status line describes a map that is not on screen.
     const cancelAt = mapView.indexOf('if (cancelled) return;');
-    const reportAt = mapView.indexOf('onBasemapRef.current?.(mode)');
+    const reportAt = mapView.indexOf('onBasemapRef.current?.(adopted)');
     expect(cancelAt).toBeGreaterThan(-1);
     expect(reportAt).toBeGreaterThan(cancelAt);
   });

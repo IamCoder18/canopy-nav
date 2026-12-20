@@ -1,7 +1,7 @@
 import React, { useRef } from 'react';
 import { type as T, ICON } from '../theme';
 import { IconCar, IconClock, IconClose, IconInfo, IconMessage, IconWarning } from '../icons';
-import { focusQuietly } from './focus';
+import { focusQuietly, trapTabKey } from './focus';
 
 const REPORT_KINDS: { kind: string; icon: React.ReactNode; detail: string }[] = [
   { kind: 'Crash', icon: <IconCar size={ICON.secondary} />, detail: 'Collision ahead or on the road' },
@@ -25,6 +25,7 @@ export default function ReportPanel(props: {
       tabIndex={-1}
       aria-modal="true"
       aria-label="Report a problem"
+      onKeyDown={(e) => { trapTabKey(e, e.currentTarget); }}
       ref={(el) => {
         if (el && !sheetHadFocus.current) {
           sheetHadFocus.current = true;

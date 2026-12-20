@@ -54,7 +54,13 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut Vec<Key>) -> Result<T>) -> Result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(e.into()),
     };
+    let before = serde_json::to_vec(&keys)?;
     let result = f(&mut keys)?;
+    if serde_json::to_vec(&keys)? == before {
+        // Nothing changed (e.g. a throttled last_used touch in `verify`):
+        // skip the rewrite + fsync on the request hot path entirely.
+        return Ok(result);
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.as_file()
         .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -81,7 +87,15 @@ pub fn verify(dir: &Path, plaintext: &str) -> Result<Verified> {
             .iter_mut()
             .find(|k| k.hash == wanted && !k.revoked && k.expires.is_none_or(|t| t > Utc::now()))
             .ok_or_else(|| Error::new("unauthorized", "Invalid or expired API key"))?;
-        key.last_used = Some(Utc::now());
+        // Throttle last_used persistence: at most once per hour per key, so
+        // ordinary requests don't rewrite+fsync keys.json every time.
+        let now = Utc::now();
+        if key
+            .last_used
+            .is_none_or(|t| t + chrono::Duration::hours(1) <= now)
+        {
+            key.last_used = Some(now);
+        }
         Ok(Verified {
             id: key.id.clone(),
             name: key.name.clone(),

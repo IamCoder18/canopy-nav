@@ -97,9 +97,12 @@ describe('observeFix — acting', () => {
     expect(r.state.status).toBe('idle');
   });
 
-  it('clears suspicion the moment the driver is back on the line', () => {
+  it('clears suspicion once the driver is back on the line (hysteresis)', () => {
     const off = observeFix(createRerouteState(), ROUTE, FAR_OFF, 0, 1_000);
-    const back = observeFix(off.state, ROUTE, ON, 0, 2_000);
+    // One good fix only decays the suspicion; the second consecutive one clears it.
+    const decaying = observeFix(off.state, ROUTE, ON, 0, 2_000);
+    expect(decaying.state.status).toBe('suspect');
+    const back = observeFix(decaying.state, ROUTE, ON, 0, 3_000);
     expect(back.state.status).toBe('idle');
     expect(back.state.message).toBeNull();
   });

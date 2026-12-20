@@ -70,6 +70,11 @@ export function createFetchVoiceProvider(baseUrl = './tts/kokoro/voices/'): Voic
         return floats;
       })();
       cache.set(id, p);
+      // Never cache a rejection: a transient fetch failure must not make the
+      // voice permanently unavailable for the life of the page.
+      p.catch(() => {
+        if (cache.get(id) === p) cache.delete(id);
+      });
     }
     return p;
   };

@@ -350,6 +350,37 @@ export class RegionLibrary {
     return null;
   }
 
+  /**
+   * Shortest chain of loaded regions from `a` to `b` where consecutive
+   * regions are neighbours (bboxes overlap/touch/`boundaryPoint` non-null),
+   * or null when no such chain exists. BFS because the chain should be the
+   * fewest regions to merge.
+   */
+  private adjacencyPath(a: Region, b: Region): Region[] | null {
+    if (a.id === b.id) return [a];
+    const prev = new Map<string, Region | null>([[a.id, null]]);
+    const queue: Region[] = [a];
+    while (queue.length) {
+      const cur = queue.shift()!;
+      for (const next of this.all) {
+        if (prev.has(next.id)) continue;
+        if (!boundaryPoint(cur, next)) continue;
+        prev.set(next.id, cur);
+        if (next.id === b.id) {
+          const path: Region[] = [];
+          let node: Region | undefined = next;
+          while (node) {
+            path.unshift(node);
+            node = prev.get(node.id) ?? undefined;
+          }
+          return path;
+        }
+        queue.push(next);
+      }
+    }
+    return null;
+  }
+
   /** Regions needed to connect two points, in travel order. */
   plan(from: LatLng, to: LatLng): CrossRegionPlan {
     const a = this.bestFor(from);
@@ -360,16 +391,20 @@ export class RegionLibrary {
     }
 
     if (a && b) {
-      const mid = boundaryPoint(a, b);
-      if (mid) {
-        return {
-          kind: 'cross',
-          legs: [
-            { region: a, from, to: mid },
-            { region: b, from: mid, to },
-          ],
-          order: [a.id, b.id],
-        };
+      // Adjacency path over *loaded* regions: BFS across bboxes that overlap,
+      // touch, or nearly touch (`boundaryPoint` non-null), so a journey like
+      // Calgary -> Toronto bridges through an intermediate region instead of
+      // falling back to the origin region alone (which cannot contain the
+      // destination). A direct adjacency is just the length-2 path.
+      const path = this.adjacencyPath(a, b);
+      if (path && path.length >= 2) {
+        const legs: CrossPlan['legs'] = [];
+        for (let i = 0; i < path.length; i++) {
+          const legFrom = i === 0 ? from : boundaryPoint(path[i - 1], path[i]) ?? from;
+          const legTo = i === path.length - 1 ? to : boundaryPoint(path[i], path[i + 1]) ?? to;
+          legs.push({ region: path[i], from: legFrom, to: legTo });
+        }
+        return { kind: 'cross', legs, order: path.map((r) => r.id) };
       }
     }
 
@@ -415,7 +450,7 @@ export class RegionLibrary {
     if (parts.some((r) => r.pack || !r.dataset.graph)) return { refusal: 'Pack-backed regions use the Valhalla pack union, never a merged legacy graph.' };
     // Keyed on the sorted ids, so the same pair merges once regardless of the
     // order `plan()` happened to hand them over in.
-    const key = parts.map((r) => r.id).sort().join(' ');
+    const key = parts.map((r) => r.id).sort().join('\u0000');
     const hit = this.merges.get(key);
     if (hit) return { report: hit };
 

@@ -280,6 +280,7 @@ fn mvt_commands_round_trip_and_layers_are_v2() {
         name: "Main".into(),
         geom_type: mvt::GeomType::Line,
         paths: vec![vec![[10, 20], [30, 40], [50, 30]]],
+        render_height: None,
     };
     let b = mvt::geometry(&f);
     let mut p = 0;
@@ -302,6 +303,7 @@ fn mvt_commands_round_trip_and_layers_are_v2() {
         name: "Blue Yonder".into(),
         geom_type: mvt::GeomType::Point,
         paths: vec![vec![[100, -50]]],
+        render_height: None,
     };
     let pb = mvt::geometry(&point);
     let mut pp = 0;
@@ -1076,6 +1078,71 @@ fn render_emits_landuse_building_place_poi_and_builds_point_tiles() {
     let b = fs::read(&pmtiles_path).unwrap();
     assert_eq!(&b[..8], b"PMTiles\x03");
 }
+#[test]
+fn render_emits_link_roads_extended_poi_places_and_building_height() {
+    use canopy_packserver::render::road_zoom;
+    // Every *_link class takes its parent road's zoom, keeping its own class
+    // string (the client palette colours each one).
+    assert_eq!(road_zoom("motorway_link"), road_zoom("motorway"));
+    assert_eq!(road_zoom("trunk_link"), road_zoom("trunk"));
+    assert_eq!(road_zoom("primary_link"), road_zoom("primary"));
+    assert_eq!(road_zoom("secondary_link"), road_zoom("secondary"));
+    assert_eq!(road_zoom("tertiary_link"), road_zoom("tertiary"));
+    assert_eq!(road_zoom("residential_link"), road_zoom("residential"));
+
+    let mut d = Data {
+        ways: BTreeMap::new(),
+        nodes: BTreeMap::new(),
+        places: BTreeMap::new(),
+        relations: BTreeMap::new(),
+    };
+    for (id, p) in [
+        (1, [-1.390, 51.506]),
+        (2, [-1.389, 51.506]),
+        (3, [-1.389, 51.507]),
+        (4, [-1.390, 51.507]),
+        (5, [-1.392, 51.505]),
+        (6, [-1.391, 51.505]),
+    ] {
+        d.nodes.insert(id, p);
+    }
+    d.ways.insert(
+        300,
+        Way {
+            id: 300,
+            refs: vec![1, 2, 3, 4, 1],
+            tags: tags(&[("building", "yes"), ("height", "12.5")]),
+        },
+    );
+    d.ways.insert(
+        301,
+        Way {
+            id: 301,
+            refs: vec![5, 6],
+            tags: tags(&[("highway", "motorway_link"), ("name", "Ramp")]),
+        },
+    );
+    d.places.insert(
+        400,
+        ([-1.388, 51.506], tags(&[("place", "hamlet"), ("name", "Tiny")])),
+    );
+    d.places.insert(
+        401,
+        (
+            [-1.388, 51.507],
+            tags(&[("healthcare", "pharmacy"), ("name", "Drugs")]),
+        ),
+    );
+    let features = canopy_packserver::render::features(&d);
+    let bldg = features.iter().find(|f| f.layer == "building").unwrap();
+    assert_eq!(bldg.render_height, Some(12.5));
+    let link = features.iter().find(|f| f.class == "motorway_link").unwrap();
+    assert_eq!(link.layer, "roads");
+    assert_eq!(link.min_zoom, 0);
+    assert!(features.iter().any(|f| f.layer == "place" && f.class == "hamlet"));
+    assert!(features.iter().any(|f| f.layer == "poi" && f.class == "pharmacy"));
+}
+
 #[tokio::test]
 async fn incidents_auth_validation_bbox_ttl_and_capacity() {
     let (_d, s, key) = state();

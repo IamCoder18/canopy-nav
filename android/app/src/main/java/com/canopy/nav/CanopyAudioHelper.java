@@ -41,11 +41,16 @@ public final class CanopyAudioHelper {
                         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build();
-                req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                        .setAudioAttributes(attrs)
-                        .setOnAudioFocusChangeListener(focusListener)
-                        .setWillPauseWhenDucked(false)
-                        .build();
+                AudioFocusRequest.Builder builder =
+                        new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                                .setAudioAttributes(attrs)
+                                .setOnAudioFocusChangeListener(focusListener);
+                // setWillPauseWhenDucked exists only on API 29+; calling it
+                // under an API 26 check is a NoSuchMethodError on API 26-28.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setWillPauseWhenDucked(false);
+                }
+                req = builder.build();
             }
             result = audioManager.requestAudioFocus(req);
             if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -98,10 +103,16 @@ public final class CanopyAudioHelper {
                 List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
                 for (AudioDeviceInfo device : devices) {
                     if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                        // Communication-device selection requires communication
+                        // mode first; selecting the device before setting the
+                        // mode silently fails on some OEM stacks.
+                        audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                        modeInCommunication = true;
                         if (audioManager.setCommunicationDevice(device)) {
-                            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                            modeInCommunication = true;
                             scoActive = true;
+                        } else {
+                            audioManager.setMode(AudioManager.MODE_NORMAL);
+                            modeInCommunication = false;
                         }
                         break;
                     }

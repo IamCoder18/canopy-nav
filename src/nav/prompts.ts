@@ -90,6 +90,12 @@ export interface PromptState {
    * sentence as the first distance refresh at the same band.
    */
   fresh?: boolean;
+  /**
+   * Maneuver identity (route + maneuver index) folded into the voice key, so
+   * the same instruction text on a later maneuver is not deduped against the
+   * first. Optional: absent keeps the legacy instruction-only key.
+   */
+  maneuverKey?: string;
 }
 
 /** Leading distance phrase (e.g. "In 200 meters, ") already baked into a verbal instruction. */
@@ -116,7 +122,7 @@ export function promptFor(state: PromptState): Utterance {
     // 25 meters, turn right" was already said at the previous crossing.
     return {
       text: spoken,
-      key: voiceKey(spoken, 0, state.units),
+      key: voiceKey(spoken, 0, state.units, state.maneuverKey),
       priority: 'assertive',
       emotion: 'urgent',
     };
@@ -124,7 +130,7 @@ export function promptFor(state: PromptState): Utterance {
   const band = announceBand(state.metres, state.units);
   return {
     text: `In ${formatDistance(band, state.units)}, ${spoken}`,
-    key: voiceKey(spoken, band, state.units),
+    key: voiceKey(spoken, band, state.units, state.maneuverKey),
     priority: state.fresh ? 'assertive' : 'polite',
     emotion: state.fresh ? 'neutral' : 'calm',
   };
@@ -147,25 +153,27 @@ export function stepPrompts(state: {
   units: 'metric' | 'imperial';
   rungs: readonly number[];
   speedMps?: number;
+  /** Maneuver identity, passed through to every prompt's voice key. */
+  maneuverKey?: string;
 }): Utterance[] {
-  const { instruction, verbalInstruction, legMeters, units, rungs, speedMps } = state;
+  const { instruction, verbalInstruction, legMeters, units, rungs, speedMps, maneuverKey } = state;
   const threshold = nowThresholdM(speedMps);
   const out: Utterance[] = [];
 
   // What the driver hears when the step becomes the next one: the leg is
   // however long the approach is, and that is what the fresh announcement says.
   const legBand = announceBand(Math.max(legMeters, threshold + 1), units);
-  out.push(promptFor({ instruction, verbalInstruction, metres: legBand, units, speedMps, fresh: true }));
+  out.push(promptFor({ instruction, verbalInstruction, metres: legBand, units, speedMps, maneuverKey, fresh: true }));
 
   // The rungs below it, in descending order of distance — the order they will
   // be crossed. The fresh announcement's own band is excluded: it was just
   // pushed above, and a duplicate is a duplicate even in a cache.
   for (const r of [...rungs].sort((a, b) => b - a)) {
     if (r <= threshold || r >= legBand) continue;
-    out.push(promptFor({ instruction, verbalInstruction, metres: r, units, speedMps }));
+    out.push(promptFor({ instruction, verbalInstruction, metres: r, units, speedMps, maneuverKey }));
   }
 
   // And the turn itself.
-  out.push(promptFor({ instruction, verbalInstruction, metres: 0, units, speedMps }));
+  out.push(promptFor({ instruction, verbalInstruction, metres: 0, units, speedMps, maneuverKey }));
   return out;
 }

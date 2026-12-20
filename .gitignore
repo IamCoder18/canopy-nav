@@ -61,3 +61,8 @@ dist-artifacts/
 # Not source: fetched and hash-pinned by `npm run tts:fetch` (tools/fetch-tts.mjs),
 # copied verbatim into the APK so guidance speaks with the radio off.
 public/tts/
+
+# Bundled map glyphs (Noto Sans ranges for the offline basemap, ~780 KiB).
+# Not source: fetched and hash-pinned by `npm run glyphs:fetch`
+# (tools/fetch-glyphs.mjs), copied verbatim into the APK like public/tts/.
+public/fonts/

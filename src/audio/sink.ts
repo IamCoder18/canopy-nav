@@ -100,8 +100,11 @@ export class WebAudioSink implements SoundSink {
     try {
       const bridge = nativeAudioBridge();
       if (bridge?.requestAudioFocus) {
-        bridge.requestAudioFocus(wantsBluetoothSco());
-        this.focusHeld = true;
+        // The native bridge returns whether focus was actually granted; only
+        // claim it when it was (legacy void bridges return undefined, treated
+        // as granted to preserve the old best-effort behaviour).
+        const granted = bridge.requestAudioFocus(wantsBluetoothSco());
+        this.focusHeld = granted !== false;
       }
     } catch {
       // Native audio focus is best-effort.
@@ -286,7 +289,7 @@ export class WebAudioSink implements SoundSink {
 }
 
 interface CanopyAudioBridge {
-  requestAudioFocus?: (sco: boolean) => void;
+  requestAudioFocus?: (sco: boolean) => boolean | void;
   abandonAudioFocus?: () => void;
 }
 

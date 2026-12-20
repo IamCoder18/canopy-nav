@@ -11,6 +11,10 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { createServer } from 'node:http';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { resolveRequestPath } from '../tools/serve.mjs';
 
 const ROOT = '/srv/app/dist';
@@ -73,6 +77,26 @@ describe('importing the module has no side effects', () => {
     expect(typeof mod.resolveRequestPath).toBe('function');
     // Building a handler must not listen, which is what would hang the suite.
     expect(() => mod.createRequestHandler('/nonexistent-root')).not.toThrow();
+  });
+
+  it('serves .mjs as JavaScript (strict module MIME), not octet-stream', async () => {
+    // Regression: TYPES had no '.mjs', so the ONNX Runtime module fell back to
+    // application/octet-stream and the browser refused it — voice guidance
+    // never loaded on any serve.mjs-served build (probe-verified).
+    const mod = await import('../tools/serve.mjs?mime-check');
+    const root = mkdtempSync(join(tmpdir(), 'canopy-serve-'));
+    writeFileSync(join(root, 'ort.mjs'), 'export {}\n');
+    writeFileSync(join(root, 'index.html'), '<html></html>');
+    const server = createServer(mod.createRequestHandler(root));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const res = await fetch(`http://127.0.0.1:${port}/ort.mjs`);
+      expect(res.headers.get('content-type')).toContain('javascript');
+      expect(await res.text()).toContain('export');
+    } finally {
+      server.close();
+    }
   });
 });
 

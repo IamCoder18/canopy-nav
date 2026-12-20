@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { attachLongPress, LONG_PRESS_MS, type LongPressMap } from '../src/map/longPress';
 import type { LatLng } from '../src/geo';
 
-function createStubMap() {
+function createStubMap(unproject?: (p: { x: number; y: number }) => { lng: number; lat: number }) {
   const listeners = new Map<string, Set<(e: unknown) => void>>();
   const map: LongPressMap = {
     on(type: string, fn: (e: unknown) => void) {
@@ -16,6 +16,7 @@ function createStubMap() {
     off(type: string, fn: (e: unknown) => void) {
       listeners.get(type)?.delete(fn);
     },
+    ...(unproject ? { unproject } : {}),
   };
   const emit = (type: string, event: unknown = {}) => {
     for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
@@ -152,6 +153,34 @@ describe('attachLongPress', () => {
     vi.advanceTimersByTime(LONG_PRESS_MS);
     expect(fired).toEqual([]);
 
+    detach();
+  });
+
+  it('re-projects the pointer at fire time instead of the stale pointer-down lngLat', () => {
+    // Camera moved during the hold: unproject of the *last* pointer point is
+    // the answer, not the lngLat captured at pointer-down.
+    const { map, emit } = createStubMap((p) => ({ lng: p.x / 1000, lat: p.y / 1000 }));
+    const fired: LatLng[] = [];
+    const detach = attachLongPress(map, (p) => fired.push(p));
+    emit('mousedown', { lngLat: { lng: 1, lat: 2 }, point: { x: 100, y: 100 }, originalEvent: { button: 0 } });
+    emit('mousemove', { point: { x: 105, y: 103 } }); // within threshold, camera/jitter moved
+    vi.advanceTimersByTime(LONG_PRESS_MS);
+    expect(fired).toEqual([[0.105, 0.103]]);
+    detach();
+  });
+
+  it('cancels on mouseout and pointercancel', () => {
+    const { map, emit } = createStubMap();
+    const fired: LatLng[] = [];
+    const detach = attachLongPress(map, (p) => fired.push(p));
+    emit('mousedown', { lngLat: { lng: 1, lat: 2 }, point: { x: 10, y: 10 } });
+    emit('mouseout');
+    vi.advanceTimersByTime(LONG_PRESS_MS);
+    expect(fired).toEqual([]);
+    emit('touchstart', { lngLat: { lng: 3, lat: 4 }, point: { x: 10, y: 10 }, points: [{ x: 10, y: 10 }] });
+    emit('pointercancel');
+    vi.advanceTimersByTime(LONG_PRESS_MS);
+    expect(fired).toEqual([]);
     detach();
   });
 

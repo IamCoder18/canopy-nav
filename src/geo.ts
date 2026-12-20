@@ -298,6 +298,55 @@ export function snapAlong(
 }
 
 /**
+ * Like `snapAlong`, but only segments whose along-route range intersects
+ * `[prevAlong - windowM, prevAlong + windowM]` are considered.
+ *
+ * A whole-line snap has no memory: on a route that doubles back, a fix biased
+ * toward a later parallel leg snaps kilometres *forward* in one step (the
+ * monotonic clamp in `nav/progress.ts` only ever guards backwards). Windowing
+ * around the previous placement means a single fix can only move the car by
+ * roughly a window — a teleport to a parallel leg far ahead is then simply
+ * not a candidate, and reads as off-route instead.
+ *
+ * At the route start `prevAlong` is 0 and the window clamps to the first
+ * `windowM` metres, which is where a just-loaded route's car actually is.
+ * Callers that have *no* placement yet (see `placeOnRoute`'s `placed` flag)
+ * should use the whole-line `snapAlong` for that first fix instead.
+ */
+export function snapAlongNear(
+  pt: LatLng,
+  line: LatLng[],
+  prevAlong: number,
+  windowM: number,
+): { along: number; dist: number; point: LatLng; index: number } {
+  if (line.length < 2) {
+    return { along: 0, dist: 0, point: line[0] ?? pt, index: 0 };
+  }
+  const cum = cumulativeDistances(line);
+  const total = cum[cum.length - 1] ?? 0;
+  const centre = Math.max(0, Math.min(total, prevAlong));
+  const lo = Math.max(0, centre - Math.max(0, windowM));
+  const hi = Math.min(total, centre + Math.max(0, windowM));
+  let bestIndex = -1;
+  let bestDist = Infinity;
+  let bestPoint: LatLng = line[0];
+  for (let i = 0; i < line.length - 1; i++) {
+    // Segment [cum[i], cum[i+1]] must intersect the window.
+    if (cum[i + 1] < lo || cum[i] > hi) continue;
+    const [px, py] = projectOnSegment(pt, line[i], line[i + 1]);
+    const d = haversine(pt, [px, py]);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIndex = i;
+      bestPoint = [px, py];
+    }
+  }
+  if (bestIndex < 0) return snapAlong(pt, line);
+  const along = cum[bestIndex] + haversine(line[bestIndex], bestPoint);
+  return { along, dist: bestDist, point: bestPoint, index: bestIndex };
+}
+
+/**
  * Project `p` onto segment `a`–`b`, returning the point and the parameter `t`
  * along the segment (0 at `a`, 1 at `b`, clamped).
  *
@@ -417,7 +466,8 @@ export function pointAtDistance(line: LatLng[], along: number): LatLng {
  * search per probe.
  */
 const cumulativeCache = new WeakMap<LatLng[], number[]>();
-function cumulativeDistances(line: LatLng[]): number[] {
+/** Cumulative metres to each vertex. Exported for leg/progress maths in `nav/`. */
+export function cumulativeDistances(line: LatLng[]): number[] {
   const cached = cumulativeCache.get(line);
   if (cached !== undefined) return cached;
   const cum = new Array<number>(line.length);

@@ -89,9 +89,12 @@ const BIAS_MAX = 2.5;
  * Not policy: the solve is a ratio of two pixel measurements, and a
  * projection that answers with a near-zero span (a point behind the camera's
  * pole say) would otherwise produce a confident zoom of 34. Outside these the
- * measurement is not believed and the current zoom is kept.
+ * measurement is not believed and the current zoom is kept. The bounds are
+ * deliberately wide (5..19): a pinch to a wide motorway view or all the way
+ * into a junction is the driver's, kept as bias, and a narrow clamp would
+ * fight it by snapping the camera back inside [11, 19].
  */
-const ZOOM_MIN = 11;
+const ZOOM_MIN = 5;
 const ZOOM_MAX = 19;
 
 /** How much road the follow camera shows, and how the driver's zoom fits in. */

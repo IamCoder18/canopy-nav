@@ -413,7 +413,7 @@ export function roadsToGeoJSON(ds: OsmDataset, minClassZoom = 0): GeoJSON.Featur
     if (min !== undefined && min > minClassZoom) continue;
     feats.push({
       type: 'Feature',
-      properties: { class: r.class },
+      properties: { class: r.class, ...(r.name ? { name: r.name } : {}) },
       geometry: { type: 'LineString', coordinates: r.pts },
     });
   }
@@ -421,14 +421,23 @@ export function roadsToGeoJSON(ds: OsmDataset, minClassZoom = 0): GeoJSON.Featur
 }
 
 export function waterToGeoJSON(ds: OsmDataset): GeoJSON.FeatureCollection {
-  return {
-    type: 'FeatureCollection',
-    features: ds.water.map((w) => ({
+  const features: GeoJSON.Feature[] = [];
+  for (const w of ds.water) {
+    const ring = w.rings[0];
+    if (!ring || ring.length < 2) continue;
+    // A closed ring is a lake/sea polygon and must be FILLED; emitting it as a
+    // LineString drew hollow outlines with land-coloured interiors. Open
+    // rings are waterways (rivers/canals) and stay lines.
+    const closed = ring.length >= 4 && ring[0]![0] === ring[ring.length - 1]![0] && ring[0]![1] === ring[ring.length - 1]![1];
+    features.push({
       type: 'Feature',
       properties: { class: w.class },
-      geometry: { type: 'LineString', coordinates: w.rings[0] },
-    })),
-  };
+      geometry: closed
+        ? { type: 'Polygon', coordinates: w.rings.filter((r) => r.length >= 4) }
+        : { type: 'LineString', coordinates: ring },
+    });
+  }
+  return { type: 'FeatureCollection', features };
 }
 
 export function greenToGeoJSON(ds: OsmDataset): GeoJSON.FeatureCollection {

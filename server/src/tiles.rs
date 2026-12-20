@@ -14,8 +14,8 @@ pub fn project(p: Point) -> Point {
 fn line(p: &[Point]) -> LineString {
     LineString::from(p.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>())
 }
-const TILE_MARGIN: f64 = 0.08;
-const TILE_MARGIN_PX: i32 = 328; // (0.08 * 4096.0).round()
+const TILE_MARGIN: f64 = 0.16;
+const TILE_MARGIN_PX: i32 = 655; // (0.16 * 4096.0).round()
 
 fn quantize_coord(px: f64, py: f64, x: u32, y: u32, n: f64) -> [i32; 2] {
     [
@@ -155,6 +155,9 @@ pub fn build(features: Vec<Feature>, path: &Path, min: u8, max: u8, bbox: [f64; 
                         name: f.name.clone(),
                         geom_type: f.geom_type,
                         paths,
+                        render_height: f
+                            .render_height
+                            .map(|h| h.round().clamp(0.0, u64::MAX as f64) as u64),
                     });
                 }
             }

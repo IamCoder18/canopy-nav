@@ -275,7 +275,7 @@ describe('the browser-gate figures are checked everywhere they are stated', () =
   });
 
   it('rejects a stale focus count in §6', () => {
-    const { code } = audit(substitute('tools/focus.mjs         297 15 keyboard/focus checks', 'tools/focus.mjs         297 17 keyboard/focus checks'));
+    const { code } = audit(substitute('tools/focus.mjs         304 15 keyboard/focus checks', 'tools/focus.mjs         304 17 keyboard/focus checks'));
     expect(code).toBe(1);
   });
 
@@ -321,8 +321,8 @@ describe('the rest of the audit still objects', () => {
    * `\s{2,4}` and watching this go green.
    */
   it('catches a stale line count in the unindented tools/ rows', () => {
-    const { out, code } = audit(substitute('tools/sw-shellcheck.mjs  99 offline boot', 'tools/sw-shellcheck.mjs  98 offline boot'));
-    expect(out).toMatch(/§6 line count wrong: tools\/sw-shellcheck\.mjs says 98/);
+    const { out, code } = audit(substitute('tools/sw-shellcheck.mjs  100 offline boot', 'tools/sw-shellcheck.mjs  99 offline boot'));
+    expect(out).toMatch(/§6 line count wrong: tools\/sw-shellcheck\.mjs says 99/);
     expect(code).toBe(1);
   });
 

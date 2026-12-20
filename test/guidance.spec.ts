@@ -16,7 +16,7 @@ import {
   inferSteps, bearingBetween, turnKind, signedTurn, summariseTrace,
   STEP_EVERY, TOO_SPARSE, STRAIGHT_DEG, SLIGHT_DEG, SHARP_DEG, UTURN_DEG,
 } from '../src/nav/guidance';
-import type { LatLng } from '../src/geo';
+import { lineLength, type LatLng } from '../src/geo';
 
 /** Straight north for `n` vertices, 10 m apart. */
 function northRun(n: number, lat0 = 55.95, lon0 = -3.19): LatLng[] {
@@ -146,6 +146,22 @@ describe('the inference', () => {
   });
 });
 
+describe('approach distances', () => {
+  it('a step distance is the approach from the previous turn, not the outgoing window', () => {
+    const pts = withBend(STEP_EVERY + 2, 80, STEP_EVERY * 2);
+    const last = pts[pts.length - 1]!;
+    for (let i = 1; i <= STEP_EVERY + 2; i++) {
+      pts.push([last[0] - (i * 0.00009) / Math.cos(55.95 * Math.PI / 180), last[1]]);
+    }
+    const r = inferSteps(pts);
+    expect(r.steps.length).toBeGreaterThanOrEqual(2);
+    const [first, second] = [r.steps[0]!, r.steps[1]!];
+    const approachToSecond = lineLength(pts.slice(first.shapeIndex, second.shapeIndex + 1));
+    expect(second.distanceMeters).toBeCloseTo(approachToSecond, 0);
+    expect(first.distanceMeters).toBeCloseTo(lineLength(pts.slice(0, first.shapeIndex + 1)), 0);
+  });
+});
+
 describe('the trace', () => {
   /**
    * The property §7 gap 6 actually needs.
@@ -193,11 +209,14 @@ describe('the trace', () => {
     expect(kept.length).toBe(r.steps.length);
     expect(kept.map((e) => e.index)).toEqual(r.steps.map((s) => s.shapeIndex));
     expect(kept.map((e) => e.kind)).toEqual(r.steps.map((s) => s.icon));
-    // And the leg lengths agree, so a reader comparing the two lists is comparing like with
-    // like rather than a metres column against a differently-derived one.
-    expect(kept.map((e) => Math.round(e.legMetres))).toEqual(
-      r.steps.map((s) => Math.round(s.distanceMeters)),
-    );
+    // Step distances are *approach* distances (previous turn → this turn);
+    // trace leg lengths remain the outgoing window each entry looked at.
+    // They are different quantities by design now — the trace describes the
+    // window, the step describes the drive to it.
+    for (const step of r.steps) {
+      expect(step.distanceMeters).toBeGreaterThan(0);
+      expect(step.distanceLabel).not.toBe('');
+    }
   });
 
   it('carries the leg length for every entry, kept or not', () => {

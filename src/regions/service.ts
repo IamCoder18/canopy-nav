@@ -364,6 +364,35 @@ export function explainFailure(status: number, body: unknown, retryAfter?: strin
   return action ? (raw ? `${action} The server said: ${raw}` : action) : (raw || `Pack service returned HTTP ${status}`);
 }
 
+/** An AbortSignal that fires on the caller's abort or after `ms`, whichever is first. */
+function timeoutSignal(signal: AbortSignal | undefined, ms: number): { signal: AbortSignal; timedOut: () => boolean; cleanup: () => void } {
+  const ctrl = new AbortController();
+  let didTimeout = false;
+  const onAbort = () => ctrl.abort(signal?.reason);
+  if (signal?.aborted) ctrl.abort(signal.reason);
+  else signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    didTimeout = true;
+    ctrl.abort(new DOMException('Timed out', 'TimeoutError'));
+  }, ms);
+  return {
+    signal: ctrl.signal,
+    timedOut: () => didTimeout,
+    cleanup: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+async function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal?.reason); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, ms);
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
 export class PackService {
   private base: URL;
   // The XHR factory is injectable because `upload()` is XHR-only (see below) and
@@ -492,9 +521,30 @@ export class PackService {
   async status(id: string, signal?: AbortSignal): Promise<BuildStatus> { return (await this.request(`/v1/builds/${this.id(id)}`,{signal})).json(); }
   async poll(id: string, options: { signal?: AbortSignal; onProgress?: (s: BuildStatus) => void; timeoutMs?: number } = {}): Promise<BuildStatus> {
     let delay = 500; const deadline = Date.now() + (options.timeoutMs ?? 3 * 3600_000);
+    let stallStrikes = 0;
     for (;;) {
       options.signal?.throwIfAborted();
-      const status = await this.status(id,options.signal); options.onProgress?.(status);
+      // Per-request deadline via a composed signal: a single hung status
+      // request must not wedge the whole poll behind the overall deadline.
+      const req = timeoutSignal(options.signal, 30_000);
+      let status: BuildStatus;
+      try {
+        status = await this.status(id, req.signal);
+        stallStrikes = 0;
+      } catch (e) {
+        if (req.timedOut() && !options.signal?.aborted) {
+          if (++stallStrikes >= 3 || Date.now() >= deadline) {
+            throw new Error('Pack build status stopped responding; you can retrieve it later using its build id');
+          }
+          await sleepUnlessAborted(delay, options.signal);
+          delay = Math.min(10000, delay * 1.5);
+          continue;
+        }
+        throw e;
+      } finally {
+        req.cleanup();
+      }
+      options.onProgress?.(status);
       if (status.state === 'done') return status;
       if (status.state === 'failed') throw new Error([status.error?.message ?? 'Pack build failed', status.error?.detail].filter(Boolean).join('\n'));
       if (!['queued','running'].includes(status.state)) throw new Error('Invalid build state');
@@ -517,6 +567,9 @@ export class PackService {
     const response = await this.request(`/v1/builds/${this.id(id)}/bundle`, { signal: options.signal });
     if (!response.body) throw new Error('Empty bundle response');
     const estimated = manifest.artifacts.reduce((n, a) => n + a.bytes, 0);
+    const clRaw = response.headers.get('Content-Length');
+    const cl = clRaw !== null ? Number(clRaw) : NaN;
+    const contentLength = Number.isFinite(cl) && cl >= 0 ? cl : null;
     const reader = response.body.getReader(); const parts: ArrayBuffer[] = []; let size = 0;
     const cap = estimated * 1.02 + 2 * 1024 * 1024;
     try {
@@ -530,6 +583,39 @@ export class PackService {
       }
     }
     finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    if (contentLength !== null && size !== contentLength) {
+      throw new Error(`Bundle download was truncated: received ${size} of ${contentLength} bytes.`);
+    }
     return new Blob(parts,{ type: 'application/gzip' });
+  }
+
+  /**
+   * Stream the bundle straight into artifact storage (native socket->file,
+   * web response->OPFS) with no heap Blob. `importBundle` still consumes a
+   * Blob, so today's callers use `download()`; this is the transport for a
+   * future file-backed unpack. Returns bytes stored.
+   */
+  async downloadToArtifact(
+    id: string,
+    destId: string,
+    name = 'bundle.tar.gz',
+    options: { signal?: AbortSignal; onProgress?: (p: DownloadProgress) => void } = {},
+  ): Promise<number> {
+    const manifest = await this.manifest(id, options.signal);
+    await diskGate(manifest);
+    const estimated = manifest.artifacts.reduce((n, a) => n + a.bytes, 0);
+    const { downloadToArtifact } = await import('./artifactstore');
+    const bytes = await downloadToArtifact(destId, name, address(this.base, `/v1/builds/${this.id(id)}/bundle`), {
+      headers: { 'X-API-Key': this.settings.apiKey.trim() },
+      signal: options.signal,
+      maxBytes: estimated > 0 ? Math.ceil(estimated * 1.02) + 2 * 1024 * 1024 : undefined,
+      onProgress: (received) => options.onProgress?.({
+        received,
+        total: estimated > 0 ? estimated : null,
+        fraction: estimated > 0 ? Math.min(1, received / estimated) : null,
+      }),
+    });
+    if (bytes === null) throw new Error('This platform cannot stream the bundle to storage.');
+    return bytes;
   }
 }

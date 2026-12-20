@@ -28,7 +28,7 @@ const VIEWPORTS = [
   { width: 1280, height: 720, n: 'head  ' },
 ];
 
-const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 let bad = 0;
 
 for (const vp of VIEWPORTS) {

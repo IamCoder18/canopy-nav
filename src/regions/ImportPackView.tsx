@@ -159,6 +159,9 @@ export default function ImportPackView(props: {
             }
             if (!res.body) {
               const b = await res.blob();
+              if (total !== null && b.size !== total) {
+                throw new Error(`Pack download was truncated: received ${b.size} of ${total} bytes.`);
+              }
               setInstalling((cur) => (cur ? {
                 ...cur,
                 dl: { received: b.size, total: total ?? b.size, fraction: 1 },
@@ -173,6 +176,9 @@ export default function ImportPackView(props: {
                 const r = await reader.read();
                 if (r.done) break;
                 received += r.value.byteLength;
+                if (total !== null && received > total) {
+                  throw new Error('Pack download exceeded its advertised size; refusing the extra bytes.');
+                }
                 setInstalling((cur) => (cur ? {
                   ...cur,
                   dl: {
@@ -186,6 +192,9 @@ export default function ImportPackView(props: {
             } finally {
               await reader.cancel().catch(() => {});
               reader.releaseLock();
+            }
+            if (total !== null && received !== total) {
+              throw new Error(`Pack download was truncated: received ${received} of ${total} bytes.`);
             }
             return new Blob(parts, { type: 'application/gzip' });
           })()

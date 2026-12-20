@@ -26,7 +26,7 @@ import { maneuverIcon, isMajorManeuver, shieldOf, exitToOf, spokenInstructionOf,
 import {
   describeTraffic, routeWithTraffic, type TrafficLevel,
 } from './nav/traffic';
-import { offRouteThreshold, progressAlong as routeProgress } from './nav/offroute';
+import { offRouteThreshold } from './nav/offroute';
 import {
   observeFix, beginReroute, finishReroute, resetReroute, rerouteBanner,
   createRerouteState, type RerouteState,
@@ -37,11 +37,11 @@ import { inferSteps } from './nav/guidance';
 import { observeChromeHeights } from './nav/chrome';
 import {
   formatDistance, formatDuration, formatClock, lineLength, headingAlong,
-  snapAlong, snapToPolyline, vertexAt, haversineM, type LatLng,
+  snapAlong, snapToPolyline, vertexAt, haversineM, cumulativeDistances, type LatLng,
 } from './geo';
-import { placeOnRoute, startPosition, type RoutePosition } from './nav/progress';
+import { placeOnRoute, startPosition, fractionAlong, type RoutePosition } from './nav/progress';
 import { applyThemeTokens, resolveTheme, type as T, DP, ICON, SEP, type ThemeMode, type ResolvedTheme } from './theme';
-import { useLocation, type LocationMode } from './nav/location';
+import { useLocation, NO_FIX_POSITION, type LocationMode } from './nav/location';
 import {
   readSelection, writeSelection, readUnits, writeUnits,
   readApiKey, writeApiKey, readEndpoint, writeEndpoint,
@@ -50,7 +50,7 @@ import {
   readOobeDone, writeOobeDone,
   readThemeMode, writeThemeMode, readBasemapMode, writeBasemapMode,
   readBluetoothSco, writeBluetoothSco,
-  readSavedLists, savePlaceToList, removePlaceFromList, createSavedList, importSavedPlacesJson,
+  readSavedLists, savePlaceToListChecked, removePlaceFromList, createSavedList, importSavedPlacesJson,
   readPackServers, readActivePackServerId,
   readSearchSettings, writeSearchSettings,
   type PlaceSlot, type SavedPlace, type SavedList, type RecentSearch, type StoredAvoidances, type AudioMode,
@@ -111,7 +111,7 @@ const NavPanel = lazy(() => import('./ui/NavPanel'));
 interface CanopyWindow extends Window {
   CanopyNative?: {
     setKeepScreenOn?: (on: boolean) => void;
-    startNavService?: (title: string, body: string) => void;
+    startNavService?: (title: string, body: string) => boolean;
     updateNavNotification?: (title: string, body: string) => void;
     stopNavService?: () => void;
   };
@@ -407,6 +407,16 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const [mapCmd, setMapCmd] = useState<{ kind: 'zoom-in' | 'zoom-out' | 'north' | 'flat'; nonce: number } | null>(null);
   const mapCmdNonce = useRef(0);
+  /**
+   * Stop the drive simulator, if it is running. Dynamic import: the
+   * simulator is a dev-only affordance and should not weigh down the
+   * production navigation path. Leaving a trip must never leave a synthetic
+   * car driving the position source.
+   */
+  const stopSimulatorIfRunning = useCallback(() => {
+    void import('./nav/simulate').then((m) => { m.stopSimulator(); }).catch(() => undefined);
+  }, []);
+
   const sendMapCmd = useCallback((kind: 'zoom-in' | 'zoom-out' | 'north' | 'flat') => {
     mapCmdNonce.current += 1;
     setMapCmd({ kind, nonce: mapCmdNonce.current });
@@ -513,11 +523,15 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const [placePending, setPlacePending] = useState<PlaceSlot | null>(null);
 
-  const savePlace = useCallback((slot: PlaceSlot, value: SavedPlace | null) => {
+  // Returns success so callers can gate their "saved" toast on it:
+  // `writePlace` reports problems as a string, and toasting success anyway
+  // told the driver a place was saved when storage had refused it.
+  const savePlace = useCallback((slot: PlaceSlot, value: SavedPlace | null): boolean => {
     const problem = writePlace(slot, value);
-    if (problem) { setSettingsNotice(problem); return; }
+    if (problem) { setSettingsNotice(problem); return false; }
     setPlaces(readPlaces());
     setPlacePending(null);
+    return true;
   }, []);
 
   const recordRecent = useCallback((pos: LatLng, label: string) => {
@@ -572,6 +586,15 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   // Real GPS on device, Geolocation API in a browser, simulated as a last resort.
   const { fix, mode: locationMode, error: locationError, stale: fixStale } = useLocation(true);
   const location = fix.pos;
+  // Speed as derived/smoothed in `nav/location.ts` (native speed, else a
+  // position-derived estimate, else the last native speed): this — not the
+  // raw nullable receiver field — drives the off-route band and the
+  // speed-adaptive prompt thresholds.
+  const effectiveSpeed = fix.speed;
+  // True while the position is the no-fix placeholder rather than a fix:
+  // routing or reporting from it would plan a trip from Calgary for everyone.
+  const simulatedPlaceholder = locationMode === 'simulated'
+    && location[0] === NO_FIX_POSITION[0] && location[1] === NO_FIX_POSITION[1];
 
   /* ----------------------- focus and announcement ---------------------- */
 
@@ -596,15 +619,6 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    * and Tab keys continue from the new content rather than from the document.
    */
   const headingRef = useRef<HTMLHeadingElement | null>(null);
-  /**
-   * The element focused before the last screen change, so `Back` returns to it.
-   *
-   * Keyed by screen name rather than held as a single value: returning to the
-   * launcher from Settings should return to the card that was pressed, but
-   * returning to Search from the preview should return to the result list.
-   */
-  const returnFocus = useRef<{ screen: Screen; el: HTMLElement | null } | null>(null);
-
   const clearPin = useCallback(() => {
     pinReqSeq.current += 1;
     setSelectedPin(null);
@@ -616,10 +630,15 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     if (screenRef.current === 'home' && next !== 'home') {
       clearPin();
     }
-    returnFocus.current = {
-      screen: screenRef.current,
-      el: (document.activeElement as HTMLElement | null) ?? null,
-    };
+    // Central reset for the search *modes*: entering home/regions/preview
+    // from anywhere else must not leak a stale placePending/addingStop into
+    // an unrelated flow. Flows that mean them set them *before* `go('search')`
+    // (which is not a clearing target) and consume them in the search screen.
+    if (next === 'home' || next === 'regions' || next === 'preview') {
+      setPlacePending(null);
+      setAddingStop(false);
+    }
+    if (next === 'home') setSearchFrom('home');
     setScreen(next);
   }, [clearPin]);
 
@@ -784,6 +803,9 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     setTraffic({ status: 'probing', secondsSaved: 0, reason: 'Checking the routing provider for traffic data' });
     const res = await routeWithTraffic(ends.from, ends.to, {
       endpoint: target,
+      // 'now' is what makes the provider send `date_time`, without which
+      // there is no live traffic in the answer to label 'live'.
+      mode: 'now',
       units: valhallaUnits,
       headers: serving === 'valhalla-simplerouting' && apiKey
         ? { Authorization: `Bearer ${apiKey}` }
@@ -798,11 +820,25 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       setTraffic({ status: 'unavailable', secondsSaved: 0, reason: describeTraffic(res, true) });
       return;
     }
+    // Adopt the faster route the probe proved — but only before the trip is
+    // under way. Mid-navigation, geometry is replaced by rerouting, never by
+    // a traffic probe; there the verdict is reported without claiming a
+    // selection was made.
+    const faster = Number.isFinite(res.route.summary.time)
+      && (!Number.isFinite(r.summary.time) || res.route.summary.time < r.summary.time);
+    const adopt = faster && screenRef.current !== 'navigating' && res.route !== r;
+    if (adopt) {
+      setSelectedAlt(0);
+      setRoute(res.route);
+      beginRouteProgress(res.route.geometry);
+    }
     setTraffic({
       status: 'ready',
       confidence: res.confidence,
-      secondsSaved: res.secondsSaved,
-      note: res.note ?? describeTraffic(res, true),
+      secondsSaved: adopt ? res.secondsSaved : 0,
+      note: adopt
+        ? (res.note ?? describeTraffic(res, true))
+        : 'Live traffic checked — current route kept',
       reason: '',
     });
   }, [route, routeEnds, online, provenance?.used, endpoint, apiKey, valhallaUnits, origin, location, destination]);
@@ -926,7 +962,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
 
   const incidentCenterKey = mapCenter ? `${mapCenter[0].toFixed(2)},${mapCenter[1].toFixed(2)}` : '';
   const incidentCenterRef = useRef<LatLng | undefined>(mapCenter);
-  incidentCenterRef.current = mapCenter;
+  useEffect(() => { incidentCenterRef.current = mapCenter; }, [mapCenter]);
   useEffect(() => {
     if (!online || !incidentCenterRef.current) return;
     const ctrl = new AbortController();
@@ -1250,13 +1286,21 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     setRouteError(null);
     setRouting(true);
     setDegraded([]);
-    void import('./nav/incidents').then(({ pruneExpiredIncidents }) => {
-      setReports((prev) => pruneExpiredIncidents(prev));
-    });
+    // Reports belong to the trip that produced them: a new route starts
+    // clean (the pack-preview path already cleared them all).
+    setReports([]);
     const costing = opts?.mode ?? travelMode;
     const stops = opts?.stops ?? waypoints;
     const fromObj = opts?.fromOverride !== undefined ? opts.fromOverride : customOrigin;
     const from = fromObj?.pos ?? origin ?? location;
+    // Never route from the simulated/no-fix placeholder: there is no
+    // position to route *from*, and the placeholder is a published constant
+    // (Calgary), not the driver. Awaiting a real fix is the honest answer.
+    if (!opts?.fromOverride && !customOrigin && !origin && simulatedPlaceholder) {
+      setRouting(false);
+      setRouteError('Waiting for your position before routing.');
+      return;
+    }
     const packBacked = regionLib.packsCover(from, dest.pos);
     const requestedPlan = planRoute(selection, { endpoint, apiKey, packBacked });
     const t0 = Date.now();
@@ -1360,7 +1404,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     } finally {
       if (!gate.isStale(token)) setRouting(false);
     }
-  }, [dataset, origin, customOrigin, location, travelMode, waypoints, selection, valhallaUnits, apiKey, endpoint, avoidances, layer, regions.length, resetTraffic, refreshSharedIncidents, go]);
+  }, [dataset, origin, customOrigin, location, travelMode, waypoints, selection, valhallaUnits, apiKey, endpoint, avoidances, layer, regions.length, resetTraffic, refreshSharedIncidents, go, simulatedPlaceholder]);
 
   /* ------------------------- guidance model ----------------------- */
 
@@ -1411,8 +1455,12 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
    */
   const resyncRoutePos = () => {
     if (!activeRoute) return;
-    routePos.current = placeOnRoute(activeRoute.geometry, location, routePos.current, offRouteThreshold(fix.speed));
-    setProgressAlong((prev) => Math.max(prev, routeProgress(activeRoute.geometry, vertexAt(activeRoute.geometry, routePos.current.along))));
+    routePos.current = placeOnRoute(
+      activeRoute.geometry, location, routePos.current,
+      offRouteThreshold(effectiveSpeed, fix.accuracy),
+      Math.max(150, effectiveSpeed * 10),
+    );
+    setProgressAlong((prev) => Math.max(prev, fractionAlong(activeRoute.geometry, routePos.current.along)));
   };
 
   /**
@@ -1437,14 +1485,22 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     const legs = activeRoute.maneuvers;
     const totalM = lineLength(geometry);
 
-    // Which maneuver are we past?
-    const travelled = geometry.slice(0, Math.max(2, Math.floor(progressAlong * (geometry.length - 1)) + 1));
-    const remaining = geometry.slice(Math.max(0, travelled.length - 1));
-    const remainingM = lineLength(remaining);
+    // Progress is a *metres* fraction (`fractionAlong` over
+    // `routePos.along`); every derivation below converts through cumulative
+    // metres, never through vertex counts — the old index-fraction made the
+    // travelled slice, leg selection and remaining distance all depend on
+    // how finely the geometry happened to be tessellated.
+    const cum = cumulativeDistances(geometry);
+    const alongM = progressAlong * totalM;
+    const hereIdx = Math.max(0, Math.min(geometry.length - 1, vertexAt(geometry, alongM)));
+    const travelled = geometry.slice(0, Math.max(2, hereIdx + 1));
+    const here = travelled.length - 1;
+    const remainingM = Math.max(0, totalM - alongM);
 
     let activeIdx = 0;
     for (let i = 0; i < legs.length; i++) {
-      if (progressAlong >= legs[i].begin_shape_index / (geometry.length - 1)) activeIdx = i;
+      const beginIdx = Math.max(0, Math.min(geometry.length - 1, legs[i].begin_shape_index));
+      if (totalM > 0 && alongM >= (cum[beginIdx] ?? 0)) activeIdx = i;
     }
     const active = legs[activeIdx];
     /*
@@ -1469,7 +1525,11 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
      * vertex, which is the honest answer: there are no more turns, there is the
      * rest of the drive.
      */
-    const next = legs.slice(activeIdx + 1).find((m) => m.type !== 4)
+    // The immediate next maneuver, *including* a type-4 leg destination:
+    // skipping it jumped the banner straight to the next leg's first turn
+    // and a waypoint arrival was never surfaced. NavOverlay distinguishes a
+    // waypoint type-4 ("Arriving at stop") from the final one (arrival).
+    const next = legs.slice(activeIdx + 1)[0]
       ?? legs[legs.length - 1]
       ?? active;
 
@@ -1485,16 +1545,13 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
      * never fired at all.
      */
     const distToNext = (() => {
-      // `remaining` begins at the last point already driven, which is where the
-      // driver effectively is.
-      const here = travelled.length - 1;
       // Clamped to the geometry's end: a maneuver index from a malformed response
       // would otherwise silently measure from a point that does not exist.
       const turn = Math.min(
         Math.max(here, next.begin_shape_index),
-        Math.max(here, geometry.length - 1),
+        geometry.length - 1,
       );
-      return lineLength(geometry.slice(here, turn + 1));
+      return Math.max(0, (cum[turn] ?? totalM) - alongM);
     })();
 
     const steps: LegStep[] = legs.map((m) => ({
@@ -1520,7 +1577,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     if (!activeRoute || activeRoute.engine !== 'osm-local' || !dataset) return null;
     const geometry = activeRoute.geometry;
     if (geometry.length < 2) return null;
-    const idx = Math.floor(progressAlong * (geometry.length - 1));
+    const idx = vertexAt(geometry, routePos.current.along);
     const snap = snapToPolyline(location, geometry);
     const totalM = lineLength(geometry);
     /**
@@ -1643,11 +1700,11 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       center: location,
       bearing: headingAlong(activeRoute.geometry, cameraAlong),
       pitch: 55,
-      speed: fix.speed,
+      speed: effectiveSpeed,
       route: activeRoute.geometry,
       along: cameraAlong,
     };
-  }, [navActive, follow, activeRoute, location, fix.speed]);
+  }, [navActive, follow, activeRoute, location, effectiveSpeed]);
 
   /**
    * Advance "already driven" from where the car actually is.
@@ -1693,14 +1750,16 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     // after every settle window and the app requests a new route every 30 s for
     // as long as the driver is stuck. The reroute guard also checks progress
     // (see `madeProgress`); this is the cheaper, earlier signal.
-    const { state, trigger, origin } = fixStale
+    const { state, trigger, origin } = fixStale || simulatedPlaceholder
       ? { state: rerouteState.current, trigger: false, origin: null }
       : observeFix(
           rerouteState.current,
           geometry,
           location,
-          fix.speed,
+          effectiveSpeed,
           Date.now(),
+          fix.accuracy,
+          fix.heading,
         );
     rerouteState.current = state;
     setRerouteNotice(rerouteBanner(state, geometry, units));
@@ -1715,6 +1774,16 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
     const { token, signal } = gate.begin();
     const trip = destination;
 
+    // Drop stops already passed: routing a reroute through every original
+    // waypoint dragged the replacement route backwards to stops behind the
+    // car. A waypoint counts as passed when its place on the *old* route is
+    // behind the car's current along-distance (50 m tolerance for snap noise).
+    const remainingWaypoints = waypoints.filter((w) => {
+      const wpAlong = snapAlong(w.pos, geometry).along;
+      return wpAlong >= routePos.current.along - 50;
+    });
+    if (remainingWaypoints.length !== waypoints.length) setWaypoints(remainingWaypoints);
+
     void (async () => {
       let ok = false;
       let reason: string | undefined;
@@ -1725,7 +1794,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
           {
             from: origin,
             to: trip.pos,
-            waypoints: waypoints.length ? waypoints.map((w) => w.pos) : undefined,
+            waypoints: remainingWaypoints.length ? remainingWaypoints.map((w) => w.pos) : undefined,
             costing: travelMode,
             provider: requestedPlan[0] ?? 'local',
             plan: requestedPlan,
@@ -1751,6 +1820,16 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
         // guidance, steps and ETA all come from the engine that answered.
         setSelectedAlt(0);
         setRoute(outcome.route);
+        // The old route's sentence is meaningless now: cut it rather than
+        // letting it finish over the new guidance.
+        cancelSpeech();
+        {
+          const dg = outcome.degraded.map((d) => `${d.provider}: ${d.reason}`);
+          if (outcome.fellBack && outcome.route.engine === 'osm-local') {
+            dg.push(`${outcome.used}: offline route — no turn-by-turn`);
+          }
+          setDegraded(dg);
+        }
         setProvenance({
           used: outcome.used,
           fellBack: outcome.fellBack,
@@ -1809,7 +1888,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       return;
     }
     const snap = snapToPolyline(location, geometry);
-    if (snap.dist > offRouteThreshold(fix.speed)) {
+    if (snap.dist > offRouteThreshold(effectiveSpeed, fix.accuracy)) {
       positionDrives.current = false;
       return;
     }
@@ -1823,28 +1902,30 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
      * the same monotonic placement is what makes the drawn line, the distance to
      * the next turn and the remaining distance agree with each other.
      */
-    routePos.current = placeOnRoute(geometry, location, routePos.current, offRouteThreshold(fix.speed));
-    setProgressAlong((prev) => Math.max(prev, routeProgress(geometry, vertexAt(geometry, routePos.current.along))));
+    routePos.current = placeOnRoute(
+      geometry, location, routePos.current,
+      offRouteThreshold(effectiveSpeed, fix.accuracy),
+      Math.max(150, effectiveSpeed * 10),
+    );
+    setProgressAlong((prev) => Math.max(prev, fractionAlong(geometry, routePos.current.along)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navActive, activeRoute, location]);
 
   /**
-   * Fallback tick, for when there is no usable position.
+   * Clock tick while navigating.
    *
-   * It stays off while a fix is placing the car on the route: a car waiting at a
-   * junction must not watch its route crawl forward, and a moving one is already
-   * being tracked from its own position.
+   * Progress is *never* advanced by a timer: when no fix is placing the car
+   * (off-route, stale, simulated) the readouts freeze at their last honest
+   * values — the same freeze `remainingM` already had — and arrival can only
+   * come from a real position. The old tick advanced `progressAlong` at
+   * summary-time speed and wrapped `>= 1` back to 0, so a parked car slowly
+   * "drove" its route and then teleported to the start. This tick exists
+   * only so the ETA clock face stays current.
    */
+  const [, setClockTick] = useState(0);
   useEffect(() => {
     if (!navActive || !activeRoute) return;
-    const id = setInterval(() => {
-      if (positionDrives.current) return;
-      setProgressAlong((p) => {
-        const total = activeRoute.summary.time || 1;
-        const next = p + 1 / total;
-        return next >= 1 ? 0 : next;
-      });
-    }, 1000);
+    const id = setInterval(() => setClockTick((n) => n + 1), 1000);
     return () => clearInterval(id);
   }, [navActive, activeRoute]);
 
@@ -1869,6 +1950,7 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
   }, [navActive, activeRoute, guidance, localGuidance, destination?.label, units]);
 
   const navServiceActiveRef = useRef(false);
+  const navServiceWarnedRef = useRef(false);
   useEffect(() => {
     const native = (window as CanopyWindow).CanopyNative;
     if (!navActive || !navNotif) {
@@ -1879,12 +1961,24 @@ const [selection, setSelection] = useState<EngineSelection>(() => {
       return;
     }
     if (!navServiceActiveRef.current) {
+      // The Java bridge returns whether the foreground service actually started
+      // (false = the platform refused, e.g. backgrounded on Android 12+). Only
+      // mark active on success (or on web, where there is no bridge and no
+      // service to run); on refusal warn once and retry on the next update.
+      const started = native?.startNavService?.(navNotif.title, navNotif.body);
+      if (started === false) {
+        if (!navServiceWarnedRef.current) {
+          navServiceWarnedRef.current = true;
+          showToast('Background navigation could not start — keep the app open while driving.');
+        }
+        return;
+      }
       navServiceActiveRef.current = true;
-      native?.startNavService?.(navNotif.title, navNotif.body);
+      navServiceWarnedRef.current = false;
     } else {
       native?.updateNavNotification?.(navNotif.title, navNotif.body);
     }
-  }, [navActive, navNotif]);
+  }, [navActive, navNotif, showToast]);
 
   useEffect(() => () => {
     if (navServiceActiveRef.current) {
@@ -2164,7 +2258,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           localGuidance={localGuidance}
           rerouteNotice={rerouteNotice}
           location={location}
-          speedMps={fix.speed}
+          speedMps={effectiveSpeed}
           progressAlong={progressAlong}
           units={units}
           audioMode={audioMode}
@@ -2176,6 +2270,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           layers={layers}
           layersOpen={layersOpen}
           basemapMode={basemapMode}
+          basemapsOnline={basemap !== 'offline'}
           onPickBasemap={setBasemapMode}
           traffic={traffic}
           trafficOn={layer === 'traffic'}
@@ -2183,6 +2278,13 @@ const banner = rerouteNotice ?? routeError ?? null;
           trafficStale={trafficStale}
           onCycleAudio={() => setAudioMode((m) => nextAudioMode(m))}
           onExit={() => {
+            stopSimulatorIfRunning();
+            setSearchFrom('home');
+            setPlacePending(null);
+            setAddingStop(false);
+            setReportOpen(false);
+            setTripMenuOpen(false);
+            setLayersOpen(false);
             // End of trip: the tilt and the forward view were the trip's. The
             // map is left where the driver last had it — `flat` changes only
             // the angle — because "exit" is not "go to overview".
@@ -2231,6 +2333,13 @@ const banner = rerouteNotice ?? routeError ?? null;
           }}
           reports={reports.length}
           onReport={(kind) => {
+            // A report is pinned at the car's position; from the no-fix
+            // placeholder that position is a published constant in another
+            // city, and posting it would misreport a hazard there.
+            if (simulatedPlaceholder) {
+              showToast('Waiting for your position before reporting.');
+              return;
+            }
             const incidentKind: IncidentKind =
               kind === 'Crash' ? 'crash'
               : kind === 'Hazard' ? 'hazard'
@@ -2327,7 +2436,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           places={places}
           onSetPlace={(slot) => {
             if (!destination) return;
-            savePlace(slot, { pos: destination.pos, label: destination.label });
+            if (!savePlace(slot, { pos: destination.pos, label: destination.label })) return;
             const msg = `Saved "${destination.label}" as ${slot === 'home' ? 'Home' : 'Work'}.`;
             setImportWarn(msg);
             showToast(msg);
@@ -2393,6 +2502,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           layers={layers}
           layersOpen={layersOpen}
           basemapMode={basemapMode}
+          basemapsOnline={basemap !== 'offline'}
           onPickBasemap={setBasemapMode}
           trafficChecking={traffic.status === 'probing'}
           canCheckTraffic={activeRoute?.engine === 'valhalla' && traffic.status !== 'probing'}
@@ -2411,21 +2521,27 @@ const banner = rerouteNotice ?? routeError ?? null;
           }}
           onSetPlace={(slot) => {
             if (!destination) return;
-            savePlace(slot, { pos: destination.pos, label: destination.label });
+            if (!savePlace(slot, { pos: destination.pos, label: destination.label })) return;
             const msg = `Saved "${destination.label}" as ${slot === 'home' ? 'Home' : 'Work'}.`;
             setImportWarn(msg);
             showToast(msg);
           }}
           onClear={() => {
+            stopSimulatorIfRunning();
             setRoute(null);
             setDestination(null);
             setOrigin(null);
             setCustomOrigin(null);
             setWaypoints([]);
             setSelectedAlt(0);
-            void import('./nav/incidents').then(({ pruneExpiredIncidents }) => {
-              setReports((prev) => pruneExpiredIncidents(prev));
-            });
+            setProvenance(null);
+            setDegraded([]);
+            setPlacePending(null);
+            setAddingStop(false);
+            setSearchFrom('home');
+            setReportOpen(false);
+            setTripMenuOpen(false);
+            setReports([]);
             resetTraffic(null);
           }}
           destination={destination}
@@ -2446,10 +2562,14 @@ const banner = rerouteNotice ?? routeError ?? null;
             onSaveToList={(listId) => {
               const pos = selectedPin;
               const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
-              const next = savePlaceToList(listId, { pos, label }, undefined, savedLists);
-              setSavedLists(next);
-              const listName = next.find((l) => l.id === listId)?.name ?? 'list';
-              showToast(`Saved "${label}" to ${listName}.`);
+              const result = savePlaceToListChecked(listId, { pos, label }, undefined, savedLists);
+              setSavedLists(result.lists);
+              if (result.ok) {
+                const listName = result.lists.find((l) => l.id === listId)?.name ?? 'list';
+                showToast(`Saved "${label}" to ${listName}.`);
+              } else {
+                showToast(result.error ?? 'Could not save that place.');
+              }
             }}
             onDirections={() => {
               const pos = selectedPin;
@@ -2480,14 +2600,14 @@ const banner = rerouteNotice ?? routeError ?? null;
             onSaveHome={() => {
               const pos = selectedPin;
               const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
-              savePlace('home', { pos, label });
+              if (!savePlace('home', { pos, label })) return;
               showToast(`Saved "${label}" as Home.`);
               clearPin();
             }}
             onSaveWork={() => {
               const pos = selectedPin;
               const label = pinPlace?.label?.trim() || `${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
-              savePlace('work', { pos, label });
+              if (!savePlace('work', { pos, label })) return;
               showToast(`Saved "${label}" as Work.`);
               clearPin();
             }}
@@ -2577,7 +2697,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           recents={recents}
           onClearRecents={onClearRecents}
           onClearPlace={(slot) => {
-            savePlace(slot, null);
+            if (!savePlace(slot, null)) return;
             showToast(`Cleared ${slot === 'home' ? 'Home' : 'Work'}.`);
           }}
           mapCenter={mapCenter}
@@ -2602,7 +2722,7 @@ const banner = rerouteNotice ?? routeError ?? null;
             }
             if (placePending) {
               const slotName = placePending === 'home' ? 'Home' : 'Work';
-              savePlace(placePending, { pos, label });
+              if (!savePlace(placePending, { pos, label })) return;
               const msg = `Saved "${label}" as ${slotName}.`;
               setImportWarn(msg);
               showToast(msg);
@@ -2733,7 +2853,7 @@ const banner = rerouteNotice ?? routeError ?? null;
           onActivated={() => { setImportError(null); setProgress(null); }}
           onMapFocus={(center, zoom) => setFocus({ center, zoom })}
           onPreviewPackRoute={(next,to,label) => {
-            setDestination({ pos: to,label }); setRoute(next); setRouteError(null); setDegraded([]);
+            setDestination({ pos: to,label }); setRoute(next); setRouteError(null); setDegraded([]); setReports([]);
             setProvenance({ used: 'local-valhalla', fellBack: false, attempts: [{ engine: 'local-valhalla', label: 'Offline Valhalla pack union', online: false, outcome: 'served', reason: null, ms: null }], totalMs: 0,when: Date.now() });
             beginRouteProgress(next.geometry); resetTraffic({ from: location,to }); go('preview'); setFitNonce((n) => n+1);
           }}
@@ -2792,6 +2912,7 @@ interface HomeProps {
   layers: LayerOption[];
   layersOpen: boolean;
   basemapMode: BasemapMode;
+  basemapsOnline?: boolean;
   onPickBasemap: (mode: BasemapMode) => void;
   trafficChecking: boolean;
   canCheckTraffic: boolean;
@@ -2949,6 +3070,7 @@ function HomeScreen(p: HomeProps) {
           options={p.layers}
           onPick={p.onPickLayer}
           basemapMode={p.basemapMode}
+          basemapsOnline={p.basemapsOnline}
           onPickBasemap={p.onPickBasemap}
           onClose={p.onCloseLayers}
           onCheckTraffic={p.onCheckTraffic}
@@ -3143,6 +3265,7 @@ function NavOverlay(props: {
   layers: LayerOption[];
   layersOpen: boolean;
   basemapMode: BasemapMode;
+  basemapsOnline?: boolean;
   onPickBasemap: (mode: BasemapMode) => void;
   traffic: TrafficVerdict;
   trafficOn: boolean;
@@ -3185,6 +3308,17 @@ function NavOverlay(props: {
   const muted = audioMode === 'muted';
   const speedRef = useRef(props.speedMps);
   useEffect(() => { speedRef.current = props.speedMps; }, [props.speedMps]);
+  // Recent average speed (exponentially smoothed), for a speed-based ETA:
+  // remaining distance divided by the pace the car is actually keeping beats
+  // scaling the provider's whole-trip estimate, and unlike the instantaneous
+  // speed it does not collapse at every red light for a single tick.
+  const avgSpeedRef = useRef(0);
+  useEffect(() => {
+    const v = props.speedMps;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      avgSpeedRef.current = avgSpeedRef.current > 0 ? avgSpeedRef.current * 0.7 + v * 0.3 : v;
+    }
+  }, [props.speedMps]);
   const g = props.guidance;
   const lg = props.localGuidance;
 
@@ -3245,11 +3379,32 @@ function NavOverlay(props: {
    * the geometry has run out but the summary still claims kilometres.
    */
   const ARRIVAL_M = 30;
-  const ARRIVED_FRACTION = 0.995;
-  const arriving =
-    props.progressAlong >= ARRIVED_FRACTION || (nextManeuver?.type === 4 && distToTurn <= ARRIVAL_M);
+  // A type-4 maneuver that is not the last one is a waypoint stop, not the
+  // destination: surface it as an arrival-at-stop rather than skipping to
+  // the next leg's instruction (the old `type !== 4` filter did exactly that).
+  const nextManeuverIdx = nextManeuver ? route.maneuvers.indexOf(nextManeuver) : -1;
+  const atWaypointStop = nextManeuver?.type === 4
+    && nextManeuverIdx >= 0
+    && nextManeuverIdx < route.maneuvers.length - 1;
+  const stopSoon = atWaypointStop && distToTurn <= ARRIVAL_M;
+  // Arrival is a *distance* fact (metres left), not a fraction: 99.5% of a
+  // 100 km route is still 500 m out. The progress guard only stops a trivial
+  // sub-30 m route reading as arrived before it has moved at all.
+  const arriving = !atWaypointStop && (
+    (nextManeuver?.type === 4 && distToTurn <= ARRIVAL_M)
+    || (remainingM <= ARRIVAL_M && props.progressAlong >= 0.9)
+  );
 
-  const remainingSec = remainingM > 0 ? (route.summary.time || 0) * (remainingM / Math.max(1, totalLineM)) : 0;
+  // ETA from the pace being kept when there is one; else the provider's
+  // whole-trip time scaled by the fraction left; else unknown (`NaN` →
+  // `formatDuration` prints `—`, never a fabricated "<1 min"/"now").
+  const remainingSec = remainingM <= 0
+    ? 0
+    : avgSpeedRef.current > 1.5
+      ? remainingM / avgSpeedRef.current
+      : Number.isFinite(route.summary.time) && totalLineM > 0
+        ? route.summary.time * (remainingM / totalLineM)
+        : NaN;
 
   // Google Maps dims the instruction once you're within ~30 m.
   const imminent = distToTurn < 40;
@@ -3289,9 +3444,11 @@ function NavOverlay(props: {
    * Hoisted out of the markup because both the visible banner and the spoken
    * announcement need it, and deriving it twice is how they drift.
    */
-  const instructionText = nextManeuver?.instruction
-    ?? localTurn?.title
-    ?? (arriving ? 'Arriving at your destination' : 'Continue');
+  const instructionText = stopSoon
+    ? 'Arriving at stop'
+    : nextManeuver?.instruction
+      ?? localTurn?.title
+      ?? (arriving ? 'Arriving at your destination' : 'Continue');
   const verbalInstruction = nextManeuver
     ? spokenInstructionOf(nextManeuver)
     : localTurn?.verbalInstruction;
@@ -3366,7 +3523,21 @@ function NavOverlay(props: {
    * spoken. Unmounting cancels anything in flight — otherwise leaving the
    * screen mid-sentence leaves the app talking over the home screen.
    */
+  // Maneuver identity for the voice key: the same instruction text later in
+  // the route must not be deduped against its first occurrence.
+  const maneuverKey = (() => {
+    if (g && nextManeuver) {
+      const i = route.maneuvers.indexOf(nextManeuver);
+      return i >= 0 ? `r${route.geometry.length}:${i}` : undefined;
+    }
+    if (lg?.nextStep) {
+      const i = lg.steps.indexOf(lg.nextStep);
+      return i >= 0 ? `l${i}` : undefined;
+    }
+    return undefined;
+  })();
   const lastSaid = useRef<string | null>(null);
+  const spokenNowFor = useRef<string | null>(null);
   useEffect(() => {
     if (audioMode === 'muted' || !voiceAvailable || !instructionText) return;
     const changed = lastSaid.current !== instructionText;
@@ -3379,21 +3550,39 @@ function NavOverlay(props: {
       speedMps: props.speedMps,
       arriving,
       fresh: changed,
+      maneuverKey,
     });
     // In 'alerts' mode, skip calm distance refreshes and routine announcements;
     // speak only imminent turns ('urgent') and arrival ('warm').
     if (audioMode === 'alerts' && u.emotion !== 'urgent' && u.emotion !== 'warm') return;
+    // Once the "now" rung has been spoken for this maneuver, do not speak a
+    // later distance rung for it again. The now-threshold is speed-adaptive,
+    // so slowing down widened the distance band back over the car and the
+    // driver heard "Turn right" then "In 75 metres, turn right" — a flip-flop
+    // the band key alone cannot prevent (each band is a different key).
+    const identity = maneuverKey ?? instructionText;
+    if (u.emotion === 'urgent') {
+      spokenNowFor.current = identity;
+    } else if (spokenNowFor.current === identity) {
+      return;
+    }
     speak(u);
     return () => { /* keep speaking across re-render; cancel only on mute */ };
-  }, [audioMode, voiceAvailable, instructionText, verbalInstruction, laneDist, units, props.speedMps, arriving]);
+  }, [audioMode, voiceAvailable, instructionText, verbalInstruction, laneDist, units, props.speedMps, arriving, maneuverKey]);
 
   const lastRerouteSpoken = useRef<string | null>(null);
   useEffect(() => {
     const notice = props.rerouteNotice;
     if (!notice) { lastRerouteSpoken.current = null; return; }
-    if (audioMode === 'muted' || !voiceAvailable || lastRerouteSpoken.current === notice) return;
-    lastRerouteSpoken.current = notice;
-    speak({ text: notice, key: `reroute:${notice}`, priority: 'assertive', emotion: 'urgent' });
+    if (audioMode === 'muted' || !voiceAvailable) return;
+    // The banner keeps counting down visually, but speech is deduped on the
+    // notice *without* its seconds: the backoff message changes every second
+    // ("retrying in 29 s", "…28 s"), and speaking each change assertively
+    // cancelled real guidance every second of the wait.
+    const spokenKey = notice.replace(/\s*·?\s*retrying in \d+\s*s\b.*$/i, '').trim();
+    if (lastRerouteSpoken.current === spokenKey) return;
+    lastRerouteSpoken.current = spokenKey;
+    speak({ text: notice, key: `reroute:${spokenKey}`, priority: 'assertive', emotion: 'urgent' });
   }, [audioMode, voiceAvailable, props.rerouteNotice]);
 
   /**
@@ -3439,14 +3628,29 @@ function NavOverlay(props: {
     // spent on the turns that are minutes away, which is exactly the turns a
     // driver can still be told about.
     const AHEAD = 5;
-    for (const step of steps.slice(primeStart, primeStart + AHEAD)) {
+    const primeSteps = steps.slice(primeStart, primeStart + AHEAD);
+    for (let k = 0; k < primeSteps.length; k++) {
+      const step = primeSteps[k];
+      const gi = primeStart + k;
+      // Prompts prime with the *approach* distance — previous maneuver (or
+      // route start) to this one — because that is the distance the driver
+      // is at when the step becomes the next one. Valhalla steps carry the
+      // outgoing maneuver length in `distanceMeters`, so for them the
+      // approach is measured here from cumulative shape indices; inferred
+      // steps already carry approach distances.
+      let legMeters = step.distanceMeters;
+      if (g) {
+        const prevShape = gi > 0 ? (steps[gi - 1]?.shapeIndex ?? 0) : 0;
+        legMeters = lineLength(route.geometry.slice(prevShape, step.shapeIndex + 1));
+      }
       for (const u of stepPrompts({
         instruction: step.title,
         verbalInstruction: step.verbalInstruction,
-        legMeters: step.distanceMeters,
+        legMeters,
         units,
         rungs,
         speedMps: speedRef.current,
+        maneuverKey: g ? `r${route.geometry.length}:${gi}` : `l${gi}`,
       })) {
         items.push({ text: u.text, emotion: u.emotion });
       }
@@ -3532,6 +3736,7 @@ function NavOverlay(props: {
    * exists while navigating.
    */
   const [announcementReady, setAnnouncementReady] = useState(false);
+  const [sheetExpanded, setSheetExpanded] = useState(false);
   useEffect(() => {
     const id = requestAnimationFrame(() => setAnnouncementReady(true));
     return () => cancelAnimationFrame(id);
@@ -3857,6 +4062,7 @@ function NavOverlay(props: {
           options={props.layers}
           onPick={props.onPickLayer}
           basemapMode={props.basemapMode}
+          basemapsOnline={props.basemapsOnline}
           onPickBasemap={props.onPickBasemap}
           onClose={props.onCloseLayers}
           onCheckTraffic={props.onCheckTraffic}
@@ -3897,8 +4103,16 @@ function NavOverlay(props: {
         as an app toolbar; every one of those actions still exists, on the lane
         and in the trip options menu, in the places Google Maps puts them.
       */}
-      <div className="nav-bottom">
-        <div className="sheet-grab" aria-hidden="true" />
+      <div className={`nav-bottom${sheetExpanded ? ' expanded' : ''}`}>
+        <button
+          type="button"
+          className="sheet-grab"
+          aria-expanded={sheetExpanded}
+          aria-label={sheetExpanded ? 'Collapse trip details' : 'Expand trip details'}
+          onClick={() => setSheetExpanded((o) => !o)}
+        >
+          <span aria-hidden="true" className="sheet-grab-pill" />
+        </button>
         <button className="sheet-btn" onClick={props.onExit} aria-label="Exit navigation">
           <IconClose size={ICON.primary} />
         </button>
@@ -3911,9 +4125,19 @@ function NavOverlay(props: {
         <div className="sheet-eta">
           <div className="eta-value" style={T.body1m}>{formatDuration(remainingSec)}</div>
           <div className="eta-label" style={T.sub3}>
-            {formatDistance(remainingM, units)} • {formatClock(new Date(Date.now() + remainingSec * 1000))}
+            {formatDistance(remainingM, units)}
+            {Number.isFinite(remainingSec) && remainingM > 0
+              ? ` • ${formatClock(new Date(Date.now() + remainingSec * 1000))}`
+              : ''}
           </div>
         </div>
+        {sheetExpanded && (
+          <div className="sheet-extra" style={T.sub3}>
+            {instructionText}
+            {distToTurn > 0 ? ` · ${formatDistance(distToTurn, units)}` : ''}
+            {remainingM > 0 ? ` · ${formatDistance(remainingM, units)} left` : ''}
+          </div>
+        )}
         <button
           className={`sheet-btn ${props.tripMenuOpen ? 'on' : ''}`}
           onClick={props.onToggleTripMenu}
@@ -4118,7 +4342,7 @@ function SearchScreen(props: {
   // was doing nothing except re-queuing itself, which is exactly the shape that
   // becomes a real bug the moment the body grows a line.
   const consumedRef = useRef(props.onInitialQueryConsumed);
-  consumedRef.current = props.onInitialQueryConsumed;
+  useEffect(() => { consumedRef.current = props.onInitialQueryConsumed; }, [props.onInitialQueryConsumed]);
   const { initialQuery } = props;
 
   /**
@@ -4142,7 +4366,7 @@ function SearchScreen(props: {
    */
   const biasPoint = bias === 'map' ? props.mapCenter ?? props.location : props.location;
   const locationRef = useRef(biasPoint);
-  locationRef.current = biasPoint;
+  useEffect(() => { locationRef.current = biasPoint; }, [biasPoint]);
   const locationKey = `${biasPoint[0].toFixed(3)},${biasPoint[1].toFixed(3)}`;
   useEffect(() => {
     if (initialQuery) {
@@ -4167,6 +4391,10 @@ function SearchScreen(props: {
 
   /** Enter picks the top result, which is what every other map app does. */
   const onSubmitFirstResult = () => {
+    // A stale result list must not be pickable: while a newer query is still
+    // searching (or the box no longer holds the searched term), Enter would
+    // route to the previous query's top hit.
+    if (busy || searchedTerm !== q.trim()) return;
     const top = results[0];
     if (top) props.onPick(top.pos, top.label);
   };

@@ -22,6 +22,7 @@ import {
   applyOverlays,
   accuracyCircleRing,
   alternateRoutesToGeoJSON,
+  headingConeLengthM,
   locationToGeoJSON,
   pinToGeoJSON,
   savedPinsToGeoJSON,
@@ -341,6 +342,53 @@ describe('locationToGeoJSON — directional heading cone', () => {
     expect(locationToGeoJSON(A, null, null).features).toHaveLength(1);
     expect(locationToGeoJSON(A, null, Number.NaN).features).toHaveLength(1);
     expect(locationToGeoJSON(A, null, Number.POSITIVE_INFINITY).features).toHaveLength(1);
+  });
+
+  it('scales the cone with zoom instead of a fixed 30 m', () => {
+    // At lat 60, zoom 16: ~1.2 m/px × 40 px ≈ 48 m. Zoomed out it grows,
+    // zoomed in it shrinks toward the 30 m floor — never a fixed length.
+    const z16 = headingConeLengthM(60, 16, null);
+    const z12 = headingConeLengthM(60, 12, null);
+    const z18 = headingConeLengthM(60, 18, null);
+    expect(z16).toBeGreaterThan(30);
+    expect(z12).toBeGreaterThan(z16);
+    expect(z18).toBeLessThan(z16);
+    expect(z18).toBeGreaterThanOrEqual(30);
+    // A poor fix (large accuracy) raises the floor.
+    expect(headingConeLengthM(60, 18, 80)).toBeGreaterThanOrEqual(80);
+    // No zoom: the old fallback, floored at accuracy.
+    expect(headingConeLengthM(60, undefined, null)).toBe(30);
+    expect(headingConeLengthM(60, undefined, 45)).toBe(45);
+    // And it reaches the geometry: the tip sits ~1.15× the cone length out.
+    const fc = locationToGeoJSON(A, null, 90, 16);
+    const ring = (fc.features.find((f) => f.properties?.role === 'heading')?.geometry as GeoJSON.Polygon).coordinates[0];
+    expect(haversineM(A[0], A[1], ring[2][0], ring[2][1])).toBeGreaterThan(headingConeLengthM(60, 16, null));
+  });
+
+  it('does not cache a source whose setData threw — the next pass retries it', () => {
+    const calls = new Map<string, number>();
+    let failRoute = true;
+    const sources = new Map<string, { setData: (d: unknown) => void }>();
+    for (const id of OVERLAY_IDS) {
+      sources.set(id, {
+        setData: () => {
+          calls.set(id, (calls.get(id) ?? 0) + 1);
+          if (id === 'canopy-route' && failRoute) throw new Error('style mid-swap');
+        },
+      });
+    }
+    const m = { getSource: (id: string) => sources.get(id), getZoom: () => 14 } as unknown as MLMap;
+    applyOverlays(m, props({ route }));
+    expect(calls.get('canopy-route')).toBe(1);
+    // Still failing inputs cached? No: same inputs must be attempted again.
+    applyOverlays(m, props({ route: route.slice() }));
+    expect(calls.get('canopy-route')).toBe(2);
+    failRoute = false;
+    applyOverlays(m, props({ route }));
+    expect(calls.get('canopy-route')).toBe(3);
+    // Now it landed, so unchanged inputs skip again.
+    applyOverlays(m, props({ route: route.slice() }));
+    expect(calls.get('canopy-route')).toBe(3);
   });
 });
 

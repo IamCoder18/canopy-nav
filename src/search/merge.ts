@@ -50,7 +50,10 @@ export function scoreOnlineHit(
   } else if (brandScore != null) {
     base = brandScore - 5;
   } else {
-    base = 480;
+    // Below the weakest real fuzzy name match (scoreName's fuzzy tier starts
+    // at 440 before edits/cost/gaps; a 1-edit single token lands ~380), so
+    // even with maximum importance (+120) the floor cannot beat a real match.
+    base = 240;
   }
   const imp = Math.min(120, (importance ?? 0.25) * 120);
   return base + imp - distanceBias(near, pos);

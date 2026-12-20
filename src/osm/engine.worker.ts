@@ -45,11 +45,13 @@ export interface RoadGraph {
 }
 
 /**
- * Direction permissions for an edge.
+ * Direction permissions for an edge record, relative to that record's own
+ * stored direction (source -> target as stored in the adjacency list).
  *
- * A flag is SET when travel in that direction is ALLOWED. Two-way roads set
- * both; one-way roads set exactly one; motorway_link-style one-way pairs set
- * neither forward nor backward at the way level (they are separate ways).
+ * A flag is SET when travel relative to the record is ALLOWED: F along the
+ * record, B against it. Two-way roads set both on each of their two records;
+ * one-way roads emit only the permitted direction's record, carrying F (and
+ * no B, since the opposite direction is forbidden).
  */
 export const FLAG_ONEWAY_F = 1; // may travel source -> target
 export const FLAG_ONEWAY_B = 2; // may travel target -> source
@@ -65,7 +67,7 @@ export const FLAG_ONEWAY_B = 2; // may travel target -> source
  */
 export type { GazEntry } from '../search/gaz';
 
-export interface RenderLine { class: string; pts: LatLng[] }
+export interface RenderLine { class: string; pts: LatLng[]; name?: string }
 export interface RenderPoly { class: string; rings: LatLng[][] }
 
 export interface OsmDataset {
@@ -143,13 +145,13 @@ function speedOf(tags: Record<string, string>): number {
 
 /* --------------------------- XML parsing -------------------------- */
 
-const ATTR = /([\w:.-]+)\s*=\s*"([^"]*)"/g;
+const ATTR = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
 function parseAttrs(s: string): Record<string, string> {
   const out: Record<string, string> = {};
   ATTR.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = ATTR.exec(s))) out[m[1]] = decodeEntities(m[2]);
+  while ((m = ATTR.exec(s))) out[m[1]] = decodeEntities(m[2] ?? m[3] ?? '');
   return out;
 }
 
@@ -163,6 +165,10 @@ function decodeEntities(s: string): string {
     // into a private-use glyph. `fromCodePoint` throws a RangeError above
     // 0x10FFFF, and OSM in the wild does contain such values, so the range is
     // checked rather than trusted.
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => {
+      const cp = parseInt(h, 16);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '�';
+    })
     .replace(/&#(\d+);/g, (_, d) => {
       const cp = +d;
       return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '�';
@@ -176,7 +182,7 @@ function decodeEntities(s: string): string {
 const NODE_RE = /<node\b([^>]*?)(?:\/>|>([\s\S]*?)<\/node>)/g;
 const WAY_RE = /<way\b([^>]*?)(?:\/>|>([\s\S]*?)<\/way>)/g;
 const TAG_RE = /<tag\b([^>]*?)\/>/g;
-const REF_RE = /<nd\b[^>]*?ref\s*=\s*"(-?\d+)"/g;
+const REF_RE = /<nd\b[^>]*?ref\s*=\s*(?:"(-?\d+)"|'(-?\d+)')/g;
 
 /**
  * Scan one segment of OSM XML into the accumulators.
@@ -198,8 +204,12 @@ function scanSegment(
   NODE_RE.lastIndex = 0;
   while ((n = NODE_RE.exec(segment))) {
     const a = parseAttrs(n[1]);
+    // `+''` is 0 and `+undefined` is NaN, so emptiness must be checked before
+    // coercion: `lat=""` used to become a real coordinate on the equator.
+    if (a.id === undefined || a.id.trim() === '' || a.lat === undefined || a.lat.trim() === '' ||
+        a.lon === undefined || a.lon.trim() === '') continue;
     const id = +a.id;
-    if (id === undefined || isNaN(id)) continue;
+    if (!Number.isFinite(id)) continue;
     // Only keep tags worth carrying (placemarks); drop pure geometry nodes.
     const body = n[2];
     let tags: Record<string, string> | null = null;
@@ -251,7 +261,7 @@ function scanSegment(
     const refs: number[] = [];
     REF_RE.lastIndex = 0;
     let r: RegExpExecArray | null;
-    while ((r = REF_RE.exec(body))) refs.push(+r[1]);
+    while ((r = REF_RE.exec(body))) refs.push(+(r[1] ?? r[2]));
     if (refs.length < 2) continue;
 
     ways.push({ id: +a.id, refs, tags });
@@ -355,13 +365,32 @@ export async function parseOsmXmlStream(
     else if (done) onProgress(0.5);
   };
 
+  // Cap on the unscannable tail. A document whose elements never complete
+  // (truncated download, hostile stream) would otherwise grow `carry` without
+  // bound — the exact whole-file buffering this path exists to avoid. OSM
+  // elements are small; past the cap the malformed chunk is skipped and
+  // scanning resynchronises at the next '<'.
+  const MAX_CARRY = 1024 * 1024;
   for await (const chunk of chunks as AsyncIterable<string>) {
     carry += chunk;
     seen += chunk.length;
-    const cut = elementBoundary(carry);
+    let cut = elementBoundary(carry);
     if (cut > 0) {
       flush(carry.slice(0, cut), false);
       carry = carry.slice(cut);
+      cut = elementBoundary(carry);
+    }
+    while (carry.length > MAX_CARRY && cut <= 0) {
+      const next = carry.indexOf('<', 1);
+      if (next === -1) { carry = ''; break; }
+      flush(carry.slice(0, next), false);
+      carry = carry.slice(next);
+      cut = elementBoundary(carry);
+      if (cut > 0) {
+        flush(carry.slice(0, cut), false);
+        carry = carry.slice(cut);
+        cut = elementBoundary(carry);
+      }
     }
   }
 
@@ -543,8 +572,16 @@ export function buildDataset(
       routableWays++;
       const onewayF = t.oneway === 'yes' || t.oneway === 'true' || t.oneway === '1';
       const onewayB = t.oneway === '-1' || t.oneway === 'reverse';
-      // flags are set when that direction is permitted
-      const flags = onewayF ? FLAG_ONEWAY_F : onewayB ? FLAG_ONEWAY_B : FLAG_ONEWAY_F | FLAG_ONEWAY_B;
+      // Flags are relative to each *record's own* stored direction: F permits
+      // travel along the record (source -> target), B permits the opposite.
+      // A reverse oneway (`oneway=-1`) therefore stores its b->a record with F
+      // — the bit `stepCost` requires to walk an edge forward — not B, which
+      // made every reverse-oneway edge dead in both directions (the record
+      // existed only at b->a, and forward traversal demanded F).
+      const allowF = onewayF || (!onewayF && !onewayB);
+      const allowB = onewayB || (!onewayF && !onewayB);
+      const flagsF = FLAG_ONEWAY_F | (allowB ? FLAG_ONEWAY_B : 0);
+      const flagsB = FLAG_ONEWAY_F | (allowF ? FLAG_ONEWAY_B : 0);
 
       for (const refs of usable) {
         for (let i = 0; i < refs.length - 1; i++) {
@@ -560,10 +597,10 @@ export function buildDataset(
           // what makes it fast on dense networks.
           const isJ = i === 0 || i === refs.length - 2 ||
             isJunction(nodeTags.get(refs[i]) ?? {}) || isJunction(nodeTags.get(refs[i + 1]) ?? {});
-          const meta = { metres, flags, name, speed, turnPenalty: isJ ? 0 : 6 };
+          const base = { metres, name, speed, turnPenalty: isJ ? 0 : 6 };
 
-          if (flags & FLAG_ONEWAY_F) addEdge(a, b, meta);
-          if (flags & FLAG_ONEWAY_B) addEdge(b, a, meta);
+          if (allowF) addEdge(a, b, { ...base, flags: flagsF });
+          if (allowB) addEdge(b, a, { ...base, flags: flagsB });
         }
 
         if (RENDER_MIN_ZOOM[hw] !== undefined) {
@@ -571,6 +608,7 @@ export function buildDataset(
           // stops, rather than being drawn as one line through the gap.
           roads.push({
             class: hw,
+            ...(name ? { name } : {}),
             pts: simplifyLine(refs.map((r) => {
               const n = nodes.get(r)!;
               return [n.lon, n.lat] as LatLng;
@@ -789,15 +827,17 @@ let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
         if (n) pts.push([n.lon, n.lat]);
       }
       if (pts.length >= 2) streets.push({ name: t.name, pts, rank: RANK[t.highway] ?? 50 });
-      gaz.push({
+      // No resolved node, no street entry: `(0, 0)` is a real place (in the
+      // Gulf of Guinea) and a street with no geometry must not be filed there.
+      if (pts.length > 0) gaz.push({
         name: t.name,
-        lat: pts[0]?.[1] ?? 0,
-        lon: pts[0]?.[0] ?? 0,
+        lat: pts[0]![1],
+        lon: pts[0]![0],
         cat: 'street',
         rank: 30,
         street: t.name,
-        streetLat: pts[0]?.[1],
-        streetLon: pts[0]?.[0],
+        streetLat: pts[0]![1],
+        streetLon: pts[0]![0],
       });
     }
 

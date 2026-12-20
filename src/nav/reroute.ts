@@ -223,6 +223,10 @@ export function observeFix(
   fix: LatLng,
   speed: number,
   now: number,
+  /** The fix's horizontal accuracy radius in metres (widens the off-route band). */
+  accuracyM = 0,
+  /** The fix's heading in degrees, when known — wrong-way detection. */
+  heading?: number | null,
 ): ObserveResult {
   // No route, or a degenerate one: detection is meaningless.
   if (route.length < 2) {
@@ -233,7 +237,7 @@ export function observeFix(
     };
   }
 
-  const tracker = updateTracker(state.tracker, route, fix, speed, now);
+  const tracker = updateTracker(state.tracker, route, fix, speed, now, accuracyM, heading);
 
   // A request is already in flight. Keep its status; the caller owns the result.
   if (state.busy) {

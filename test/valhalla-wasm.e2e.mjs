@@ -63,7 +63,7 @@ async function main() {
   let browser;
   try {
     await waitForServer(BASE);
-    browser = await chromium.launch();
+    browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined });
     const page = await browser.newPage();
     page.on('pageerror', (e) => console.log('[pageerror]', e.message));
     await page.goto(BASE, { waitUntil: 'domcontentloaded' });

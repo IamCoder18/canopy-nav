@@ -1745,7 +1745,11 @@ code {
   }
   /* Above the bottom bar: the panel is rendered before it in the document. */
   z-index: 2;
-  display: flex; flex-direction: column;
+  /* Block, not flex column: flex items' automatic minimum size let tall
+     content (layers + basemap rows in a short landscape viewport) overflow
+     PAST the max-height box and draw over the trip sheet beneath, instead
+     of the capped, scrolling panel this rule intends. */
+  display: block;
   padding: 8px;
   /*
     Opaque. At 96% the route underneath was visible *through* the sheet as a dark
@@ -1901,11 +1905,28 @@ code {
 /* The grab handle, as Google draws it: centred, a short pill, and tight to the
    top edge — the handle is half of what says "this is the trip's sheet". */
 .sheet-grab {
+  /* A real button with a >=44px hit area; the visible pill is the span, so
+     the affordance advertises itself without shrinking the target. */
   position: absolute;
-  top: 5px; left: 50%; transform: translateX(-50%);
+  top: 0; left: 50%; transform: translateX(-50%);
+  width: 64px; height: 44px; min-height: 44px;
+  display: grid; place-items: center;
+  background: none; border: none; padding: 0; cursor: pointer;
+  touch-action: manipulation;
+}
+.sheet-grab-pill {
+  display: block;
   width: 32px; height: 4px;
   border-radius: var(--r-pill, 9999px);
   background: rgba(255, 255, 255, 0.28);
+}
+.sheet-grab:hover .sheet-grab-pill,
+.sheet-grab:focus-visible .sheet-grab-pill { background: rgba(255, 255, 255, 0.5); }
+.nav-bottom.expanded { flex-wrap: wrap; }
+.sheet-extra {
+  flex-basis: 100%;
+  color: var(--ink-secondary, #DED2BE);
+  padding-top: 2px;
 }
 /* The sheet's circular buttons: exit on the left, route options on the right.
    Outlined circles on the sheet surface, as Google draws them. */
@@ -3761,7 +3782,8 @@ ul.result-list > li { margin: 0; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 38px;
+  height: 40px;
+  min-height: 40px;
   padding: 0 14px;
   border-radius: var(--r-pill, 9999px);
   background: var(--surface-card, #262019);
@@ -3891,7 +3913,8 @@ ul.result-list > li { margin: 0; }
 }
 
 .mode-pill {
-  height: 36px;
+  min-height: 44px;
+  height: 44px;
   padding: 0 14px;
   border-radius: var(--r-pill, 9999px);
   background: var(--surface-raised, #322A21);
@@ -3910,7 +3933,7 @@ ul.result-list > li { margin: 0; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  min-height: 44px;
   padding: 0 8px 0 12px;
   border-radius: var(--r-pill, 9999px);
   background: var(--surface-raised, #322A21);
@@ -3919,8 +3942,9 @@ ul.result-list > li { margin: 0; }
 }
 
 .stop-chip-rm {
-  width: 24px;
-  height: 24px;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 auto;
   display: grid;
   place-items: center;
   border-radius: 50%;

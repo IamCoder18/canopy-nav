@@ -81,10 +81,16 @@ describe('every source this app writes to is one the style declares', () => {
     }
   });
 
+  it('declares no canopy-avoid source or layer (removed: no producer)', () => {
+    expect(declared.has('canopy-avoid')).toBe(false);
+    expect(written).not.toContain('canopy-avoid');
+  });
+
   it('leaves no declared source unwritten', () => {
-    // `canopy-route-travelled` and `canopy-avoid` are written elsewhere in the file
-    // with `getSource(...)` rather than through this helper, so the assertion is on the
-    // *sources this helper owns*: the three offline overlays.
+    // `canopy-route-travelled` is written elsewhere in the file with
+    // `getSource(...)` rather than through this helper, so the assertion is on the
+    // *sources this helper owns*: the three offline overlays. (`canopy-avoid`
+    // was removed outright: nothing ever wrote to it.)
     for (const id of ['canopy-osm', 'canopy-osm-water', 'canopy-osm-green', 'canopy-route-alts', 'canopy-pin', 'canopy-saved']) {
       expect(written, `${id} should receive data`).toContain(id);
     }

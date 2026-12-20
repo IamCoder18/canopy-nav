@@ -52,7 +52,7 @@ const server = createServer((req, res) => {
 await new Promise(r => server.listen(4321, r));
 const BASE = 'http://localhost:4321';
 
-const browser = await chromium.launch({ args: ['--no-sandbox'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'] });
 const ctx = await browser.newContext();
 const page = await ctx.newPage();
 
@@ -83,7 +83,8 @@ const p2 = await ctx.newPage();
 await p2.goto(BASE, { waitUntil: 'domcontentloaded' }).catch(e => console.log('goto threw:', e.message));
 await p2.waitForTimeout(2500);
 const offlineText = await p2.evaluate(() => document.body.innerText);
-const tiles = await p2.locator('.quick-tile').count();
+// The map-first home renders chips, not the old launcher tiles.
+const tiles = await p2.locator('.home-chip, .quick-tile').count();
 console.log('3. OFFLINE launcher tiles:', tiles);
 console.log('   offline text head:', JSON.stringify(offlineText.slice(0, 120)));
 console.log('   looks like a portal login page:', /Guest WiFi|WiFi|Login|Connect/i.test(offlineText));

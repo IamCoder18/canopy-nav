@@ -6,7 +6,14 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use std::sync::MutexGuard;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Lock, recovering the inner value if a previous holder panicked and
+/// poisoned the mutex. A poisoned registry lock must not wedge every later request.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 #[derive(Clone, Serialize)]
 pub struct Stage {
     pub name: &'static str,
@@ -74,7 +81,7 @@ pub struct Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut l = self.state.leases.lock().unwrap();
+        let mut l = lock(&self.state.leases);
         if let Some(n) = l.get_mut(&self.id) {
             *n -= 1;
             if *n == 0 {
@@ -89,7 +96,7 @@ pub struct Upload {
 }
 impl Drop for Upload {
     fn drop(&mut self) {
-        if let Some(r) = self.state.rates.lock().unwrap().get_mut(&self.key) {
+        if let Some(r) = lock(&self.state.rates).get_mut(&self.key) {
             r.active -= 1;
         }
     }
@@ -128,7 +135,7 @@ impl State {
             expires_at: utc_now + chrono::Duration::seconds(INCIDENT_TTL_SECS as i64),
             created: now,
         };
-        let mut list = self.incidents.lock().unwrap();
+        let mut list = lock(&self.incidents);
         Self::prune_incidents(&mut list, now);
         if list.len() >= INCIDENT_MAX_ENTRIES {
             let excess = list.len() + 1 - INCIDENT_MAX_ENTRIES;
@@ -139,7 +146,7 @@ impl State {
     }
     pub fn list_incidents(&self, bbox: Option<[f64; 4]>) -> Vec<Incident> {
         let now = Instant::now();
-        let mut list = self.incidents.lock().unwrap();
+        let mut list = lock(&self.incidents);
         Self::prune_incidents(&mut list, now);
         list.iter()
             .rev()
@@ -155,7 +162,7 @@ impl State {
         self.config.data_dir.join("builds").join(id)
     }
     pub fn lease(self: &Arc<Self>, id: &str) -> Result<Lease> {
-        let mut leases = self.leases.lock().unwrap();
+        let mut leases = lock(&self.leases);
         let file = build_lock(&self.config, id)?;
         fs2::FileExt::lock_shared(&file)?;
         *leases.entry(id.into()).or_default() += 1;
@@ -166,7 +173,7 @@ impl State {
         })
     }
     pub fn upload(self: &Arc<Self>, key: &str) -> Result<Upload> {
-        let mut rates = self.rates.lock().unwrap();
+        let mut rates = lock(&self.rates);
         let now = Instant::now();
         let r = rates.entry(key.into()).or_insert(Rate {
             active: 0,
@@ -195,9 +202,7 @@ impl State {
         })
     }
     pub fn get(&self, id: &str, owner: &str) -> Result<Job> {
-        self.jobs
-            .lock()
-            .unwrap()
+        lock(&self.jobs)
             .get(id)
             .filter(|j| j.owner == owner && self.dir(id).is_dir())
             .cloned()
@@ -211,10 +216,7 @@ impl State {
     /// prune empties their rows, which is why `State::get`'s visibility rules
     /// (owning key, surviving build dir) apply unchanged.
     pub fn list(&self, owner: &str) -> Vec<Listed> {
-        let mut jobs: Vec<Job> = self
-            .jobs
-            .lock()
-            .unwrap()
+        let mut jobs: Vec<Job> = lock(&self.jobs)
             .values()
             .filter(|j| j.owner == owner && self.dir(&j.id).is_dir())
             .cloned()
@@ -228,7 +230,7 @@ impl State {
             .collect()
     }
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Job)) {
-        if let Some(j) = self.jobs.lock().unwrap().get_mut(id) {
+        if let Some(j) = lock(&self.jobs).get_mut(id) {
             f(j);
             // Diagnostic snapshot for the CLI only, never used to restore jobs.
             if let Ok(bytes) = serde_json::to_vec(j) {
@@ -246,7 +248,7 @@ impl State {
         paths: Vec<PathBuf>,
     ) -> Result<()> {
         let id = job.id.clone();
-        self.jobs.lock().unwrap().insert(id.clone(), job);
+        lock(&self.jobs).insert(id.clone(), job);
         let state = self.clone();
         let lease = self.lease(&id)?;
         tokio::spawn(async move {
@@ -278,40 +280,50 @@ impl State {
         Ok(())
     }
     pub fn sweep(&self) -> Result<()> {
-        let leases = self.leases.lock().unwrap();
-        let mut jobs = self.jobs.lock().unwrap();
-        // CLI pruning is deliberately independent of this process. Forget its
-        // deleted snapshots too, rather than leaking registry rows until restart.
-        jobs.retain(|id, _| leases.contains_key(id) || self.dir(id).is_dir());
-        for entry in std::fs::read_dir(self.config.data_dir.join("builds"))? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().to_string();
-            if leases.contains_key(&id) {
-                continue;
-            }
-            let expired = jobs
-                .get(&id)
-                .and_then(|j| j.created)
-                .map(|t| t.elapsed().as_secs() > self.config.job_ttl_secs)
-                .unwrap_or(
-                    entry
-                        .metadata()?
-                        .modified()?
-                        .elapsed()
-                        .unwrap_or_default()
-                        .as_secs()
-                        > self.config.job_ttl_secs,
-                );
-            if expired {
-                let file = build_lock(&self.config, &id)?;
-                if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
-                    std::fs::remove_dir_all(entry.path())?;
-                    jobs.remove(&id);
+        // Collect expired build dirs under the locks, then delete them after
+        // dropping both: `remove_dir_all` on a big build dir can take seconds,
+        // and holding the registry locks across it stalls every request.
+        let expired_paths: Vec<PathBuf> = {
+            let leases = lock(&self.leases);
+            let mut jobs = lock(&self.jobs);
+            // CLI pruning is deliberately independent of this process. Forget its
+            // deleted snapshots too, rather than leaking registry rows until restart.
+            jobs.retain(|id, _| leases.contains_key(id) || self.dir(id).is_dir());
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(self.config.data_dir.join("builds"))? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().to_string();
+                if leases.contains_key(&id) {
+                    continue;
+                }
+                let expired = jobs
+                    .get(&id)
+                    .and_then(|j| j.created)
+                    .map(|t| t.elapsed().as_secs() > self.config.job_ttl_secs)
+                    .unwrap_or(
+                        entry
+                            .metadata()?
+                            .modified()?
+                            .elapsed()
+                            .unwrap_or_default()
+                            .as_secs()
+                            > self.config.job_ttl_secs,
+                    );
+                if expired {
+                    let file = build_lock(&self.config, &id)?;
+                    if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+                        jobs.remove(&id);
+                        out.push(entry.path());
+                    }
                 }
             }
+            out
+        };
+        for path in &expired_paths {
+            std::fs::remove_dir_all(path)?;
         }
         Ok(())
     }

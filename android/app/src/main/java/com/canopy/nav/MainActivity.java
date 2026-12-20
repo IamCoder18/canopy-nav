@@ -1,6 +1,8 @@
 package com.canopy.nav;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowInsets;
@@ -10,6 +12,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -69,9 +73,10 @@ public class MainActivity extends BridgeActivity {
             });
         }
 
+        /** Returns whether the foreground service actually started (false = platform refused). */
         @JavascriptInterface
-        public void startNavService(final String title, final String body) {
-            NavForegroundService.start(getApplicationContext(), title, body);
+        public boolean startNavService(final String title, final String body) {
+            return NavForegroundService.start(getApplicationContext(), title, body);
         }
 
         @JavascriptInterface
@@ -126,6 +131,7 @@ public class MainActivity extends BridgeActivity {
         }
 
         attachWindowInsetsBridge();
+        requestAppRuntimePermissions();
         NavForegroundService.addLocationCallback(navLocationCallback);
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -157,10 +163,52 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         NavForegroundService.removeLocationCallback(navLocationCallback);
+        // The activity is going away for good (config changes are handled by
+        // android:configChanges, so this is not rotation): stop the service
+        // instead of leaving a foreground location service running orphaned.
+        NavForegroundService.stop(getApplicationContext());
         if (audioHelper != null) {
             audioHelper.abandonAudioFocus();
         }
         super.onDestroy();
+    }
+
+    private static final int RUNTIME_PERMS_REQUEST = 4102;
+
+    /** Request the runtime permissions nothing else in the app asks for. */
+    private void requestAppRuntimePermissions() {
+        java.util.ArrayList<String> missing = new java.util.ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (Build.VERSION.SDK_INT >= 31
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                        != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (!missing.isEmpty()) {
+            ActivityCompat.requestPermissions(
+                    this, missing.toArray(new String[0]), RUNTIME_PERMS_REQUEST);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != RUNTIME_PERMS_REQUEST) return;
+        // A location permission granted elsewhere (system settings, the
+        // WebView prompt) mid-trip: re-drive registration on the service.
+        NavForegroundService.refreshLocationRegistration(getApplicationContext());
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        // Covers "granted in Settings, came back": if navigation wants the
+        // service, location registration is rechecked now.
+        NavForegroundService.refreshLocationRegistration(getApplicationContext());
     }
 
     private void attachWindowInsetsBridge() {

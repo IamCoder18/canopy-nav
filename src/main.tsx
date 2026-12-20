@@ -1,5 +1,5 @@
 import React from 'react';
-import { installPositionSource } from './nav/simulate';
+import { simulatorAllowed } from './nav/simGate';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { ErrorBoundary, installGlobalErrorReporting } from './ErrorBoundary';
@@ -7,6 +7,7 @@ import './styles.css';
 
 const el = document.getElementById('root');
 if (!el) throw new Error('#root not found');
+const rootEl: HTMLElement = el;
 
 installGlobalErrorReporting();
 
@@ -45,15 +46,26 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
  * Installing it unconditionally is cheap — it is a passthrough to the real receiver until a
  * simulator is started — and it means no toggle has to re-subscribe anything.
  */
-installPositionSource();
-
-createRoot(el).render(
-  <React.StrictMode>
-    {/* Above StrictMode on purpose: a boundary inside StrictMode still lets
-        the dev-only double-invoke run, and this is the last thing standing
-        between a render throw and a blank screen in the release WebView. */}
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </React.StrictMode>,
-);
+// Dev/harness only: the simulator multiplexer is a debug affordance. In
+// production it is not installed, so no production code path can be stubbed
+// by it (`startSimulator` refuses there too; see `simGate`). Awaiting the
+// load inside boot keeps the install-before-mount guarantee (see
+// simulate.ts header) while keeping the simulator module itself out of the
+// production entry chunk; with the gate off this runs synchronously.
+async function boot(): Promise<void> {
+  if (simulatorAllowed()) {
+    const sim = await import('./nav/simulate');
+    sim.installPositionSource();
+  }
+  createRoot(rootEl).render(
+    <React.StrictMode>
+      {/* Above StrictMode on purpose: a boundary inside StrictMode still lets
+          the dev-only double-invoke run, and this is the last thing standing
+          between a render throw and a blank screen in the release WebView. */}
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    </React.StrictMode>,
+  );
+}
+void boot();

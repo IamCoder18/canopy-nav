@@ -91,11 +91,13 @@ describe('a failed reroute keeps explaining itself', () => {
    * was the one discarding `reason`.
    */
   function driftBackOnAndOff(s: RerouteState, from: number): RerouteState {
-    // Onto the line: the tracker clears and the message goes to null.
-    const back = observeFix(s, ROUTE, [-114.0650, 51.0450], 0, from).state;
+    // Onto the line: two consecutive in-tolerance fixes clear the tracker
+    // (hysteresis) and the message goes to null.
+    const midway = observeFix(s, ROUTE, [-114.0650, 51.0450], 0, from).state;
+    const back = observeFix(midway, ROUTE, [-114.0650, 51.0450], 0, from + 500).state;
     expect(back.status, 'back on the line').toBe('idle');
     // And off it again, which is `suspect`, and where the reason used to be lost.
-    return observeFix(back, ROUTE, [-114.0649, 51.0462], 0, from + 1_000).state;
+    return observeFix(back, ROUTE, [-114.0649, 51.0462], 0, from + 1_500).state;
   }
 
   it('still says why once the driver drifts off the route again', () => {

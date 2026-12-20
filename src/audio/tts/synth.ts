@@ -111,6 +111,8 @@ export interface OrtTensor {
 
 export interface OrtSession {
   run(feeds: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>>;
+  /** Stop the session's backing worker, when it has one. Optional: in-process sessions need nothing. */
+  terminate?: () => void;
 }
 
 /* ------------------------------------------------------- synthesis */

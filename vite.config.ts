@@ -50,6 +50,11 @@ export default defineConfig({
           // device and from the host on the web, and it is excluded from the
           // worker's cache below (`src/sw.ts`) for the same reason.
           if (f === 'tts') continue;
+          // Glyphs (`public/fonts/`, fetched by `npm run glyphs:fetch`) are
+          // likewise fetched by MapLibre on demand, range by range; the
+          // worker's runtime cache picks them up on first use. Listing the
+          // bare directory here would precache a directory URL, not files.
+          if (f === 'fonts') continue;
           files.push(`./${f}`);
         }
         this.emitFile({

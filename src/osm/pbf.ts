@@ -62,6 +62,15 @@ const WIRE_32BIT = 5;
 /** Sanity ceilings so garbage fails fast instead of allocating wildly. */
 const MAX_BLOB_HEADER = 64 * 1024;
 const MAX_BLOB_SIZE = 96 * 1024 * 1024;
+/**
+ * Ceiling on one blob's *decompressed* size. `MAX_BLOB_SIZE` bounds the
+ * compressed bytes in the file, but a small zlib payload can inflate without
+ * bound (a "zip bomb" PrimitiveBlock), and `inflateInto`'s scratch grows to
+ * fit whatever arrives. Real PrimitiveBlocks decompress to a few MB
+ * (Geofabrik blobs are ~1 MiB compressed); 64 MiB is generous headroom that
+ * still fails fast instead of OOMing the WebView.
+ */
+export const MAX_DECOMPRESSED_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_VARINT_BYTES = 10;
 
 const EMPTY = new Uint8Array(0);
@@ -438,15 +447,12 @@ function parseDenseNodes(r: Reader, st: StringTable, out: ParseOutput): void {
 
   const kv = kvBuf ? new Reader(kvBuf) : null;
   for (let i = 0; i < n; i++) {
-    const lat = lats[i]! / 1e7;
-    const lon = lons[i]! / 1e7;
-    // Same range check as the single-node path: a corrupt delta run must not be
-    // able to inject off-Earth coordinates into the gazetteer.
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
-    const node: TaggedNode = { id: ids[i]!, lat, lon };
+    // Consume this node's keys_vals pairs *before* any validity check. The
+    // pairs are a single positional stream (0-terminated per node), so
+    // skipping an invalid-coordinate node without consuming its pairs shifts
+    // every following node's tags onto the wrong node — silently.
+    let tags: Record<string, string> | null = null;
     if (kv) {
-      let tags: Record<string, string> | null = null;
       for (;;) {
         const k = kv.varint();
         if (k === 0) break; // end of this node's pairs
@@ -454,8 +460,15 @@ function parseDenseNodes(r: Reader, st: StringTable, out: ParseOutput): void {
         const key = st.get(k);
         if (isInterestingTag(key)) (tags ??= {})[key] = st.get(v);
       }
-      if (tags) node.tags = tags;
     }
+    const lat = lats[i]! / 1e7;
+    const lon = lons[i]! / 1e7;
+    // Same range check as the single-node path: a corrupt delta run must not be
+    // able to inject off-Earth coordinates into the gazetteer.
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+    const node: TaggedNode = { id: ids[i]!, lat, lon };
+    if (tags) node.tags = tags;
     keepNode(out, node);
   }
 }
@@ -580,6 +593,11 @@ async function inflateInto(scratch: Scratch, src: Uint8Array): Promise<Uint8Arra
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (total + value.length > MAX_DECOMPRESSED_BLOB_BYTES) {
+      throw new PbfFormatError(
+        `decompressed blob exceeds ${MAX_DECOMPRESSED_BLOB_BYTES} bytes — refusing to inflate further (corrupt or hostile .osm.pbf)`,
+      );
+    }
     scratch.write(value, total);
     total += value.length;
   }

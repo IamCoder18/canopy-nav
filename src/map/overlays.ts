@@ -151,8 +151,15 @@ export function applyOverlays(m: MLMap, p: OverlayInputs) {
     if (!src || !('setData' in src)) return;
     const prev = cache.get(id);
     if (prev && prev.src === (src as unknown as object) && sameInput(prev.inputs, inputs)) return;
+    // Record the cache only after `setData` lands: caching first meant a
+    // throwing setData (style mid-swap) permanently skipped that source.
+    const data = build();
+    try {
+      src.setData(data);
+    } catch {
+      return;
+    }
     cache.set(id, { src: src as unknown as object, inputs });
-    src.setData(build());
   };
 
   // Offline base layers only exist in the offline style.
@@ -206,8 +213,9 @@ export function applyOverlays(m: MLMap, p: OverlayInputs) {
     typeof p.locationHeading === 'number' && Number.isFinite(p.locationHeading)
       ? p.locationHeading
       : null;
-  const locationKey = resolvedLoc ? [resolvedLoc.pos, resolvedLoc.accuracy, heading] : [];
-  set('canopy-location', locationKey, () => locationToGeoJSON(p.location, p.locationAccuracy, heading));
+  const zoomNow = typeof m.getZoom === 'function' ? m.getZoom() : undefined;
+  const locationKey = resolvedLoc ? [resolvedLoc.pos, resolvedLoc.accuracy, heading, Math.round(zoomNow ?? -1)] : [];
+  set('canopy-location', locationKey, () => locationToGeoJSON(p.location, p.locationAccuracy, heading, zoomNow));
 }
 
 function resolveLocation(
@@ -246,13 +254,34 @@ export function headingConeRing(
 }
 
 /**
+ * Heading-cone length in metres.
+ *
+ * A fixed 30 m cone is a speck at province zoom and a billboard in a
+ * junction. Scaled from the map zoom instead (~40 px on screen, clamped),
+ * with the accuracy radius as a floor when the fix is poor — so the cone
+ * tracks the puck it belongs to at any zoom. With no zoom (direct callers)
+ * it falls back to `max(30, accuracy)`.
+ */
+export function headingConeLengthM(lat: number, zoom?: number, accuracy?: number | null): number {
+  const accFloor = typeof accuracy === 'number' && Number.isFinite(accuracy) && accuracy > 0 ? accuracy : 30;
+  if (typeof zoom !== 'number' || !Number.isFinite(zoom)) return Math.max(30, accFloor);
+  const metresPerPixel = (156_543.03392 * Math.cos((lat * Math.PI) / 180)) / 2 ** zoom;
+  return Math.min(300, Math.max(30, accFloor, 40 * metresPerPixel));
+}
+
+/**
  * GeoJSON for the live location puck, optional horizontal accuracy polygon,
  * and optional directional heading cone.
+ *
+ * No cone when `heading` is null/undefined/non-finite — callers pass `null`
+ * for "no heading fix" (App does: `fix?.heading ?? null`), and drawing a
+ * north-pointing cone for that would invent a direction the GPS never said.
  */
 export function locationToGeoJSON(
   loc: LocationInput,
   accuracyProp?: number | null,
   heading?: number | null,
+  zoom?: number,
 ): GeoJSON.FeatureCollection {
   const resolved = resolveLocation(loc, accuracyProp);
   if (!resolved) return { type: 'FeatureCollection', features: [] };
@@ -280,7 +309,7 @@ export function locationToGeoJSON(
       properties: { role: 'heading' },
       geometry: {
         type: 'Polygon',
-        coordinates: [headingConeRing(pos, heading)],
+        coordinates: [headingConeRing(pos, heading, headingConeLengthM(pos[1], zoom, accuracy))],
       },
     });
   }

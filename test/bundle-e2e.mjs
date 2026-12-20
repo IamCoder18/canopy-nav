@@ -3,6 +3,8 @@ import { join } from 'node:path';
  * an accidental fallback to GeoJSON or A*. Exercises the production file picker. */
 export async function bundleE2e(browser, base, testDir, check) {
   const context = await browser.newContext({viewport:{width:1280,height:720},permissions:['geolocation'],geolocation:{longitude:-1.399,latitude:51.503,accuracy:8}});
+  // Opt in to the __canopyMap debug hook (dev-only otherwise; see MapView).
+  await context.addInitScript(() => { window.__CANOPY_ALLOW_MAP_HOOK = true; });
   const page = await context.newPage();
   const errors = [];page.on('pageerror',(e) => errors.push(e.message));
   // Block external APIs, not the app shell: the entire workflow must be local.

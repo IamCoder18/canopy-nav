@@ -20,13 +20,13 @@ import { destinationPoint, lookAheadAlongRoute, lookAheadMetres, pointAtDistance
 // map showed one place, the position model used another, and routing asked for a
 // trip between them. See `NO_FIX_POSITION`.
 import { NO_FIX_POSITION } from '../nav/location';
-import { buildStyle, navOverlays, offlineStyleSpec, NIGHT, DAY, type BasemapMode } from './style';
+import { buildStyle, BUNDLED_GLYPHS_URL, navOverlays, offlineStyleSpec, NIGHT, DAY, type BasemapMode } from './style';
 import { applyOverlays, type LocationInput, type SavedPin, type TrafficOverlay } from './overlays';
 import type { ResolvedTheme } from '../theme';
 import { attachLongPress } from './longPress';
 import { adoptStyle } from './adoptStyle';
 import type { OsmDataset } from '../osm/engine.worker';
-import { attachStoredMap } from './pmtiles';
+import { attachStoredMap, detachStoredMap } from './pmtiles';
 
 export interface MapViewProps {
   dataset: OsmDataset | null;
@@ -169,6 +169,8 @@ export function MapView(props: MapViewProps) {
   /** Bumped when the map becomes usable or the zoom changes, to re-aim follow. */
   const [zoomTick, setZoomTick] = useState(0);
   const [readyTick, setReadyTick] = useState(0);
+  /** The basemap actually adopted (state, for the aria description — `useTiles` is what was *asked* for, which a tile-host failure silently overrides). */
+  const [adoptedMode, setAdoptedMode] = useState<'tiles' | 'offline'>(() => (props.useTiles ? 'tiles' : 'offline'));
   /**
    * The follow glide: one rAF loop that owns the drive camera. See
    * `followGlide.ts` — the loop lives there (and is tested there) rather than
@@ -264,7 +266,8 @@ export function MapView(props: MapViewProps) {
       // `pitchWithRotate` keeps the two-finger gesture reading as one motion —
       // twist to turn, push to tilt — instead of two modes the driver has to
       // discover separately.
-      style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': (props.theme ?? 'night') === 'day' ? DAY.land : NIGHT.land } }] } as StyleSpecification,
+      // Initial theme via the ref: this effect mounts once, theme *changes* reboot the style below.
+      style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': (overlayProps.current.theme ?? 'night') === 'day' ? DAY.land : NIGHT.land } }] } as StyleSpecification,
       center: NO_FIX_POSITION,
       zoom: 12,
       // Attribution is not optional: the ODbL requires OSM credit to be
@@ -279,8 +282,13 @@ export function MapView(props: MapViewProps) {
     map.current = m;
     mapRef.current = m;
     // Debug hook for e2e verification of the follow camera (bearing/pitch).
-    // Harmless in production: a single reference to the map the user sees.
-    (window as unknown as { __canopyMap?: MLMap }).__canopyMap = m;
+    // Dev, or an explicit opt-in the test harness installs via addInitScript
+    // before page scripts run: a production global handle on the live map is
+    // an unnecessary surface for any other script running in the page.
+    const w = window as unknown as { __canopyMap?: MLMap; __CANOPY_ALLOW_MAP_HOOK?: boolean };
+    if (import.meta.env.DEV || w.__CANOPY_ALLOW_MAP_HOOK === true) {
+      w.__canopyMap = m;
+    }
 
     /**
      * The follow camera's two policies, both built over this map and both
@@ -311,7 +319,15 @@ export function MapView(props: MapViewProps) {
       },
     });
 
+    // A long-press fires while the pointer is still down; the release that
+    // follows generates a MapLibre `click` that would also drop/move the pin.
+    // The long-press callback sets this; the very next click consumes it.
+    let suppressNextClick = false;
     const onClick = (e: { point?: { x: number; y: number }; lngLat: { lng: number; lat: number } }) => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
       if (e.point && selectSavedPinRef.current && m.getLayer('canopy-saved-pins')) {
         const pad = 10;
         const bbox: [maplibregl.PointLike, maplibregl.PointLike] = [
@@ -354,7 +370,13 @@ export function MapView(props: MapViewProps) {
       clickRef.current?.([e.lngLat.lng, e.lngLat.lat]);
     };
     m.on('click', onClick);
-    const detachLongPress = attachLongPress(m, (p) => longPressRef.current?.(p));
+    const detachLongPress = attachLongPress(m, (p) => {
+      suppressNextClick = true;
+      // Failsafe: if no click ever follows (touch long-press), don't let a
+      // stale flag swallow a later genuine tap minutes afterwards.
+      setTimeout(() => { suppressNextClick = false; }, 10_000);
+      longPressRef.current?.(p);
+    });
 
     /**
      * Handovers from the camera to the driver.
@@ -374,10 +396,25 @@ export function MapView(props: MapViewProps) {
     m.on('pitchstart', gestureOnly);
 
     // The compass control is driven by the map's real bearing, so it reports it.
-    // `rotate` fires on every frame of a gesture; the consumer stores a number
-    // and re-renders a small SVG, which is cheap enough not to warrant a rAF
-    // throttle on top of MapLibre's own coalescing.
-    const onRotate = () => bearingRef.current?.(m.getBearing());
+    // `rotate` fires on every frame of a gesture, and the consumer re-renders
+    // on every report — so throttle to animation frames and skip sub-degree
+    // jitter that no compass needle can show anyway. The trailing frame
+    // re-reads the live bearing, so the final resting angle is what lands.
+    let lastReportedBearing = Number.NaN;
+    let bearingRaf = 0;
+    const onRotate = () => {
+      const b = m.getBearing();
+      if (Number.isFinite(lastReportedBearing)) {
+        const delta = Math.abs((((b - lastReportedBearing + 540) % 360) + 360) % 360 - 180);
+        if (delta < 1) return;
+      }
+      if (bearingRaf) return;
+      bearingRaf = requestAnimationFrame(() => {
+        bearingRaf = 0;
+        lastReportedBearing = m.getBearing();
+        bearingRef.current?.(lastReportedBearing);
+      });
+    };
     m.on('rotate', onRotate);
     // Camera reporting belongs to this adapter; native SDKs expose the same
     // centre callback. No projection or renderer object escapes into search.
@@ -397,6 +434,33 @@ export function MapView(props: MapViewProps) {
       centerRef.current?.([p.lng, p.lat]);
     };
     m.on('moveend', onMoveEnd);
+
+    // Map errors (tile fetch failures, style problems) must not spam the log
+    // per tile — log the first one and any *changed* one after that. A
+    // recoverable state comes from the boot fallback below, not from here.
+    let lastMapError = '';
+    const onMapError = (e: { error?: Error }) => {
+      const msg = e?.error?.message ?? 'unknown map error';
+      if (msg === lastMapError) return;
+      lastMapError = msg;
+      console.warn('Map error (logged once per distinct error):', e?.error ?? msg);
+    };
+    m.on('error', onMapError);
+
+    // WebGL context loss (GPU process restart, too many contexts) blanks the
+    // canvas; MapLibre rebuilds on restore, but force our overlays/style
+    // readiness to re-run so a restored context is never stuck blank.
+    const canvas = typeof m.getCanvas === 'function' ? m.getCanvas() : null;
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      console.warn('WebGL context lost; overlays will be re-applied on restore');
+    };
+    const onContextRestored = () => {
+      try { applyOverlays(m, overlayProps.current); } catch { /* style may be mid-swap */ }
+      setReadyTick((t) => t + 1);
+    };
+    canvas?.addEventListener('webglcontextlost', onContextLost);
+    canvas?.addEventListener('webglcontextrestored', onContextRestored);
 
     // The offline basemap's detail level is a function of zoom (`roadsToGeoJSON`
     // is called with the zoom to decide which roads are worth sending), but
@@ -455,9 +519,13 @@ export function MapView(props: MapViewProps) {
       // Detach long-press listeners and cancel any pending press timer so a
       // removed map never calls into refs of an unmounted component.
       detachLongPress();
+      if (bearingRaf) cancelAnimationFrame(bearingRaf);
+      canvas?.removeEventListener('webglcontextlost', onContextLost);
+      canvas?.removeEventListener('webglcontextrestored', onContextRestored);
       m.off('click', onClick);
       m.off('rotate', onRotate);
       m.off('moveend', onMoveEnd);
+      m.off('error', onMapError);
       m.off('zoomstart', onZoomStart);
       m.off('zoomend', onZoomEnd);
       m.off('dragstart', takeover);
@@ -469,7 +537,7 @@ export function MapView(props: MapViewProps) {
       m.remove();
       map.current = null;
       mapRef.current = null;
-      delete (window as unknown as { __canopyMap?: MLMap }).__canopyMap;
+      if ((window as unknown as { __canopyMap?: MLMap }).__canopyMap === m) delete (window as unknown as { __canopyMap?: MLMap }).__canopyMap;
       ready.current = false;
     };
   }, []);
@@ -500,7 +568,13 @@ export function MapView(props: MapViewProps) {
     let cancelled = false;
     /** Removers for the `once` handlers this effect has attached so far. */
     const listeners: Array<() => void> = [];
+    const archiveAtBoot = props.dataset?.basemap;
     const boot = async () => {
+      // Satellite/terrain requested while offline deliberately fall back to
+      // the normal offline *vector* drawing: there is no offline raster
+      // imagery source to honour the mode with, and pretending otherwise
+      // would blank the map. The adopted source is reported honestly via
+      // `onBasemapChange('offline')` below.
       const offline = () =>
         offlineStyle(
           props.dataset?.basemap ? attachStoredMap(props.dataset.basemap, maplibregl.addProtocol) : undefined,
@@ -525,14 +599,6 @@ export function MapView(props: MapViewProps) {
       // then claim a mode the style does not match, and the guard at the top of
       // this effect would skip the update that would have fixed it.
       if (cancelled) return;
-      // Reported after the cancellation check, so an abandoned boot does not
-      // announce a source the map never adopted.
-      onBasemapRef.current?.(mode);
-      styleMode.current = mode;
-      styleArchive.current = props.dataset?.basemap;
-      styleTheme.current = wantTheme;
-      styleBasemap.current = wantBasemap;
-      ready.current = false;
       /**
        * Ready means "the style is live and the overlays can be written into
        * it". `adoptStyle` says so as many times as the map announces itself —
@@ -548,13 +614,48 @@ export function MapView(props: MapViewProps) {
         // it now, on the latest follow target, so entry doesn't need a fix.
         setReadyTick((t) => t + 1);
       };
+      const recordAdopted = (adopted: 'tiles' | 'offline') => {
+        // Reported after the cancellation check, so an abandoned boot does not
+        // announce a source the map never adopted.
+        onBasemapRef.current?.(adopted);
+        setAdoptedMode(adopted);
+        styleMode.current = adopted;
+        styleArchive.current = props.dataset?.basemap;
+        styleTheme.current = wantTheme;
+        styleBasemap.current = wantBasemap;
+        ready.current = false;
+      };
       // `adoptStyle` owns the "when is it live" question — including the case
       // where the adopted style is identical to the one already loaded and
       // MapLibre announces *nothing* at all, which left the map permanently
       // without a route or a puck. See its header.
-      listeners.push(adoptStyle(current, style, onReady));
+      //
+      // Adoption itself can throw (a style MapLibre rejects outright). That
+      // used to reject `boot()` unhandled and leave a blank map forever:
+      // retry exactly once with the offline style, which is built locally
+      // and cannot depend on the network that just failed.
+      try {
+        recordAdopted(mode);
+        listeners.push(adoptStyle(current, style, onReady));
+      } catch (err) {
+        console.warn('Style adoption failed; retrying once with the offline style', err);
+        if (cancelled || mode === 'offline') {
+          if (mode === 'offline') console.error('Offline style adoption failed; map will stay on its placeholder style', err);
+          return;
+        }
+        try {
+          const fallback = offline();
+          recordAdopted('offline');
+          listeners.push(adoptStyle(current, fallback, onReady));
+        } catch (fallbackErr) {
+          console.error('Offline style fallback also failed to adopt', fallbackErr);
+        }
+      }
     };
-    void boot();
+    boot().catch((err) => {
+      // Last resort: never an unhandled rejection, never a silent blank map.
+      console.error('Map style boot failed', err);
+    });
 
     return () => {
       // Without this, `cancelled` could never become true and the ready
@@ -562,6 +663,13 @@ export function MapView(props: MapViewProps) {
       // boot free to declare readiness for a style the map never took.
       cancelled = true;
       for (const off of listeners.splice(0)) off();
+      // Release the previous PMTiles archive when the dataset's archive has
+      // changed, so its tile cache cannot pin buffers for the app's lifetime.
+      // (Region removal also detaches via the store; detach is idempotent.)
+      const nextArchive = overlayProps.current.dataset?.basemap;
+      if (archiveAtBoot && archiveAtBoot !== nextArchive) {
+        try { detachStoredMap(archiveAtBoot); } catch { /* headless / already detached */ }
+      }
     };
     // The suppressions this effect used to need are gone: `onReady` now reads
     // `overlayProps.current` rather than closing over `props`, so the only prop
@@ -689,8 +797,12 @@ export function MapView(props: MapViewProps) {
         : destinationPoint(f.center, f.bearing, span);
       const at = project(f.center);
       const to = project(spanPoint);
+      // Vertical component only: `offY` is a vertical band (the lower-third
+      // offset), and the span point ahead of the car projects almost purely
+      // vertically once the map is rotated to the bearing. The diagonal
+      // hypot would spend horizontal pixels the band does not have.
       const zoom =
-        autoZoom.current?.targetZoom(m.getZoom(), offY, Math.hypot(at.x - to.x, at.y - to.y)) ?? m.getZoom();
+        autoZoom.current?.targetZoom(m.getZoom(), offY, Math.abs(at.y - to.y)) ?? m.getZoom();
       return { center: target, bearing: f.bearing, pitch: f.pitch, zoom };
     };
     const target = computeDesired();
@@ -784,7 +896,7 @@ export function MapView(props: MapViewProps) {
   const described = [
     'Map',
     props.destination ? `Route to ${props.destination.join(', ')}` : null,
-    props.useTiles ? 'Online basemap' : 'Offline basemap, drawn from your imported extract',
+    adoptedMode === 'tiles' ? 'Online basemap' : 'Offline basemap, drawn from your imported extract',
     props.traffic && props.traffic.length ? 'Traffic overlay shown' : null,
     props.reportPoints?.length ? `${props.reportPoints.length} reported hazard${props.reportPoints.length === 1 ? '' : 's'} on the map` : null,
   ].filter(Boolean).join('. ');
@@ -839,6 +951,17 @@ function fitPoints(m: MLMap, pts: LatLng[], padding = 72) {
     if (x < w) w = x; if (x > e) e = x;
     if (y < s) s = y; if (y > n) n = y;
   }
+  // Antimeridian: a route crossing ±180° spans ~360° naively and would fit
+  // the whole world. If the longitude span exceeds half the globe, unwrap
+  // negative longitudes by +360° so the bounds are the short way across.
+  if (e - w > 180) {
+    w = 180; e = -180;
+    for (const [x, y] of pts) {
+      const ux = x < 0 ? x + 360 : x;
+      if (ux < w) w = ux; if (ux > e) e = ux;
+      if (y < s) s = y; if (y > n) n = y;
+    }
+  }
   m.fitBounds([[w, s], [e, n]], { padding, duration: cameraDuration(450), maxZoom: 17 });
 }
 
@@ -851,7 +974,7 @@ function offlineStyle(pmtilesUrl?: string, theme: ResolvedTheme = 'night'): Styl
   // layer id, which MapLibre rejects outright. `navOverlays()` is exactly the
   // overlay set without those layers — which is what the hand-written copy
   // here was trying, and starting, to be.
-  return offlineStyleSpec(navOverlays(theme), pmtilesUrl, { theme });
+  return offlineStyleSpec(navOverlays(theme), pmtilesUrl, { theme, glyphsUrl: BUNDLED_GLYPHS_URL });
 }
 
 export default MapView;

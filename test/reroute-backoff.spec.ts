@@ -204,7 +204,8 @@ describe('the retry countdown once the cap is reached', () => {
     // promise about a retry, even though `failures` is still 3.
     const { state } = refuseMany(3);
     const base = state.lastFinished!;
-    const home = observeFix(state, ROUTE, ON, 0, base + 30_000).state;
+    const midway = observeFix(state, ROUTE, ON, 0, base + 29_000).state;
+    const home = observeFix(midway, ROUTE, ON, 0, base + 30_000).state;
     expect(home.status).toBe('idle');
     expect(home.failures).toBe(3);
 
@@ -258,7 +259,8 @@ describe('what brings the backoff back down', () => {
       const { state, at } = refuse(s, clock);
       s = state;
       waits.push(backoffMs(s));
-      // drive happily back on the line, then park hours later somewhere else
+      // drive happily back on the line (two good fixes — hysteresis), then park
+      s = observeFix(s, ROUTE, ON, 0, at + 29_000).state;
       s = observeFix(s, ROUTE, ON, 0, at + 30_000).state;
       expect(s.status).toBe('idle');
       clock = at + 7_200_000;

@@ -110,7 +110,14 @@ export function mergeHits(...groups: RankedHit[][]): RankedHit[] {
   const byKey = new Set<string>();
   for (const h of all) {
     const key = labelKey(h.label);
-    const identity = `${key}\0${h.identity ?? ''}`;
+    // Streets carry no per-way identity, so same-named streets in different
+    // cities would collapse into one row. Key street hits additionally on a
+    // coarse (~5 km) coordinate cell: segments of one street stay together,
+    // "Main St" in the next city does not.
+    const streetCell = h.typeIcon === 'street' && !h.identity
+      ? `@${Math.round(h.pos[0] / 0.05)},${Math.round(h.pos[1] / 0.05)}`
+      : '';
+    const identity = `${key}\0${h.identity ?? streetCell}`;
     if (byKey.has(identity)) continue;
     let shadowed = false;
     for (const k of kept) {

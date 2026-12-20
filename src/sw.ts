@@ -54,7 +54,8 @@ const sw = globalThis as unknown as ServiceWorkerGlobalScope;
 
 const VERSION = typeof __CANOPY_BUILD__ === 'string' ? __CANOPY_BUILD__ : 'dev';
 const CACHE = `canopy-shell-${VERSION}`;
-const TTS_CACHE = 'canopy-tts-v1';
+// v2: invalidates any v1 entries cached without the validation below.
+const TTS_CACHE = 'canopy-tts-v2';
 
 function isCapacitorOrigin(loc: WorkerLocation): boolean {
   return (
@@ -101,6 +102,34 @@ async function isAppShell(res: Response): Promise<boolean> {
   });
 }
 
+function isDocumentUrl(u: string): boolean {
+  try {
+    const p = new URL(u, sw.location.href).pathname.toLowerCase();
+    return p.endsWith('/') || p.endsWith('.html') || p.endsWith('.htm');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * May this response be cached under `url`?
+ *
+ * A captive portal answers *every* URL with the same HTML login page and a 200.
+ * Caching that under a `.js` name poisons the shell permanently: the cached
+ * "script" is HTML, the app never boots, and nothing online can repair it
+ * because the worker keeps serving the poison. So: HTML is never cacheable
+ * for a non-document asset, and documents must pass the app-shell predicate.
+ */
+async function isCacheableAsset(url: string, res: Response): Promise<boolean> {
+  if (!res.ok) return false;
+  const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+  let path = '';
+  try { path = new URL(url, sw.location.href).pathname.toLowerCase(); } catch { path = url.toLowerCase(); }
+  if (/\.(js|mjs|css|wasm|pbf|json|svg|png|woff2?)$/.test(path) && ct.includes('text/html')) return false;
+  if (isDocumentUrl(url)) return isAppShell(res);
+  return true;
+}
+
 /** Every same-origin script or stylesheet the document references. */
 function assetUrlsFrom(html: string, base: string): string[] {
   const out = new Set<string>();
@@ -122,26 +151,45 @@ sw.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(CACHE);
 
-      const put = async (url: string) => {
+      const put = async (url: string): Promise<boolean> => {
         try {
           const res = await fetch(url, { cache: 'reload' });
-          if (res.ok) await cache.put(url, res);
+          if (await isCacheableAsset(url, res)) {
+            await cache.put(url, res);
+            return true;
+          }
+          return false;
         } catch {
           // Skipped rather than failing the install: a partially-cached app that
           // still starts beats a failed registration.
+          return false;
         }
       };
 
-      await Promise.allSettled(SHELL.map(put));
+      const shellResults = await Promise.allSettled(SHELL.map(put));
+      let coreOk = shellResults.some((r) => r.status === 'fulfilled' && r.value);
+      let docHtml = '';
 
       // Then the assets the document references...
       try {
         const res = await fetch('./index.html', { cache: 'reload' });
-        const html = await res.text();
-        await Promise.allSettled(assetUrlsFrom(html, sw.location.href).map(put));
+        if (await isCacheableAsset('./index.html', res)) {
+          docHtml = await res.clone().text();
+          await cache.put('./index.html', res.clone());
+          coreOk = true;
+        }
       } catch {
         // Document unavailable at install; the fetch handler caches on the first
         // successful load instead.
+      }
+      if (docHtml) {
+        const assets = assetUrlsFrom(docHtml, sw.location.href);
+        if (assets.length > 0) {
+          const results = await Promise.allSettled(assets.map(put));
+          // The entry/assets the document names are the core shell: without
+          // them the new worker cannot boot, so it must not take over.
+          if (results.some((r) => r.status === 'fulfilled' && !r.value)) coreOk = false;
+        }
       }
 
       // ...and then everything the build emitted, which is the only way to reach
@@ -161,9 +209,13 @@ sw.addEventListener('install', (event) => {
         // No manifest: the app still starts online and caches on first use.
       }
 
-      // Take over immediately: a waiting worker means the next load uses the new
-      // shell, which is what someone updating the app expects.
-      await sw.skipWaiting();
+      // Take over immediately when the core shell is complete: a waiting worker
+      // means the next load uses the new shell, which is what someone updating
+      // the app expects. If the document or a referenced entry asset failed to
+      // cache (offline install, captive portal), leave the old worker in
+      // control rather than activating a shell that cannot boot; the next
+      // successful install will take over.
+      if (coreOk) await sw.skipWaiting();
     })(),
   );
 });
@@ -173,7 +225,11 @@ sw.addEventListener('activate', (event) => {
     (async () => {
       const names = await caches.keys();
       await Promise.all(
-        names.filter((n) => n.startsWith('canopy-shell-') && n !== CACHE).map((n) => caches.delete(n)),
+        names.filter(
+          (n) =>
+            (n.startsWith('canopy-shell-') && n !== CACHE) ||
+            (n.startsWith('canopy-tts-') && n !== TTS_CACHE),
+        ).map((n) => caches.delete(n)),
       );
       await sw.clients.claim();
     })(),
@@ -231,6 +287,14 @@ sw.addEventListener('fetch', (event) => {
       (async () => {
         try {
           const fresh = await fetch(req);
+          // A 5xx from the server (or a proxy error page) must not replace a
+          // working cached shell: serve the cached app when there is one.
+          if (fresh.status >= 500) {
+            const cache = await caches.open(CACHE);
+            const cached = await cache.match('./index.html', { ignoreVary: true })
+              ?? await cache.match('./', { ignoreVary: true });
+            if (cached) return cached;
+          }
           // Only a document that is actually this app may become the cached shell.
           //
           // Any 200 used to be accepted, and a captive portal answers a navigation
@@ -276,7 +340,7 @@ sw.addEventListener('fetch', (event) => {
       const hit = await lookup(cache);
       if (hit) {
         void fetch(req)
-          .then((res) => { if (res.ok) return cache.put(req, res); })
+          .then(async (res) => { if (await isCacheableAsset(req.url, res)) return cache.put(req, res); })
           .catch(() => { /* offline: the cached copy stands */ });
         return hit;
       }
@@ -284,7 +348,7 @@ sw.addEventListener('fetch', (event) => {
       // alternative — returning anything else — would be serving the wrong bytes
       // for the URL, which is worse than an honest failure.
       const res = await fetch(req);
-      if (res.ok) await cache.put(req, res.clone());
+      if (await isCacheableAsset(req.url, res)) await cache.put(req, res.clone());
       return res;
     })(),
   );
@@ -315,7 +379,9 @@ sw.addEventListener('message', (event) => {
           }
           const res = await fetch(target.href);
           const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-          if (res.ok && !ct.includes('text/html')) {
+          const clRaw = res.headers.get('content-length');
+          const cl = clRaw !== null ? Number(clRaw) : NaN;
+          if (res.ok && !ct.includes('text/html') && !(Number.isFinite(cl) && cl <= 0)) {
             await cache.put(target.href, res);
             cached++;
           } else {

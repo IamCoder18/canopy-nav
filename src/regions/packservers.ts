@@ -24,18 +24,20 @@ export function hostOf(url: string): string {
 export function usePackServers(): {
   servers: PackServer[];
   activeId: string | null;
-  setActive: (id: string) => void;
-  save: (server: PackServer) => void;
-  remove: (id: string) => void;
-  setList: (servers: PackServer[], activeId: string | null) => void;
+  /** Mutators return the persistence problem (null = saved), so a screen can surface a refused write instead of rendering a change that was not stored. */
+  setActive: (id: string) => string | null;
+  save: (server: PackServer) => string | null;
+  remove: (id: string) => string | null;
+  setList: (servers: PackServer[], activeId: string | null) => string | null;
 } {
   const [servers, setServers] = useState<PackServer[]>(readPackServers);
   const [activeId, setactiveId] = useState<string | null>(() => readActivePackServerId() ?? readPackServers()[0]?.id ?? null);
-  const commit = (next: PackServer[], active: string | null) => {
+  const commit = (next: PackServer[], active: string | null): string | null => {
     setServers(next);
     setactiveId(active);
-    writePackServers(next);
-    writeActivePackServerId(active);
+    const problem = writePackServers(next) ?? writeActivePackServerId(active);
+    if (problem) console.warn(`Canopy: pack server settings not saved (${problem}); kept for this session only.`);
+    return problem;
   };
   return {
     servers,
@@ -44,11 +46,11 @@ export function usePackServers(): {
     save: (server) => {
       const exists = servers.some((s) => s.id === server.id);
       const next = exists ? servers.map((s) => (s.id === server.id ? server : s)) : [...servers, server];
-      commit(next, exists ? activeId : server.id);
+      return commit(next, exists ? activeId : server.id);
     },
     remove: (id) => {
       const next = servers.filter((s) => s.id !== id);
-      commit(next, activeId === id ? (next[0]?.id ?? null) : activeId);
+      return commit(next, activeId === id ? (next[0]?.id ?? null) : activeId);
     },
     setList: (next, active) => commit(
       next,

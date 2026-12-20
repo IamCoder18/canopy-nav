@@ -35,7 +35,7 @@
  *     *invented* from a fix that was too far away to place.
  */
 
-import { lineLength, snapAlong, type LatLng } from '../geo';
+import { lineLength, snapAlong, snapAlongNear, type LatLng } from '../geo';
 
 /** Where the car is on the route, and what is left of it. */
 export interface RoutePosition {
@@ -52,11 +52,38 @@ export interface RoutePosition {
    * values derived from the current fix.
    */
   onRoute: boolean;
+  /**
+   * Whether any fix has actually placed the car yet.
+   *
+   * False only on the fresh `startPosition`: the car has no known place on the
+   * line, so the first fix may legitimately be anywhere along it (a route
+   * planned from a custom origin, or fetched while the driver was already
+   * under way). Once placed, `placeOnRoute` windows the snap around the last
+   * placement so one fix cannot teleport the car to a parallel leg.
+   * Optional for back-compat with hand-built positions: absent reads as
+   * "not placed" only when `along` is also 0 (the fresh-start shape).
+   */
+  placed?: boolean;
 }
 
 /** The position of a car that has not moved: at the very start, with all of it left. */
 export function startPosition(line: LatLng[]): RoutePosition {
-  return { along: 0, remaining: lineLength(line), deviation: 0, onRoute: true };
+  return { along: 0, remaining: lineLength(line), deviation: 0, onRoute: true, placed: false };
+}
+
+/**
+ * Fraction (0..1) of the route driven, in **metres**.
+ *
+ * Replaces the old vertex-index fraction (`offroute.progressAlong`): a route
+ * whose geometry is dense at the start and sparse at the end read as mostly
+ * driven while the car was only metres in, and every consumer scaled by it —
+ * travelled geometry, leg selection, remaining time, arrival — was wrong by
+ * the same tessellation factor.
+ */
+export function fractionAlong(line: LatLng[], along: number): number {
+  const total = lineLength(line);
+  if (total <= 0 || line.length < 2) return 0;
+  return Math.max(0, Math.min(1, along / total));
 }
 
 /**
@@ -99,10 +126,25 @@ export function placeOnRoute(
   fix: LatLng,
   prev: RoutePosition,
   threshold: number,
+  /**
+   * How far (metres, either way) from the previous placement a new fix may
+   * place the car. Defaults to 150 m — several fixes' worth at city speed,
+   * far less than the distance between two carriageways' *along* positions
+   * on a doubling-back route. Callers with a speed should pass something
+   * like `max(150, speed * 10)` so a motorway fix stream (30 m per fix, plus
+   * GPS wander) is never windowed out of its own next segment.
+   */
+  windowM = 150,
 ): RoutePosition {
-  if (line.length < 2) return { along: 0, remaining: 0, deviation: 0, onRoute: true };
+  if (line.length < 2) return { along: 0, remaining: 0, deviation: 0, onRoute: true, placed: true };
 
-  const snap = snapAlong(fix, line);
+  // Windowed around the last placement once placed; whole-line only for the
+  // very first fix, when there is no placement to window around (a route
+  // planned from a custom origin may start kilometres from the car).
+  const placed = prev.placed ?? prev.along !== 0;
+  const snap = placed
+    ? snapAlongNear(fix, line, prev.along, windowM)
+    : snapAlong(fix, line);
 
   // Property 3: too far off the line to say where on it the car is. Keep the
   // last trustworthy placement and report the deviation, so the caller can
@@ -122,5 +164,6 @@ export function placeOnRoute(
     remaining: remainingFrom(line, along),
     deviation: snap.dist,
     onRoute: true,
+    placed: true,
   };
 }

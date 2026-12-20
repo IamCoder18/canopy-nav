@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import { type as T, ICON } from '../theme';
 import { IconClose, IconLayers, IconMinus, IconOverview, IconPlus, ManeuverIcon } from '../icons';
-import { focusQuietly } from './focus';
+import { focusQuietly, trapTabKey } from './focus';
 
 export default function TripMenu(props: {
   onSteps: () => void;
@@ -18,6 +18,7 @@ export default function TripMenu(props: {
       tabIndex={-1}
       aria-modal="true"
       aria-label="Trip options"
+      onKeyDown={(e) => { trapTabKey(e, e.currentTarget); }}
       ref={(el) => {
         if (el && !sheetHadFocus.current) {
           sheetHadFocus.current = true;

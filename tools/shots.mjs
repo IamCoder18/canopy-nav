@@ -72,7 +72,7 @@ for (const vpName of vpNames) {
   const vp = VIEWPORTS[vpName.trim()];
   if (!vp) { console.log(`unknown viewport ${vpName}`); continue; }
 
-  const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
   const ctx = await browser.newContext({
     viewport: vp,
     deviceScaleFactor: 1,

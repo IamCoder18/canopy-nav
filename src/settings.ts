@@ -48,6 +48,8 @@ export const SETTINGS_KEYS = {
   searchProvider: `${PREFIX}searchProvider`,
   searchApiKey: `${PREFIX}searchApiKey`,
   searchEndpoint: `${PREFIX}searchEndpoint`,
+  /** Single-JSON search settings (provider+key+endpoint written atomically). */
+  search: `${PREFIX}search`,
 } as const;
 
 /** The fallback policy is part of the engine selection object. */
@@ -105,10 +107,22 @@ export interface Store {
 export function defaultStore(): Store | null {
   try {
     if (typeof localStorage === 'undefined') return null;
-    // Touch it: Safari's private mode has the object but throws on write.
-    const probe = `${PREFIX}__probe`;
-    localStorage.setItem(probe, '1');
-    localStorage.removeItem(probe);
+    // A store that refuses *reads* is unusable; a store that merely refuses
+    // the probe write (quota full, private mode) may still hold readable
+    // values, and nulling it would discard every saved setting instead of
+    // just failing the next write (which `persist` already reports).
+    try {
+      localStorage.getItem(`${PREFIX}__probe`);
+    } catch {
+      return null;
+    }
+    try {
+      const probe = `${PREFIX}__probe`;
+      localStorage.setItem(probe, '1');
+      localStorage.removeItem(probe);
+    } catch {
+      // Quota/private-mode: reads still work; writes report through persist.
+    }
     return localStorage;
   } catch {
     return null;
@@ -405,6 +419,24 @@ export interface PackServer extends PackServiceSettings {
 const PACK_SERVERS_KEY = `${PREFIX}packServers`;
 const ACTIVE_PACK_SERVER_KEY = `${PREFIX}activePackServer`;
 
+/**
+ * Stable-per-store id for the legacy-migrated server. The migration persists
+ * immediately, but when that write is refused (quota, null store) every read
+ * would otherwise mint a fresh random id and the "same" server would look
+ * like a new one on each read within the session.
+ */
+const legacyIds = new WeakMap<object, string>();
+let legacyIdNoStore: string | null = null;
+function legacyMigratedId(store: Store | null): string {
+  if (!store) return (legacyIdNoStore ??= packServerId());
+  let id = legacyIds.get(store);
+  if (!id) {
+    id = packServerId();
+    legacyIds.set(store, id);
+  }
+  return id;
+}
+
 /** A local id for a new pack server. Random, not derived from anything. */
 export function packServerId(): string {
   return `srv_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
@@ -443,7 +475,7 @@ export function readPackServers(store: Store | null = defaultStore()): PackServe
     const url = typeof legacy.url === 'string' ? legacy.url.trim() : '';
     const apiKey = typeof legacy.apiKey === 'string' ? legacy.apiKey.trim() : '';
     if (!url && !apiKey) return [];
-    const migrated: PackServer[] = [{ id: packServerId(), name: hostName(url), url, apiKey }];
+    const migrated: PackServer[] = [{ id: legacyMigratedId(store), name: hostName(url), url, apiKey }];
     persist(store, PACK_SERVERS_KEY, JSON.stringify(migrated));
     return migrated;
   } catch { return []; }
@@ -787,17 +819,32 @@ function baseSavedLists(store: Store | null, currentLists?: readonly SavedList[]
   return readSavedLists(store);
 }
 
-export function savePlaceToList(
+export interface SavePlaceResult {
+  /** True only when the place was saved *and persisted*. */
+  ok: boolean;
+  lists: SavedList[];
+  /** Why it did not persist (quota/storage), or why it was refused. */
+  error: string | null;
+}
+
+/**
+ * Checked variant: reports whether the save actually persisted, so callers
+ * do not toast "Saved" for a write quota rejected. `lists` is always the
+ * in-memory result (the established null-store fallback keeps working).
+ */
+export function savePlaceToListChecked(
   listId: string,
   place: SavedPlace,
   store: Store | null = defaultStore(),
   currentLists?: readonly SavedList[],
-): SavedList[] {
+): SavePlaceResult {
   const current = baseSavedLists(store, currentLists);
   const label = place.label.slice(0, 80).trim();
-  if (!isFiniteLonLat(place.pos) || !label) return current;
+  if (!isFiniteLonLat(place.pos) || !label) {
+    return { ok: false, lists: current, error: 'That is not a valid place to save.' };
+  }
   const target = current.find((l) => l.id === listId);
-  if (!target) return current;
+  if (!target) return { ok: false, lists: current, error: 'That list no longer exists.' };
 
   const entry: SavedListPlace = {
     id: typeof place.id === 'string' && place.id.trim() ? place.id.trim() : makeSavedId('plc'),
@@ -811,8 +858,20 @@ export function savePlaceToList(
     const filtered = l.places.filter((p) => !isSameSavedPlace(p, entry));
     return { ...l, places: [entry, ...filtered] };
   });
-  writeSavedLists(next, store);
-  return next;
+  const problem = writeSavedLists(next, store);
+  return { ok: problem === null, lists: next, error: problem };
+}
+
+export function savePlaceToList(
+  listId: string,
+  place: SavedPlace,
+  store: Store | null = defaultStore(),
+  currentLists?: readonly SavedList[],
+  onError?: (msg: string) => void,
+): SavedList[] {
+  const result = savePlaceToListChecked(listId, place, store, currentLists);
+  if (!result.ok && result.error && onError) onError(result.error);
+  return result.lists;
 }
 
 export function removePlaceFromList(
@@ -920,29 +979,47 @@ const SEARCH_PROVIDERS: ReadonlySet<OnlineSearchProvider> = new Set([
   'photon', 'nominatim', 'here', 'mapbox', 'custom',
 ]);
 
-export function readSearchSettings(store: Store | null = defaultStore()): SearchSettings {
-  const rawProvider = (safeGet(store, SETTINGS_KEYS.searchProvider) ?? '').trim();
-  const provider: OnlineSearchProvider = SEARCH_PROVIDERS.has(rawProvider as OnlineSearchProvider)
-    ? (rawProvider as OnlineSearchProvider)
-    : DEFAULT_SEARCH_SETTINGS.provider;
+function sanitizeSearchSettings(raw: Partial<SearchSettings> | null | undefined): SearchSettings {
+  const provider: OnlineSearchProvider =
+    raw && typeof raw.provider === 'string' && SEARCH_PROVIDERS.has(raw.provider as OnlineSearchProvider)
+      ? (raw.provider as OnlineSearchProvider)
+      : DEFAULT_SEARCH_SETTINGS.provider;
   return {
     provider,
-    apiKey: (safeGet(store, SETTINGS_KEYS.searchApiKey) ?? '').trim(),
-    endpoint: (safeGet(store, SETTINGS_KEYS.searchEndpoint) ?? '').trim(),
+    apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : '',
+    endpoint: typeof raw?.endpoint === 'string' ? raw.endpoint.trim() : '',
   };
+}
+
+export function readSearchSettings(store: Store | null = defaultStore()): SearchSettings {
+  // Preferred: the single-JSON key (one write, so provider/key/endpoint can
+  // never be torn across quota failures). Legacy: the three separate keys.
+  const raw = safeGet(store, SETTINGS_KEYS.search);
+  if (raw !== null) {
+    try {
+      return sanitizeSearchSettings(JSON.parse(raw) as Partial<SearchSettings>);
+    } catch {
+      return { ...DEFAULT_SEARCH_SETTINGS };
+    }
+  }
+  return sanitizeSearchSettings({
+    provider: (safeGet(store, SETTINGS_KEYS.searchProvider) ?? '').trim() as OnlineSearchProvider,
+    apiKey: safeGet(store, SETTINGS_KEYS.searchApiKey) ?? '',
+    endpoint: safeGet(store, SETTINGS_KEYS.searchEndpoint) ?? '',
+  });
 }
 
 export function writeSearchSettings(
   next: SearchSettings,
   store: Store | null = defaultStore(),
 ): string | null {
-  const provider: OnlineSearchProvider = SEARCH_PROVIDERS.has(next.provider)
-    ? next.provider
-    : DEFAULT_SEARCH_SETTINGS.provider;
-  const key = next.apiKey.trim();
-  const ep = next.endpoint.trim();
-  const err1 = persist(store, SETTINGS_KEYS.searchProvider, provider);
-  const err2 = key ? persist(store, SETTINGS_KEYS.searchApiKey, key) : clearThen(store, SETTINGS_KEYS.searchApiKey);
-  const err3 = ep ? persist(store, SETTINGS_KEYS.searchEndpoint, ep) : clearThen(store, SETTINGS_KEYS.searchEndpoint);
-  return err1 ?? err2 ?? err3;
+  const value = sanitizeSearchSettings(next);
+  const err = persist(store, SETTINGS_KEYS.search, JSON.stringify(value));
+  if (err) return err;
+  // Migration cleanup: the legacy split keys are removed once the atomic
+  // value landed, so a downgraded build still finds... nothing stale.
+  clear(SETTINGS_KEYS.searchProvider, store);
+  clear(SETTINGS_KEYS.searchApiKey, store);
+  clear(SETTINGS_KEYS.searchEndpoint, store);
+  return null;
 }

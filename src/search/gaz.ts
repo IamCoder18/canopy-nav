@@ -327,6 +327,7 @@ function scoreComposite(e: GazEntry, q: ParsedQuery, nameNorm: string, nameToks:
   let sawPostcode = false;
   let sawCatOrCuisine = false;
   let dropped = 0;
+  let droppedCount = 0;
 
   for (const qt of q.toks) {
     const pm = bestTokenMatch(qt, primaryToks);
@@ -345,12 +346,18 @@ function scoreComposite(e: GazEntry, q: ParsedQuery, nameNorm: string, nameToks:
       else if (cm) sawCatOrCuisine = true;
     } else if (isNumeric(qt) && q.toks.length >= 2) {
       dropped += 60;
+      droppedCount++;
     } else {
       return null;
     }
   }
 
-  if (primaryMatched.length > 0 && ctxMatchedCount > 0) {
+  // Tokens split across name + brand/branch (e.g. "walmart supercentre" on
+  // name "Supercentre", brand "Walmart") match the primary union collectively
+  // with no context token at all — full query coverage across the primary
+  // fields qualifies without requiring a stray context hit.
+  const primaryCoversQuery = primaryMatched.length + droppedCount >= q.toks.length;
+  if (primaryMatched.length > 0 && (ctxMatchedCount > 0 || primaryCoversQuery)) {
     const subQuery: ParsedQuery = { norm: primaryMatched.join(' '), toks: primaryMatched };
     let bestPrimary: number | null = null;
     for (const pf of primaryFields) {

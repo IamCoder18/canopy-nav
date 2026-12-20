@@ -346,8 +346,25 @@ async function auditScreen(page, sample, vpName, screenName) {
   /* 5 — overlapping interactive elements. */
   const overlaps = await page.evaluate(() => {
     const out = [];
+    // Visible rect: layout rect clipped by every scrollable/hidden ancestor.
+    // A row scrolled below the fold inside a capped panel (layers sheet in a
+    // short landscape viewport) has a layout rect over the trip sheet but is
+    // clipped away and unreachable there — not an overlap a user can hit.
+    const visibleRect = (e, r) => {
+      let { top, bottom, left, right } = r;
+      for (let p = e.parentElement; p; p = p.parentElement) {
+        const cs = getComputedStyle(p);
+        const clipY = ['auto', 'scroll', 'hidden', 'clip'].includes(cs.overflowY);
+        const clipX = ['auto', 'scroll', 'hidden', 'clip'].includes(cs.overflowX);
+        if (!clipY && !clipX) continue;
+        const pr = p.getBoundingClientRect();
+        if (clipY) { top = Math.max(top, pr.top); bottom = Math.min(bottom, pr.bottom); }
+        if (clipX) { left = Math.max(left, pr.left); right = Math.min(right, pr.right); }
+      }
+      return { top, bottom, left, right, width: right - left, height: bottom - top };
+    };
     const items = [...document.querySelectorAll('button, input, [role="button"], [role="radio"], [role="option"]')]
-      .map((e) => ({ e, r: e.getBoundingClientRect(), cs: getComputedStyle(e) }))
+      .map((e) => ({ e, r: visibleRect(e, e.getBoundingClientRect()), cs: getComputedStyle(e) }))
       .filter(({ r, cs }) => r.width > 3 && r.height > 3 && cs.visibility !== 'hidden' && cs.display !== 'none');
     const name = (e) => (e.getAttribute('aria-label') || e.textContent || e.className || e.tagName)
       .trim().replace(/\s+/g, ' ').slice(0, 26);
@@ -399,7 +416,7 @@ async function auditScreen(page, sample, vpName, screenName) {
 /* ------------------------------------------------------------------- main */
 
 for (const [vpName, vp] of Object.entries(VIEWPORTS)) {
-  const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
   const ctx = await browser.newContext({
     viewport: vp,
     permissions: ['geolocation'],

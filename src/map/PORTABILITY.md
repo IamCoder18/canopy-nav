@@ -3,7 +3,22 @@
 `style.ts` constructs style-spec v8 dictionaries. Online and offline layers use
 the same palettes/filters/width ramps. `offlineStyleSpec(overlays, pmtilesUrl)`
 changes only the basemap source and `source-layer`s, not navigation overlays.
-OSM attribution is declared on sources and displayed by the renderer control.
+Imported-tile roads (`canopy-osm-roads` on the online style) are ordered
+*under* the navigation overlays. OSM attribution is declared on sources and
+displayed by the renderer control.
+
+Offline labels use the bundled glyphs at
+`${BASE_URL}fonts/{fontstack}/{range}.pbf` (`BUNDLED_GLYPHS_URL`: Noto Sans
+Regular/Bold in `public/fonts/`), passed as `glyphsUrl` only when the offline
+style is built — the `glyphs` key is absent entirely when it is omitted
+(MapLibre's validator rejects `glyphs: undefined`). PMTiles label layers read
+`roads`/`place`/`poi`; the legacy GeoJSON mode has a `canopy-osm` road-label
+layer that draws nothing until `roadsToGeoJSON` emits a `name` property.
+Satellite/terrain modes requested offline fall back to the offline vector
+drawing (no offline raster source exists) and report `'offline'` honestly.
+The server PMTiles emit `class` values `motorway_link`…`tertiary_link` and a
+uint64 `render_height` tag on buildings (from `height`/`building:levels`),
+which the offline building extrusion consumes.
 
 `MapView.tsx` is the JS adapter: camera events, follow projection, DOM container,
 and `addProtocol`. These lifecycle/gesture/projection APIs are JS-specific and

@@ -81,7 +81,14 @@ export class WorkerSession implements OrtSession {
   static async start(modelUrl: string, timeoutMs = 120_000): Promise<WorkerSession> {
     const worker = new Worker(new URL('./synth.worker.ts', import.meta.url), { type: 'module' });
     const session = new WorkerSession(worker);
-    await session.rpc('init', { modelUrl }, timeoutMs);
+    try {
+      await session.rpc('init', { modelUrl }, timeoutMs);
+    } catch (e) {
+      // Terminate before the caller falls back to the main thread: a wedged
+      // worker left running would keep burning CPU next to the fallback.
+      session.terminate();
+      throw e;
+    }
     return session;
   }
 
@@ -112,6 +119,9 @@ export class WorkerSession implements OrtSession {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`synthesis worker: ${type} timed out after ${timeoutMs} ms`));
+        // A worker that missed its deadline is wedged, not slow: stop it (and
+        // fail anything else in flight) rather than leaving it spinning.
+        this.terminate();
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (v) => {
@@ -129,6 +139,9 @@ export class WorkerSession implements OrtSession {
 
   /** Stop the worker. A finished app does not leave a synthesizer running. */
   terminate(): void {
+    const err = new Error('synthesis worker terminated');
+    for (const p of this.pending.values()) p.reject(err);
+    this.pending.clear();
     this.worker.terminate();
   }
 }

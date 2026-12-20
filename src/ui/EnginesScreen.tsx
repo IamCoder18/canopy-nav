@@ -6,6 +6,7 @@ import {
   type EngineSelection, type EngineId, type EngineProbe,
 } from '../nav/engines';
 import { validateEndpoint } from '../settings';
+import { radioGroupKey } from './focus';
 import { type as T, DP, ICON } from '../theme';
 import { IconBack, IconTraffic, IconFile } from '../icons';
 
@@ -109,7 +110,7 @@ export default function EnginesScreen(props: {
         )}
 
         <div className="section-head" style={T.body3m}>Route with</div>
-        <div role="radiogroup" aria-label="Route with">
+        <div role="radiogroup" aria-label="Route with" onKeyDown={(e) => { radioGroupKey(e, e.currentTarget); }}>
         {statuses.map((s) => (
           <button
             key={s.id}
@@ -140,7 +141,7 @@ export default function EnginesScreen(props: {
         </div>
 
         <div className="section-head" style={T.body3m}>If it cannot route</div>
-        <div className="seg" role="radiogroup" aria-label="If it cannot route">
+        <div className="seg" role="radiogroup" aria-label="If it cannot route" onKeyDown={(e) => { radioGroupKey(e, e.currentTarget); }}>
           <button
             role="radio"
             aria-checked={props.selection.allowFallback}
@@ -260,8 +261,8 @@ export default function EnginesScreen(props: {
                 ? 'turn-by-turn available'
                 : 'no turn-by-turn from this engine'}
             </div>
-            {props.provenance.attempts.map((a) => (
-              <div key={a.engine} style={{ ...T.sub3, color: 'var(--ink-secondary)', marginBottom: DP.P1 / 2 }}>
+            {props.provenance.attempts.map((a, attemptIdx) => (
+              <div key={`${a.engine}-${attemptIdx}`} style={{ ...T.sub3, color: 'var(--ink-secondary)', marginBottom: DP.P1 / 2 }}>
                 <span
                   style={{
                     color: a.outcome === 'served'

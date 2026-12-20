@@ -30,6 +30,9 @@ const config: CapacitorConfig = {
   },
   server: {
     androidScheme: 'https',
+    // Cleartext stays enabled deliberately for self-hosted LAN pack/valhalla
+    // servers (Settings warns when a configured server is plain HTTP);
+    // mixed content likewise, for those same user-entered endpoints.
     cleartext: true,
   },
   plugins: {

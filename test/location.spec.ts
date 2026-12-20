@@ -49,4 +49,70 @@ describe('watchDevice native location bridge', () => {
     );
     expect(fixes).toHaveLength(1);
   });
+
+  it('preserves a missing heading as null instead of inventing north', () => {
+    const target = new EventTarget();
+    g.window = target;
+    const clearWatch = vi.fn();
+    const watchPosition = vi.fn(() => 7);
+    if (!g.navigator) g.navigator = {};
+    g.navigator.geolocation = { watchPosition, clearWatch };
+
+    const fixes: Fix[] = [];
+    const stop = watchDevice((f) => fixes.push(f), () => {});
+    target.dispatchEvent(
+      new CustomEvent('canopy:location', { detail: { lat: 51.05, lon: -114.07, speed: 3, ts: 1000 } }),
+    );
+    expect(fixes[0].heading).toBeNull();
+    stop();
+  });
+
+  it('derives speed from positions when the receiver reports none', () => {
+    const target = new EventTarget();
+    g.window = target;
+    if (!g.navigator) g.navigator = {};
+    let success: ((p: unknown) => void) | null = null;
+    const watchPosition = vi.fn((ok: (p: unknown) => void) => { success = ok; return 9; });
+    const clearWatch = vi.fn();
+    g.navigator.geolocation = { watchPosition, clearWatch };
+
+    const fixes: Fix[] = [];
+    const stop = watchDevice((f) => fixes.push(f), () => {});
+    const at = (lon: number, ts: number) => success!({
+      coords: { longitude: lon, latitude: 51.05, speed: null, heading: null, accuracy: 5 },
+      timestamp: ts,
+    });
+    at(-114.07, 1000);
+    at(-114.069, 2000); // ~70 m in 1 s
+    at(-114.068, 3000);
+    expect(fixes).toHaveLength(3);
+    expect(fixes[0].speed).toBe(0);
+    expect(fixes[2].speed).toBeGreaterThan(30);
+    expect(fixes[2].heading).toBeNull();
+    stop();
+  });
+
+  it('ignores a browser fix moments after a native one (dual-source dedupe)', () => {
+    const target = new EventTarget();
+    g.window = target;
+    if (!g.navigator) g.navigator = {};
+    let success: ((p: unknown) => void) | null = null;
+    const watchPosition = vi.fn((ok: (p: unknown) => void) => { success = ok; return 11; });
+    const clearWatch = vi.fn();
+    g.navigator.geolocation = { watchPosition, clearWatch };
+
+    const fixes: Fix[] = [];
+    const stop = watchDevice((f) => fixes.push(f), () => {});
+    target.dispatchEvent(
+      new CustomEvent('canopy:location', { detail: { lat: 51.05, lon: -114.07, heading: 90, speed: 12.5, ts: 5000 } }),
+    );
+    success!({
+      coords: { longitude: -114.07, latitude: 51.05, speed: null, heading: null, accuracy: 5 },
+      timestamp: 5100,
+    });
+    // Only the native fix landed.
+    expect(fixes).toHaveLength(1);
+    expect(fixes[0].heading).toBe(90);
+    stop();
+  });
 });

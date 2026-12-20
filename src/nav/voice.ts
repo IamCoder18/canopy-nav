@@ -277,8 +277,22 @@ export function isSpeaking(): boolean {
  * with the distance the driver is actually at. Round numbers here are what keep
  * the engine from talking over itself every second.
  */
-export function voiceKey(instruction: string, metres: number, units: 'metric' | 'imperial'): string {
-  return `${instruction}@${announceBand(metres, units)}`;
+export function voiceKey(
+  instruction: string,
+  metres: number,
+  units: 'metric' | 'imperial',
+  /**
+   * Maneuver identity (route + maneuver index) when the caller knows it.
+   *
+   * Instruction text alone is not identity: "Turn right onto Main Street"
+   * occurs twice on one route, and the second occurrence's prompts were
+   * suppressed as repeats of the first. With a context the key distinguishes
+   * them; without one (legacy callers/tests) the key is exactly as before.
+   */
+  context?: string,
+): string {
+  const band = announceBand(metres, units);
+  return context ? `${instruction}@${context}@${band}` : `${instruction}@${band}`;
 }
 
 /**

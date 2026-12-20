@@ -101,6 +101,8 @@ const context = await browser.newContext({
   permissions: ['geolocation'],
   geolocation: { latitude: 51.503, longitude: -1.399, accuracy: 8 },
 });
+// Opt in to the drive simulator (dev/harness-only in the app; see simulate.ts).
+await context.addInitScript(() => { window.__CANOPY_ALLOW_SIMULATOR__ = true; });
 const page = await context.newPage();
 
 const pageErrors = [];

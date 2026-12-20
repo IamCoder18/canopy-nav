@@ -231,6 +231,29 @@ describe('localToRoute', () => {
 });
 
 describe('resolveRoute — local provider', () => {
+  it('chains legs through waypoints instead of dropping them', async () => {
+    // FROM (0,0) → mid (0.005,0) → TO (0.01,0) on the 3-node fixture. The
+    // offline fallback used to call routeOnGraph(from, to) and silently
+    // discard the stop; now each leg is routed and concatenated.
+    const out = await resolveRoute(
+      { from: FROM, to: TO, provider: 'local', waypoints: [[0.005, 0]] },
+      dataset(),
+      {},
+    );
+    expect(out.used).toBe('local');
+    const geom = out.route.geometry;
+    expect(geom.length).toBeGreaterThanOrEqual(3);
+    // The waypoint is on the joined geometry, and the joint is not duplicated.
+    expect(geom.some(([x, y]) => x === 0.005 && y === 0)).toBe(true);
+    expect(geom[geom.length - 1]).toEqual(TO);
+    for (let i = 1; i < geom.length; i++) {
+      expect(geom[i]).not.toEqual(geom[i - 1]);
+    }
+    // One leg in the normalised route, carrying the summed time/metres.
+    expect(out.route.legs).toHaveLength(1);
+    expect(out.route.summary.time).toBeGreaterThan(0);
+  });
+
   it('routes locally and never touches the network', async () => {
     const out = await resolveRoute({ from: FROM, to: TO, provider: 'local' }, dataset(), {});
     expect(fetchMock).not.toHaveBeenCalled();

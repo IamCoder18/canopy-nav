@@ -12,7 +12,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const server = await createServer({ root, server: { port: 5199 }, logLevel: 'error' });
 await server.listen();
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined });
 // Must match test/e2e.mjs: the fixture sits near Edinburgh, and without a real fix
 // inside its bounds the app falls back to a simulated Calgary position, which is
 // (correctly) a cross-ocean route the offline engine refuses.

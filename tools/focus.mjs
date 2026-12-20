@@ -56,7 +56,7 @@ const FOCUS_INFO = () => {
   };
 };
 
-const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 const ctx = await browser.newContext({
   viewport: { width: 1280, height: 720 },
   permissions: ['geolocation'],
@@ -69,10 +69,17 @@ page.on('pageerror', (e) => errors.push(String(e.message)));
 console.log('\n=== keyboard ===');
 await page.goto(BASE, { waitUntil: 'networkidle' });
 await page.waitForTimeout(2000);
+// Fresh profiles land in the OOBE flow, which covers the launcher this suite
+// drives — skip it the way a returning user would not see it.
+await page.getByRole('button', { name: 'Skip', exact: true }).first().click().catch(() => {});
+await page.waitForTimeout(600);
 
 // Load a map so the launcher is in its everyday state.
 const importBtn = await page.$('button.home-chip:has-text("Import")');
 if (importBtn) await importBtn.click();
+await page.waitForTimeout(400);
+// The import hub routes raw extracts behind their deprecated entry.
+await page.click('text=Import raw').catch(() => {});
 await page.waitForTimeout(400);
 const input = await page.$('input[type=file]');
 if (input) {

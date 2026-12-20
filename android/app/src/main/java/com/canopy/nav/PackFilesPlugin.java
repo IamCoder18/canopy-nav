@@ -60,7 +60,7 @@ public class PackFilesPlugin extends Plugin {
         Double offset = call.getDouble("offset", -1.0);
         Integer length = call.getInt("length", -1);
         if (!path.matches("canopy-bundles/[a-zA-Z0-9_-]+/[a-zA-Z0-9][a-zA-Z0-9_.-]*")
-                || offset < 0 || offset != Math.floor(offset) || length < 0 || length > 32 * 1024 * 1024) {
+                || offset < 0 || offset != Math.floor(offset) || length < 0 || length > 4 * 1024 * 1024) {
             call.reject("Invalid artifact range"); return;
         }
         try {
@@ -92,6 +92,10 @@ public class PackFilesPlugin extends Plugin {
         final String urlString = call.getString("url", "");
         final String path = call.getString("path", "");
         final JSObject headers = call.getObject("headers");
+        final Double maxBytesObj = call.getDouble("maxBytes");
+        final long maxBytes = (maxBytesObj != null && maxBytesObj > 0)
+                ? maxBytesObj.longValue()
+                : 2L * 1024 * 1024 * 1024;
 
         if (urlString == null || (!urlString.startsWith("https://") && !urlString.startsWith("http://"))) {
             call.reject("Invalid download URL");
@@ -122,7 +126,7 @@ public class PackFilesPlugin extends Plugin {
         }
 
         try {
-            downloadExecutor.execute(() -> streamDownload(call, urlString, path, headers, targetFile));
+            downloadExecutor.execute(() -> streamDownload(call, urlString, path, headers, targetFile, maxBytes));
         } catch (RejectedExecutionException error) {
             call.reject("Download rejected", error);
         }
@@ -133,7 +137,8 @@ public class PackFilesPlugin extends Plugin {
             String urlString,
             String path,
             JSObject headers,
-            File targetFile) {
+            File targetFile,
+            long maxBytes) {
         if (destroyed) {
             call.reject("Download cancelled");
             return;
@@ -184,6 +189,22 @@ public class PackFilesPlugin extends Plugin {
             }
 
             long total = readContentLength(conn);
+            if (total > maxBytes) {
+                call.reject("Download exceeds the size limit (" + total + " > " + maxBytes + " bytes)");
+                return;
+            }
+            if (total > 0) {
+                // Free-space precheck before streaming gigabytes into a full disk.
+                try {
+                    StatFs statFs = new StatFs(parent.getAbsolutePath());
+                    if (statFs.getAvailableBytes() < total) {
+                        call.reject("Not enough free space for this download");
+                        return;
+                    }
+                } catch (Exception ignored) {
+                    // Precheck is advisory; the streaming cap below still applies.
+                }
+            }
             long received = 0L;
             long lastEmitMs = 0L;
             byte[] buffer = new byte[BUFFER_BYTES];
@@ -196,8 +217,12 @@ public class PackFilesPlugin extends Plugin {
                         call.reject("Download cancelled");
                         return;
                     }
-                    out.write(buffer, 0, read);
                     received += read;
+                    if (received > maxBytes) {
+                        call.reject("Download exceeds the size limit");
+                        return;
+                    }
+                    out.write(buffer, 0, read);
                     long now = System.currentTimeMillis();
                     if (now - lastEmitMs >= PROGRESS_INTERVAL_MS) {
                         lastEmitMs = now;

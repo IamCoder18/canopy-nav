@@ -123,6 +123,35 @@ describe('estimateTraffic', () => {
     expect(sentBodies[1].date_time).toBeUndefined();
   });
 
+  it('never labels non-live timing as live, however large the saving', async () => {
+    // Distinct alternates with diverging free-flow times prove the paths
+    // differ, not that congestion was measured. Without mode:'now' (no
+    // date_time sent) the verdict caps at 'estimated'.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200,
+      json: async () => ({
+        trip: {
+          units: 'km',
+          summary: { length: 1, time: 600, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 },
+          legs: [{ maneuvers: [{ type: 1, instruction: 'Go', begin_shape_index: 0, end_shape_index: 1, length: 1, time: 600 }], summary: { length: 1, time: 600, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 }, shape: 'oh`eBoh`eB' }],
+        },
+        alternatives: [{
+          trip: {
+            units: 'km',
+            summary: { length: 1, time: 100, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 },
+            legs: [{ maneuvers: [{ type: 1, instruction: 'Go', begin_shape_index: 0, end_shape_index: 1, length: 1, time: 100 }], summary: { length: 1, time: 100, min_lat: 0, min_lon: 0, max_lat: 0, max_lon: 1 }, shape: 'oh`eBoh`fB' }],
+          },
+        }],
+      }),
+    })));
+    const res = await routeWithTraffic([0, 0], [0.01, 0], {
+      endpoint: 'https://example.test', offline: false,
+    });
+    expect(res).not.toBeNull();
+    expect(res!.secondsSaved).toBeGreaterThan(60);
+    expect(res!.confidence).toBe('estimated');
+  });
+
   it('uses a non-overlapping tail bin aligned to BIN multiples (e.g. 12 points -> [0,8] + [8,11])', () => {
     const pts = makePoints(12);
     const route = makeRoute(pts, [

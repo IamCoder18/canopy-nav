@@ -31,6 +31,10 @@ const HOST = process.env.HOST || '0.0.0.0';
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  // The ONNX Runtime build is an `.mjs` loaded as a module script/worker:
+  // strict MIME checking rejects the octet-stream fallback, which silently
+  // killed voice guidance on every serve.mjs-served build (found by probe).
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json',
   '.wasm': 'application/wasm',

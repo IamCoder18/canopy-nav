@@ -16,7 +16,7 @@ const { chromium } = require('playwright-core');
 
 const BASE = process.env.PROBE_BASE ?? 'http://127.0.0.1:8137';
 
-const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 const ctx = await browser.newContext({
   viewport: { width: 1280, height: 720 },
   permissions: ['geolocation'],

@@ -17,7 +17,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { validateStyleMin } from '@maplibre/maplibre-gl-style-spec';
-import { DAY, navOverlays, offlineStyleSpec, overlays, roadClassColour } from '../src/map/style';
+import { BUNDLED_GLYPHS_URL, DAY, navOverlays, offlineStyleSpec, overlays, roadClassColour } from '../src/map/style';
 
 /**
  * The real style, built by the real function.
@@ -282,5 +282,49 @@ describe('day theme, PMTiles 3D/landuse, glyphs, and new overlay layers', () => 
     expect(labeled.layers.find((l) => l.id === 'canopy-place-labels')?.['source-layer']).toBe('place');
     expect(labeled.layers.find((l) => l.id === 'canopy-poi-labels')?.['source-layer']).toBe('poi');
     expect(validateStyleMin(labeled as never)).toEqual([]);
+  });
+
+  it('draws imported tile roads UNDER the nav overlays, never over route/puck/pin', () => {
+    const ids = overlays().map((l) => l.id);
+    const osm = ids.indexOf('canopy-osm-roads');
+    expect(osm).toBeGreaterThanOrEqual(0);
+    for (const above of ['canopy-route', 'canopy-route-casing', 'canopy-location', 'canopy-pin', 'canopy-destination']) {
+      expect(osm, `${above} must paint over canopy-osm-roads`).toBeLessThan(ids.indexOf(above));
+    }
+  });
+
+  it('declares no canopy-avoid layers or source (nothing ever populated it)', () => {
+    expect(overlays().some((l) => l.id.startsWith('canopy-avoid'))).toBe(false);
+    expect(navOverlays().some((l) => l.id.startsWith('canopy-avoid'))).toBe(false);
+  });
+
+  it('bundled glyphs: labels present with BUNDLED_GLYPHS_URL, and no glyphs key when omitted', () => {
+    expect(BUNDLED_GLYPHS_URL).toContain('{fontstack}');
+    expect(BUNDLED_GLYPHS_URL).toContain('{range}.pbf');
+    expect(BUNDLED_GLYPHS_URL).toContain('fonts/');
+    const withGlyphs = offlineStyleSpec(navOverlays(), 'pmtiles://canopy-pack://test', {
+      glyphsUrl: BUNDLED_GLYPHS_URL,
+    }) as unknown as { glyphs?: string; layers: { id: string }[] };
+    expect(withGlyphs.glyphs).toBe(BUNDLED_GLYPHS_URL);
+    expect(withGlyphs.layers.some((l) => l.id === 'canopy-road-labels')).toBe(true);
+    expect(validateStyleMin(withGlyphs as never)).toEqual([]);
+    // Legacy GeoJSON mode gets its (currently name-less) road label layer.
+    const legacy = offlineStyleSpec(navOverlays(), undefined, { glyphsUrl: BUNDLED_GLYPHS_URL }) as unknown as {
+      glyphs?: string;
+      layers: { id: string; source?: string }[];
+    };
+    expect(legacy.layers.find((l) => l.id === 'canopy-road-labels-legacy')?.source).toBe('canopy-osm');
+    expect(validateStyleMin(legacy as never)).toEqual([]);
+    // Omitted entirely: no key at all (validateStyleMin rejects glyphs:undefined).
+    const omitted = offlineStyleSpec(navOverlays()) as unknown as { glyphs?: string };
+    expect('glyphs' in omitted).toBe(false);
+  });
+
+  it('the class-colour match covers every link class the server can emit', () => {
+    const expr = roadClassColour();
+    const labels = expr.slice(2, -1).filter((_, i) => i % 2 === 0);
+    for (const klass of ['motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link']) {
+      expect(labels, klass).toContain(klass);
+    }
   });
 });

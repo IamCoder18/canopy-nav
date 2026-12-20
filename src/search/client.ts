@@ -77,6 +77,35 @@ class SearchClient {
   private synced = new Map<string, { name: string; gazRef: readonly GazEntry[]; searchDb?: string }>();
   private catCacheKey = '';
   private catCache: CategorySummary[] | null = null;
+  private readonly gazIds = new WeakMap<object, number>();
+  private nextGazId = 1;
+
+  /** Identity token for a gazetteer array (same array -> same token). */
+  private gazRefId(gaz: readonly GazEntry[]): string {
+    let id = this.gazIds.get(gaz);
+    if (id === undefined) {
+      id = this.nextGazId++;
+      this.gazIds.set(gaz, id);
+    }
+    return `g${id}`;
+  }
+
+  /**
+   * Tear the worker down and forget everything it was told, so the next call
+   * recreates it and re-syncs every region from scratch. A crashed worker
+   * that kept its `synced` map would otherwise never be re-sent the regions
+   * it lost, and every later search would silently return nothing.
+   */
+  private resetWorker(err: Error): void {
+    const w = this.worker;
+    this.worker = null;
+    try { w?.terminate(); } catch { /* already gone */ }
+    for (const p of this.pending.values()) p.reject(err);
+    this.pending.clear();
+    this.synced.clear();
+    this.catCacheKey = '';
+    this.catCache = null;
+  }
 
   private ensureWorker(): Worker | null {
     if (this.worker) return this.worker;
@@ -92,10 +121,7 @@ class SearchClient {
         else p.reject(new Error(msg.error));
       };
       w.onerror = (ev) => {
-        const err = new Error(ev.message || 'Search worker failed');
-        for (const p of this.pending.values()) p.reject(err);
-        this.pending.clear();
-        this.worker = null;
+        this.resetWorker(new Error(ev.message || 'Search worker failed'));
       };
       this.worker = w;
       return w;
@@ -111,11 +137,25 @@ class SearchClient {
     }
     const reqId = this.nextReqId++;
     return new Promise<T>((resolve, reject) => {
+      // A wedged worker (no reply, no error) must not hang search forever:
+      // reject, terminate, and drop sync state so the next call resyncs.
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        reject(new Error('Search worker timed out'));
+        this.resetWorker(new Error('Search worker timed out'));
+      }, 30_000);
       this.pending.set(reqId, {
-        resolve: resolve as (v: unknown) => void,
-        reject,
+        resolve: (v) => { clearTimeout(timer); (resolve as (x: unknown) => void)(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      w.postMessage({ ...req, reqId });
+      try {
+        w.postMessage({ ...req, reqId });
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending.delete(reqId);
+        reject(e instanceof Error ? e : new Error(String(e)));
+        this.resetWorker(e instanceof Error ? e : new Error(String(e)));
+      }
     });
   }
 
@@ -326,7 +366,7 @@ class SearchClient {
     fallbackDataset: OsmDataset | null,
   ): Promise<CategorySummary[]> {
     const active = this.collectActive(regions, fallbackDataset);
-    const key = active.map((r) => `${r.id}:${r.dataset.searchDb ?? r.dataset.gaz.length}`).join('|');
+    const key = active.map((r) => `${r.id}:${r.dataset.searchDb ?? this.gazRefId(r.dataset.gaz)}`).join('|');
     if (this.catCache && this.catCacheKey === key) return this.catCache;
 
     const { sqliteRegions, workerRegionIds } = await this.syncRegions(regions, fallbackDataset);

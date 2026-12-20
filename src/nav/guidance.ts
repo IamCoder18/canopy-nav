@@ -162,6 +162,12 @@ export function inferSteps(
   }
 
   const steps: LegStep[] = [];
+  // Approach accounting: a step's `distanceMeters` is how far the driver
+  // travels *to reach* it — from the previous detected turn (or the route
+  // start) — because that is the distance the prompts prime and announce.
+  // It used to be the outgoing window past the turn, which primed every
+  // prompt with the wrong leg.
+  let prevTurnIndex = 0;
   for (let i = STEP_EVERY; i < geometry.length - STEP_EVERY; i += STEP_EVERY) {
     const inBearing = bearingBetween(geometry[i - STEP_EVERY]!, geometry[i]!);
     const outBearing = bearingBetween(geometry[i]!, geometry[i + STEP_EVERY]!);
@@ -182,12 +188,14 @@ export function inferSteps(
       continue;
     }
 
+    const approachM = lineLength(geometry.slice(prevTurnIndex, i + 1));
+    prevTurnIndex = i;
     steps.push({
       icon: kind as LegStep['icon'],
       major: Math.abs(turn) > 120,
       title: `${kind.replace('-', ' ')} onto unnamed road`,
-      distanceLabel: formatDistance(legM, units),
-      distanceMeters: legM,
+      distanceLabel: formatDistance(approachM, units),
+      distanceMeters: approachM,
       shapeIndex: i,
     });
     trace.push({ index: i, inBearing, outBearing, turn, kind, legMetres: legM });

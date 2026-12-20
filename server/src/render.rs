@@ -197,18 +197,40 @@ pub struct Feature {
     pub holes: Vec<Vec<Point>>,
     pub geom_type: crate::mvt::GeomType,
     pub min_zoom: u8,
+    /// Building height in metres, from `height` / `building:levels` tags.
+    /// `None` lets the client fall back to its default extrusion height.
+    pub render_height: Option<f64>,
 }
 pub fn road_zoom(s: &str) -> Option<u8> {
     Some(match s {
-        "motorway" | "trunk" => 0,
-        "primary" => 8,
-        "secondary" => 10,
-        "tertiary" => 12,
-        "residential" | "unclassified" | "road" => 13,
-        "living_street" => 14,
-        "service" | "track" => 15,
+        // Links (`*_link`) take their parent road's zoom; the class string
+        // itself is kept, and the client palette has a colour for every
+        // link class emitted here (see `roadClassColourTable` in style.ts).
+        "motorway" | "trunk" | "motorway_link" | "trunk_link" => 0,
+        "primary" | "primary_link" => 8,
+        "secondary" | "secondary_link" => 10,
+        "tertiary" | "tertiary_link" => 12,
+        "residential" | "unclassified" | "road" | "residential_link" => 13,
+        "living_street" | "living_street_link" => 14,
+        "service" | "track" | "service_link" => 15,
         _ => return None,
     })
+}
+
+fn building_height(t: &Tags) -> Option<f64> {
+    let parse = |raw: &str| -> Option<f64> {
+        let cleaned = raw.trim().trim_end_matches("m").trim();
+        let n: f64 = cleaned.parse().ok()?;
+        n.is_finite().then_some(n)
+    };
+    if let Some(h) = t.get("height").and_then(|s| parse(s)) {
+        return Some(h.clamp(2.0, 500.0));
+    }
+    if let Some(levels) = t.get("building:levels").and_then(|s| parse(s)) {
+        // ~3 m per storey, plus a small allowance for roof/parapet.
+        return Some((levels * 3.0 + 1.0).clamp(2.0, 500.0));
+    }
+    None
 }
 fn classification(t: &Tags) -> Option<(&'static str, String, crate::mvt::GeomType, u8)> {
     use crate::mvt::GeomType;
@@ -255,12 +277,21 @@ fn point_classification(t: &Tags) -> Option<(&'static str, String, String, u8)> 
     if let Some(c) = t.get("place").filter(|s| {
         matches!(
             s.as_str(),
-            "city" | "town" | "village" | "suburb" | "neighbourhood"
+            "country"
+                | "state"
+                | "city"
+                | "town"
+                | "village"
+                | "hamlet"
+                | "suburb"
+                | "neighbourhood"
         )
     }) {
         return Some(("place", c.clone(), name.clone(), 5));
     }
-    for k in ["amenity", "shop", "tourism"] {
+    // `healthcare`/`craft`/`historic`/`office` are retained by `interesting()`,
+    // so emit them as POIs too rather than dropping named features silently.
+    for k in ["amenity", "shop", "tourism", "healthcare", "craft", "historic", "office"] {
         if let Some(c) = t.get(k).filter(|s| !s.is_empty()) {
             return Some(("poi", c.clone(), name.clone(), 14));
         }
@@ -303,6 +334,7 @@ pub fn features(d: &Data) -> Vec<Feature> {
                     holes: contained,
                     geom_type: GeomType::Polygon,
                     min_zoom: z,
+                    render_height: (layer == "building").then(|| building_height(&r.tags)).flatten(),
                 });
             }
             members.extend(r.members.iter().map(|(id, _)| *id));
@@ -317,6 +349,7 @@ pub fn features(d: &Data) -> Vec<Feature> {
                     holes: vec![],
                     geom_type: GeomType::Point,
                     min_zoom: z,
+                    render_height: None,
                 });
             }
         }
@@ -348,6 +381,7 @@ pub fn features(d: &Data) -> Vec<Feature> {
                     holes: vec![],
                     geom_type,
                     min_zoom: z,
+                    render_height: (layer == "building").then(|| building_height(&w.tags)).flatten(),
                 });
             }
         }
@@ -370,6 +404,7 @@ pub fn features(d: &Data) -> Vec<Feature> {
                     holes: vec![],
                     geom_type: GeomType::Point,
                     min_zoom: z,
+                    render_height: None,
                 });
             }
         }
@@ -384,6 +419,7 @@ pub fn features(d: &Data) -> Vec<Feature> {
                 holes: vec![],
                 geom_type: GeomType::Point,
                 min_zoom,
+                render_height: None,
             });
         }
     }

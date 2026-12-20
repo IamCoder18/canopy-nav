@@ -194,10 +194,15 @@ export function createFollowGlide(
   return {
     retarget(target: GlideTarget) {
       if (destroyed) return;
+      // A fresh target is an explicit instruction to move: release any zoom
+      // hold so a stale hold (e.g. a zoom that ended without its release, or
+      // a re-solve issued at zoomend) cannot strand the camera held forever.
+      held = false;
       desired = target;
       ensureLoop();
     },
     clear() {
+      held = false;
       desired = null;
     },
     setHeld(next: boolean) {

@@ -245,7 +245,7 @@ describe('remapPaint — OpenFreeMap transportation road hierarchy', () => {
     expect(park.paint?.['fill-color']).toBe(DAY.park);
     expect(road.paint?.['line-color']).toBe(DAY.road);
     expect(bldg.type).toBe('fill-extrusion');
-    expect(bldg.minzoom).toBe(15);
+    expect(bldg.minzoom).toBe(14);
     expect(bldg.layout?.['fill-sort-key']).toBeUndefined();
     expect(bldg.layout?.['visibility']).toBe('visible');
     expect(bldg.paint?.['fill-color']).toBeUndefined();
@@ -254,6 +254,51 @@ describe('remapPaint — OpenFreeMap transportation road hierarchy', () => {
     expect(bldg.paint?.['fill-extrusion-height']).toEqual(['coalesce', ['get', 'render_height'], 10]);
     expect(bldg.paint?.['fill-extrusion-base']).toEqual(['coalesce', ['get', 'render_min_height'], 0]);
     expect(bldg.paint?.['fill-extrusion-opacity']).toBe(0.75);
+  });
+
+  it('differentiates landcover fills by layer id, and never pushes building minzoom past maxzoom', () => {
+    const wood: LayerDef = { id: 'landcover_wood', type: 'fill', 'source-layer': 'landcover', paint: {} };
+    const grass: LayerDef = { id: 'landcover_grass', type: 'fill', 'source-layer': 'landcover', paint: {} };
+    const park: LayerDef = { id: 'landcover_park', type: 'fill', 'source-layer': 'landcover', paint: {} };
+    const aeroway: LayerDef = { id: 'aeroway_fill', type: 'fill', 'source-layer': 'aeroway', paint: {} };
+    const ice: LayerDef = { id: 'landcover_ice', type: 'fill', 'source-layer': 'landcover', paint: {} };
+    const parkOutline: LayerDef = { id: 'park_outline', type: 'line', 'source-layer': 'park', paint: {} };
+    for (const l of [wood, grass, park, aeroway, ice, parkOutline]) remapPaint(l);
+    expect(wood.paint?.['fill-color']).toBe(NIGHT.greenDeep);
+    expect(grass.paint?.['fill-color']).toBe(NIGHT.green);
+    expect(park.paint?.['fill-color']).toBe(NIGHT.park);
+    expect(aeroway.paint?.['fill-color']).toBe(NIGHT.asphalt);
+    expect(ice.paint?.['fill-color']).toBe(NIGHT.landAlt);
+    // Not the road casing colour.
+    expect(parkOutline.paint?.['line-color']).toBe(NIGHT.green);
+    expect(parkOutline.paint?.['line-color']).not.toBe(NIGHT.roadCasing);
+
+    const capped: LayerDef = {
+      id: 'building', type: 'fill', 'source-layer': 'building', minzoom: 15, maxzoom: 14, paint: {},
+    };
+    remapPaint(capped);
+    expect(capped.minzoom).toBe(14);
+    expect(capped.minzoom).toBeLessThanOrEqual(capped.maxzoom as number);
+  });
+
+  it('drops the Natural Earth raster in satellite mode', async () => {
+    const mockStyle = {
+      version: 8,
+      sources: { openmaptiles: { type: 'vector', url: 'https://example.invalid/tiles.json' } },
+      layers: [
+        { id: 'background', type: 'background', paint: {} },
+        { id: 'natural_earth', type: 'raster', source: 'openmaptiles', paint: {} },
+        { id: 'highway_major_inner', type: 'line', source: 'openmaptiles', 'source-layer': 'transportation', paint: {} },
+      ],
+    };
+    const fetcher = (async () => ({
+      ok: true, status: 200, json: async () => structuredClone(mockStyle),
+    })) as unknown as typeof fetch;
+    const built = await buildStyle({ fetcher, basemapMode: 'satellite' });
+    const ids = built.layers.map((l) => l.id);
+    expect(ids).not.toContain('natural_earth');
+    expect(ids).toContain('canopy-satellite');
+    expect(validateStyleMin(built as never)).toEqual([]);
   });
 
   it('supports theme=day, basemapMode=satellite, and basemapMode=terrain in buildStyle()', async () => {

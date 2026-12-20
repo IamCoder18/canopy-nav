@@ -146,8 +146,10 @@ describe('a failed reroute — the route and its guidance survive', () => {
     expect(failed.busy).toBe(false);
     expect(failed.status).toBe('failed');
 
-    // Back on the line, the policy is fully idle again and nothing is stuck.
-    const home = observeFix(failed, ROUTE, ON, 0, failed.lastFinished! + 1_000).state;
+    // Back on the line (two consecutive good fixes — hysteresis), the policy
+    // is fully idle again and nothing is stuck.
+    const midway = observeFix(failed, ROUTE, ON, 0, failed.lastFinished! + 1_000).state;
+    const home = observeFix(midway, ROUTE, ON, 0, failed.lastFinished! + 2_000).state;
     expect(home.status).toBe('idle');
     expect(home.message).toBeNull();
     expect(rerouteBanner(home, ROUTE)).toBeNull();
@@ -205,7 +207,8 @@ describe('a failed reroute — the driver is told', () => {
 
   it('stops claiming to be off-route once the driver is back on the line', () => {
     const failed = failedAttempt('no route found');
-    const home = observeFix(failed, ROUTE, ON, 0, failed.lastFinished! + 2_000).state;
+    const midway = observeFix(failed, ROUTE, ON, 0, failed.lastFinished! + 1_000).state;
+    const home = observeFix(midway, ROUTE, ON, 0, failed.lastFinished! + 2_000).state;
     expect(home.status).toBe('idle');
     expect(rerouteBanner(home, ROUTE)).toBeNull();
     // ...but the backoff it earned is remembered for the next time

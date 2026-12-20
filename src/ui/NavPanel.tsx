@@ -2,7 +2,7 @@ import { useRef } from 'react';
 import type { BasemapMode } from '../map/style';
 import { type as T, DP, ICON } from '../theme';
 import { IconClose, IconRefresh } from '../icons';
-import { focusQuietly } from './focus';
+import { focusQuietly, radioGroupKey, trapTabKey } from './focus';
 
 export type LayerId = 'default' | 'traffic';
 
@@ -18,6 +18,8 @@ export default function NavPanel(props: {
   options: LayerOption[];
   onPick: (id: LayerId) => void;
   basemapMode: BasemapMode;
+  /** False when the adopted style is the offline one: satellite/terrain need tiles. */
+  basemapsOnline?: boolean;
   onPickBasemap: (mode: BasemapMode) => void;
   onClose: () => void;
   onCheckTraffic: () => void;
@@ -37,6 +39,7 @@ export default function NavPanel(props: {
       tabIndex={-1}
       aria-modal="true"
       aria-label="Map layers"
+      onKeyDown={(e) => { trapTabKey(e, e.currentTarget); }}
       ref={(el) => {
         if (el && !sheetHadFocus.current) {
           sheetHadFocus.current = true;
@@ -61,7 +64,7 @@ export default function NavPanel(props: {
         </button>
       </div>
 
-      <div className="layer-list" role="radiogroup" aria-label="Map layer">
+      <div className="layer-list" role="radiogroup" aria-label="Map layer" onKeyDown={(e) => { radioGroupKey(e, e.currentTarget); }}>
         {props.options.map((o) => (
           <button
             key={o.id}
@@ -86,23 +89,29 @@ export default function NavPanel(props: {
       <div className="section-head" style={{ ...T.sub3, color: 'var(--ink-tertiary)', padding: `${DP.P1}px ${DP.P2}px 0` }}>
         Basemap
       </div>
-      <div className="layer-list" role="radiogroup" aria-label="Basemap style">
-        {basemaps.map((b) => (
+      <div className="layer-list" role="radiogroup" aria-label="Basemap style" onKeyDown={(e) => { radioGroupKey(e, e.currentTarget); }}>
+        {basemaps.map((b) => {
+          const unavailable = b.id !== 'default' && props.basemapsOnline === false;
+          return (
           <button
             key={b.id}
             role="radio"
             aria-checked={b.id === props.basemapMode}
-            className={`layer-row ${b.id === props.basemapMode ? 'on' : ''}`}
-            onClick={() => props.onPickBasemap(b.id)}
-            aria-label={`${b.label} basemap. ${b.detail}`}
+            aria-disabled={unavailable}
+            className={`layer-row ${b.id === props.basemapMode ? 'on' : ''} ${unavailable ? 'unavailable' : ''}`}
+            onClick={() => { if (!unavailable) props.onPickBasemap(b.id); }}
+            aria-label={`${b.label} basemap. ${b.detail}${unavailable ? '. Needs a connection' : ''}`}
           >
             <span className="layer-text">
               <span style={T.body3m}>{b.label}</span>
-              <span style={{ ...T.body3, color: 'var(--ink-secondary)' }}>{b.detail}</span>
+              <span style={{ ...T.body3, color: unavailable ? 'var(--ink-tertiary)' : 'var(--ink-secondary)' }}>
+                {unavailable ? 'Needs a connection' : b.detail}
+              </span>
             </span>
             <span aria-hidden="true" className={`radio ${b.id === props.basemapMode ? 'on' : ''}`} />
           </button>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

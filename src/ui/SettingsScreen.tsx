@@ -8,7 +8,7 @@ import {
 } from '../nav/engines';
 import { summariseTrace, type GuidanceTraceEntry } from '../nav/guidance';
 import {
-  startSimulator, stopSimulator, simulatorInstalled, currentSimulator,
+  startSimulator, stopSimulator, simulatorInstalled, currentSimulator, simulatorAllowed,
   onSimulatorChange, simulatorState, progressFraction,
 } from '../nav/simulate';
 import type { SimulatorState } from '../nav/simulator';
@@ -18,6 +18,7 @@ import type { Fix } from '../nav/location';
 import { validateEndpoint, type SearchSettings, type StoredAvoidances } from '../settings';
 import { ONLINE_SEARCH_PROVIDERS } from '../nav/searchProviders';
 import { IconBack, IconChevronRight } from '../icons';
+import { radioGroupKey } from './focus';
 import type { EnginesRouteProvenance } from './EnginesScreen';
 
 const PackServiceSettings = lazy(() => import('../regions/PackServiceSettings'));
@@ -72,7 +73,7 @@ export default function SettingsScreen(props: {
   const simReceivedFix = !!props.simAppFix && props.simAppFix.ts >= simMountedAt.current;
   const simRoute = (props.simRoute ?? []).length >= 2 ? props.simRoute! : null;
   const simRouteRef = useRef(simRoute);
-  simRouteRef.current = simRoute;
+  useEffect(() => { simRouteRef.current = simRoute; }, [simRoute]);
   const simFrac = simRoute && simState ? progressFraction(simState, simRoute) : 0;
   const simEmitted = simState?.emitted ?? 0;
   const simActive = simState?.active ?? [];
@@ -200,6 +201,7 @@ export default function SettingsScreen(props: {
           })}
         </div>
 
+        {simulatorAllowed() && (<>
         <div className="section-head" style={T.body3m}>Drive simulator (debug)</div>
         <div className="hint-card">
           <div style={T.body3m}>
@@ -274,6 +276,7 @@ export default function SettingsScreen(props: {
           )}
         </div>
 
+        </>)}
         {props.guidanceTrace && (
           <div className="hint-card" style={{ marginTop: DP.P2 }}>
             <div style={T.body3m}>
@@ -310,7 +313,7 @@ export default function SettingsScreen(props: {
 
         <div className="section-head" style={T.body3m}>Online search</div>
         <div className="hint-card">
-          <div className="choice-row" role="radiogroup" aria-label="Online search provider">
+          <div className="choice-row" role="radiogroup" aria-label="Online search provider" onKeyDown={(e) => { radioGroupKey(e, e.currentTarget); }}>
             {ONLINE_SEARCH_PROVIDERS.map((p) => {
               const on = props.searchSettings.provider === p.id;
               return (
@@ -403,7 +406,7 @@ export default function SettingsScreen(props: {
         </div>
 
         <div className="section-head" style={T.body3m}>Theme</div>
-        <div className="seg" role="radiogroup" aria-label="Theme">
+        <div className="seg" role="radiogroup" aria-label="Theme" onKeyDown={(e) => { radioGroupKey(e, e.currentTarget); }}>
           {([
             ['night', 'Night'],
             ['day', 'Day'],

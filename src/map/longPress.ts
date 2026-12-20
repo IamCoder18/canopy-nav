@@ -22,6 +22,9 @@ export interface LongPressMap {
   on(type: any, listener: (e: any) => void): unknown;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   off(type: any, listener: (e: any) => void): unknown;
+  /** Re-project a point at fire time, so a press that started before a camera move reports where it *is*, not where it was. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  unproject?(point: any): { lng: number; lat: number } | [number, number];
 }
 
 function isMultiTouch(e: PointerEventLike): boolean {
@@ -49,6 +52,8 @@ export function attachLongPress(
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let startPoint: { x: number; y: number } | null = null;
+  let lastPoint: { x: number; y: number } | null = null;
+  let fallbackPos: LatLng | null = null;
 
   const cancel = () => {
     if (timer !== null) {
@@ -56,22 +61,43 @@ export function attachLongPress(
       timer = null;
     }
     startPoint = null;
+    lastPoint = null;
+    fallbackPos = null;
   };
 
   const arm = (e: PointerEventLike) => {
     cancel();
     if (!e.lngLat) return;
-    const pos: LatLng = [e.lngLat.lng, e.lngLat.lat];
+    fallbackPos = [e.lngLat.lng, e.lngLat.lat];
     startPoint = e.point ? { x: e.point.x, y: e.point.y } : null;
+    lastPoint = startPoint;
     timer = setTimeout(() => {
       timer = null;
+      const at = lastPoint;
+      const fallback = fallbackPos;
       startPoint = null;
-      onLongPress(pos);
+      lastPoint = null;
+      fallbackPos = null;
+      // Re-project at fire time: the pinned `lngLat` from pointer-down is
+      // stale if the camera moved (or the press jittered within threshold)
+      // during the hold.
+      if (at && typeof m.unproject === 'function') {
+        try {
+          const ll = m.unproject(at);
+          if (Array.isArray(ll)) onLongPress([ll[0], ll[1]]);
+          else onLongPress([ll.lng, ll.lat]);
+          return;
+        } catch {
+          // Fall through to the pointer-down position.
+        }
+      }
+      if (fallback) onLongPress(fallback);
     }, delayMs);
   };
 
   const checkMove = (e: PointerEventLike) => {
     if (timer === null || !startPoint || !e.point) return;
+    lastPoint = { x: e.point.x, y: e.point.y };
     if (Math.hypot(e.point.x - startPoint.x, e.point.y - startPoint.y) > threshold) {
       cancel();
     }
@@ -108,10 +134,17 @@ export function attachLongPress(
   m.on('touchmove', onTouchMove);
   m.on('touchend', cancel);
   m.on('touchcancel', cancel);
+  m.on('pointercancel', cancel);
+  m.on('mouseout', cancel);
   m.on('dragstart', cancel);
+  // Window blur (app switch, dialog) must not leave a press armed behind it.
+  const onWindowBlur = () => cancel();
+  const hasWindow = typeof globalThis !== 'undefined' && 'addEventListener' in globalThis;
+  if (hasWindow) globalThis.addEventListener('blur', onWindowBlur);
 
   return () => {
     cancel();
+    if (hasWindow) globalThis.removeEventListener('blur', onWindowBlur);
     m.off('mousedown', onMouseDown);
     m.off('mousemove', checkMove);
     m.off('mouseup', cancel);
@@ -119,6 +152,8 @@ export function attachLongPress(
     m.off('touchmove', onTouchMove);
     m.off('touchend', cancel);
     m.off('touchcancel', cancel);
+    m.off('pointercancel', cancel);
+    m.off('mouseout', cancel);
     m.off('dragstart', cancel);
   };
 }

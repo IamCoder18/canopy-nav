@@ -174,7 +174,7 @@ describe('the solve: the zoom where the span fills the band', () => {
     const w = setup();
     w.az.update(8);
     expect(w.az.targetZoom(16, BAND_PX, 0.001)).toBe(19);
-    expect(w.az.targetZoom(16, BAND_PX, 1e9)).toBe(11);
+    expect(w.az.targetZoom(16, BAND_PX, 1e9)).toBe(5);
   });
 });
 
@@ -258,7 +258,9 @@ describe('the wiring MapView does with it', () => {
 
   it('feeds the policy the fix\'s measured speed, and solves against the live projection', () => {
     expect(code('map/MapView.tsx')).toMatch(/autoZoom\.current\?\.update\(f\.speed\)/);
-    expect(code('App.tsx')).toMatch(/speed: fix\.speed/);
+    // Smoothed/derived speed, not the raw fix field: a null-speed fix must not
+    // collapse the follow policy to stationary (see location.ts effective speed).
+    expect(code('App.tsx')).toMatch(/speed: effectiveSpeed/);
     // The zoom comes from the solve, never from a constant level.
     expect(code('map/MapView.tsx')).toMatch(/targetZoom\(m\.getZoom\(\), offY,/);
   });

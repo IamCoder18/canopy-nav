@@ -3,7 +3,7 @@ import type { LatLng } from '../geo';
 import { exportSavedPlacesJson, type SavedList } from '../settings';
 import { DP, R, type as T } from '../theme';
 import { IconClose, IconPin, IconTrash } from '../icons';
-import { focusQuietly } from './focus';
+import { focusQuietly, trapTabKey } from './focus';
 
 export interface SavedPlacesModalProps {
   lists: SavedList[];
@@ -191,6 +191,7 @@ export default function SavedPlacesModal({
         aria-modal="true"
         aria-label="Saved places"
         style={cardStyle}
+        onKeyDown={(e) => { trapTabKey(e, e.currentTarget); }}
       >
         <div style={headerRowStyle}>
           <h2 ref={headingRef} tabIndex={-1} style={{ ...T.body1m, margin: 0 }}>

@@ -92,8 +92,16 @@ const audit = () => {
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
 
-    // Horizontal overflow: allow 1px of subpixel slop.
-    if (r.right > vw + 1 || r.left < -1) {
+    // Horizontal overflow: allow 1px of subpixel slop. Content inside a
+    // horizontal scroller (.home-chips) extends past the viewport BY DESIGN
+    // and stays reachable by scrolling — the document itself not overflowing
+    // is the property; the scroller's own box is still checked when reached.
+    let inScroller = false;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const ox = getComputedStyle(p).overflowX;
+      if (ox === 'auto' || ox === 'scroll') { inScroller = true; break; }
+    }
+    if (!inScroller && (r.right > vw + 1 || r.left < -1)) {
       out.overflowing.push({
         tag: el.tagName,
         cls: (el.className || '').toString().slice(0, 40),

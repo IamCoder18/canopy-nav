@@ -226,6 +226,36 @@ export function localToRoute(r: RouteResult, units: 'km' | 'miles'): Route {
   };
 }
 
+/**
+ * Route `from → …waypoints → to` on the point-to-point graph engine by
+ * chaining legs. Returns null if any leg has no path.
+ */
+function routeGraphVia(
+  graph: NonNullable<OsmDataset['graph']>,
+  from: LatLng,
+  waypoints: LatLng[],
+  to: LatLng,
+): RouteResult | null {
+  const points = [from, ...waypoints, to];
+  const geometry: LatLng[] = [];
+  const steps: RouteResult['steps'] = [];
+  let metres = 0;
+  let time = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    const leg = routeOnGraph(graph, points[i], points[i + 1]);
+    if (!leg) return null;
+    metres += leg.metres;
+    time += leg.time;
+    steps.push(...leg.steps);
+    for (let j = 0; j < leg.geometry.length; j++) {
+      // Consecutive legs share the joint vertex; keep one copy.
+      if (j === 0 && geometry.length) continue;
+      geometry.push(leg.geometry[j]);
+    }
+  }
+  return { geometry, metres, time, steps, engine: 'osm-local' };
+}
+
 /** True if we plausibly have connectivity. Cheap, no round-trip. */
 export function isOnline(): boolean {
   return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
@@ -486,8 +516,15 @@ export async function resolveRoute(
         continue;
       }
       // The in-app graph engine: geometry and timing, no maneuvers.
+      //
+      // `routeOnGraph` is point-to-point only, so intermediate stops are
+      // routed leg by leg and concatenated (joint vertices de-duplicated,
+      // times/metres summed, steps carried over in order). Without this the
+      // offline fallback silently *dropped* every waypoint. The engine has
+      // no costing/avoid parameters — its cost model is fixed — so those
+      // request fields cannot be honoured here; they are not pretended to be.
       const t0 = Date.now();
-      const r = dataset?.graph ? routeOnGraph(dataset.graph, req.from, req.to) : null;
+      const r = dataset?.graph ? routeGraphVia(dataset.graph, req.from, req.waypoints ?? [], req.to) : null;
       if (r) {
         row.outcome = 'served';
         row.ms = Date.now() - t0;

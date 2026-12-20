@@ -19,9 +19,10 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { formatDistance, haversine, lineLength, snapAlong, type LatLng } from '../src/geo';
+import { formatDistance, haversine, lineLength, snapAlong, snapAlongNear, type LatLng } from '../src/geo';
 import {
   placeOnRoute,
+  fractionAlong,
   remainingFrom,
   startPosition,
   MIN_REPORTABLE_REMAINING_M,
@@ -305,17 +306,16 @@ describe('placeOnRoute — the two properties the ETA bar was violating', () => 
     const out = threeLegs();
     const step = 0.0002;
 
-    // Drive out along the first carriageway to x = 0.004.
+    // Drive out along the first carriageway, around the end, and back along
+    // the second carriageway to x = 0.004 — sequentially, as a car does.
+    // (This used to teleport from leg 1 mid-way straight to leg 2 and expect
+    // the jump; that teleport is exactly the defect the windowed snap now
+    // prevents, so the drive is spelled out fix by fix.)
     let pos = startPosition(out);
-    for (let i = 1; i <= 20; i++) pos = placeOnRoute(out, [i * step, 0], pos, 25);
-    const outbound = pos.remaining;
-
-    // Now on the second carriageway at the same x, 11 m north: a different
-    // place on the route, so less of it is left.
-    pos = placeOnRoute(out, [0.004, 0.0001], pos, 25);
+    for (let i = 1; i <= 79; i++) pos = placeOnRoute(out, [i * step, 0], pos, 25);
+    for (let i = 79; i >= 20; i--) pos = placeOnRoute(out, [i * step, 0.0001], pos, 25);
     expect(pos.onRoute).toBe(true);
     const inbound = pos.remaining;
-    expect(inbound).toBeLessThan(outbound);
 
     // A fix biased toward the *first* carriageway — the driver is between them.
     // Without the monotonic clamp this snaps the car ~2 km back down the route
@@ -323,6 +323,49 @@ describe('placeOnRoute — the two properties the ETA bar was violating', () => 
     const between = placeOnRoute(out, [0.004, 0.00004], pos, 25);
     expect(between.remaining).toBeLessThanOrEqual(inbound);
     expect(between.remaining).toBeGreaterThan(0);
+  });
+
+  it('does not teleport forward to a later parallel leg on one biased fix', () => {
+    // The forward twin of the backwards trap: a fix on the *first*
+    // carriageway that is biased toward the second snaps kilometres ahead
+    // under a whole-line projection, and the monotonic clamp (backwards
+    // only) waves it through. The windowed snap only considers segments
+    // near the previous placement.
+    const out = threeLegs();
+    const step = 0.0002;
+    let pos = startPosition(out);
+    for (let i = 1; i <= 20; i++) pos = placeOnRoute(out, [i * step, 0], pos, 25);
+    const before = pos.along;
+    // 11 m north — on the return carriageway at the same longitude, whose
+    // along-distance is ~2.6 km further into the route.
+    const biased = placeOnRoute(out, [0.004, 0.0001], pos, 25);
+    expect(biased.along).toBeLessThan(before + 150);
+    expect(biased.remaining).toBeGreaterThan(pos.remaining - 150);
+  });
+
+  it('snapAlongNear only considers segments near the previous placement', () => {
+    const out = threeLegs();
+    const whole = snapAlong([0.004, 0.0001], out);
+    const near = snapAlongNear([0.004, 0.0001], out, 0, 150);
+    // Whole-line picks the return leg; windowed at the start cannot see it.
+    expect(whole.along).toBeGreaterThan(2000);
+    expect(near.along).toBeLessThan(200); // the window, plus the segment straddling its edge
+    // ...and the fix is far from every segment inside that window, which is
+    // what makes `placeOnRoute` report it off-route instead of teleporting.
+    expect(near.dist).toBeGreaterThan(150);
+  });
+
+  it('fractionAlong is a metres fraction, not a vertex fraction', () => {
+    // Uneven tessellation: one long segment, then two short ones. A vertex
+    // fraction at the end of the long segment reads 1/3; in metres it is ~90%.
+    const line: LatLng[] = [[0, 0], [0.01, 0], [0.0101, 0], [0.0102, 0]];
+    const total = lineLength(line);
+    const longSegmentEnd = haversine(line[0], line[1]);
+    expect(fractionAlong(line, longSegmentEnd)).toBeCloseTo(longSegmentEnd / total, 6);
+    expect(fractionAlong(line, longSegmentEnd)).toBeGreaterThan(0.9);
+    expect(fractionAlong(line, 0)).toBe(0);
+    expect(fractionAlong(line, total * 2)).toBe(1);
+    expect(fractionAlong([], 10)).toBe(0);
   });
 
   it('does not move the driver back onto a road they already left', () => {
@@ -367,7 +410,10 @@ describe('placeOnRoute — the two properties the ETA bar was violating', () => 
 
   it('reaches zero only at the end of the route', () => {
     const line = straight(50);
-    const positions = drive(line, [line[line.length - 1], line[line.length - 1]]);
+    // Driven sequentially, as a car does — a single fix teleporting from the
+    // start to the end is precisely what the windowed snap refuses.
+    const fixes = alongRoute(line, 200).concat([line[line.length - 1]]);
+    const positions = drive(line, fixes);
     expect(positions[positions.length - 1].remaining).toBe(0);
     expect(positions[positions.length - 1].along).toBeCloseTo(lineLength(line), 0);
   });

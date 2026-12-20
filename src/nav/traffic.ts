@@ -85,9 +85,19 @@ export async function routeWithTraffic(
     // A meaningful saving implies the times really did diverge, i.e. the
     // provider had genuinely distinct paths to compare. Otherwise be honest that
     // it did not, rather than dressing a single route up as a traffic verdict.
+    //
+    // `'live'` additionally requires that this request actually asked for live
+    // traffic (`mode: 'now'` → `date_time` sent). Distinct alternates with
+    // diverging times under free-flow timing only prove the paths differ, not
+    // that congestion was measured — that is `'estimated'`, however large the
+    // saving looks.
     const distinct = routes.filter((r, i) => i === 0 || !sameGeometry(routes[0], r));
     const confidence: TrafficAwareRoute['confidence'] =
-      distinct.length === 1 ? 'none' : secondsSaved > 60 ? 'live' : 'estimated';
+      distinct.length === 1
+        ? 'none'
+        : opts.mode === 'now' && secondsSaved > 60
+          ? 'live'
+          : 'estimated';
 
     // A `note` is only set when there is something true to say, so the UI never
     // has to invent wording for a verdict we did not actually reach.

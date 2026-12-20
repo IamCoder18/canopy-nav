@@ -318,6 +318,12 @@ describe('the rungs', () => {
     expect(v.voiceKey('turn left', 420, 'metric')).toBe(at500);
     expect(v.voiceKey('turn left', 199, 'metric')).not.toBe(at500);
     expect(v.voiceKey('turn right', 500, 'metric')).not.toBe(at500);
+    // With maneuver context, the same instruction text on a later maneuver
+    // is a different key; without it the legacy key is unchanged.
+    expect(v.voiceKey('turn left', 500, 'metric', 'r100:3'))
+      .not.toBe(v.voiceKey('turn left', 500, 'metric', 'r100:9'));
+    expect(v.voiceKey('turn left', 420, 'metric', 'r100:3'))
+      .toBe(v.voiceKey('turn left', 500, 'metric', 'r100:3'));
   });
 
   it('thin out above the last rung instead of announcing as the top rung', async () => {

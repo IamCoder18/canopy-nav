@@ -191,6 +191,12 @@ export class TtsEngine {
     }
   }
 
+  /** Cancel, then terminate the backing synthesis worker when there is one. */
+  dispose(): void {
+    this.cancel();
+    try { this.opts.session.terminate?.(); } catch { /* best-effort teardown */ }
+  }
+
   /** Stop everything: the utterance in flight, the queue behind it, the works. */
   cancel(): void {
     if (this.current) this.current.cancelled = true;

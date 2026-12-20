@@ -110,7 +110,10 @@ describe('navigation: the banner must not state a number it has invented', () =>
     // `next` is built with `?? active`, so it is never null and
     // `!nextManeuver` was never true: arrival was never spoken and never
     // announced, for any Valhalla route.
-    expect(APP).toMatch(/const arriving =\s*\n?\s*props\.progressAlong >= ARRIVED_FRACTION/);
+    // Arrival is distance-based now (remaining metres), not a progress
+    // fraction: 99.5% of a long route is still hundreds of metres out.
+    expect(APP).toMatch(/const arriving = !atWaypointStop &&/);
+    expect(APP).toMatch(/remainingM <= ARRIVAL_M/);
     expect(APP).toMatch(/You have arrived at your destination\./);
   });
 
